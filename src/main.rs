@@ -655,16 +655,16 @@ fn apply_teddy_feed_line(live: &platform::LiveFeed, line: &str) -> bool {
             let mut st = live.state.lock().unwrap();
             st.connected = true;
             if let Some(r) = v["roomId"].as_str() { if !r.is_empty() { st.room_id = r.into(); } }
-            st.status = "Live Feed tersambung lewat Teddy.".into();
+            st.status = "Live Feed tersambung.".into();
             drop(st);
-            live.push("system", "", "Live Feed tersambung lewat Teddy.");
+            live.push("system", "", "Live Feed tersambung.");
         }
         "disconnected" => {
             let mut st = live.state.lock().unwrap();
             st.connected = false;
-            st.status = "Teddy terputus, menunggu LIVE lagi.".into();
+            st.status = "Live Feed terputus, menunggu LIVE lagi.".into();
             drop(st);
-            live.push("system", "", "Teddy terputus, menunggu LIVE lagi.");
+            live.push("system", "", "Live Feed terputus, menunggu LIVE lagi.");
         }
         "viewers" => {
             let n = v["count"].as_u64().unwrap_or(0);
@@ -2387,7 +2387,7 @@ impl AdiLive {
             };
             ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
         }
-        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Prepare Teddy LIVE (one click)", "Siapkan Teddy LIVE (satu klik)")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).on_hover_text(self.tr2("Portrait scene with Teddy character, overlay and music, then Teddy starts.", "Scene Portrait berisi karakter Teddy, overlay, musik, lalu Teddy jalan.")).clicked() { self.prepare_teddy_live(); }
+        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Prepare AI Host (one click)", "Siapkan AI Host (satu klik)")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).on_hover_text(self.tr2("Portrait AI Host hologram scene, then the host starts.", "Scene Portrait hologram AI Host, lalu host jalan.")).clicked() { self.prepare_teddy_live(); }
         if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(10.5).color(DIM)); }
         ui.horizontal(|ui| {
             if ui
@@ -2650,7 +2650,7 @@ impl AdiLive {
                 .show(ui, |ui| {
                     if events.is_empty() && stats.events.is_empty() {
                         ui.label(
-                            egui::RichText::new("Belum ada event. Klik Sambungkan Live Feed (lewat Teddy), lalu mulai LIVE.")
+                            egui::RichText::new("Belum ada event. Klik Sambungkan Live Feed, lalu mulai LIVE.")
                                 .size(11.5)
                                 .color(DIM),
                         );
@@ -5472,19 +5472,19 @@ impl AdiLive {
                     self.toggle_stream();
                 }
                 ui.separator();
-                ui.label(egui::RichText::new("Teddy Travolta Live (open source, MIT)").strong().color(TEXT));
-                ui.label(egui::RichText::new(self.tr2("AI character reacts to gifts/chat/follows with voice + overlay. Default character videos + disco music are bundled (teddy/assets) - ready to use. Overlay: http://localhost:3000 as Browser source.", "Karakter AI bereaksi gift/chat/follow dengan suara + overlay. Video karakter + musik disco default sudah dibundel (teddy/assets), langsung pakai. Overlay http://localhost:3000 jadi Browser source.")).size(11.5).color(DIM));
+                ui.label(egui::RichText::new("AI Host").strong().color(TEXT));
+                ui.label(egui::RichText::new(self.tr2("Hologram AI host reacts to gifts/chat/follows with voice. One click sets up the Portrait scene.", "Host hologram AI bereaksi gift/chat/follow dengan suara. Satu klik menyiapkan scene Portrait.")).size(11.5).color(DIM));
                 ui.label(egui::RichText::new("Username TikTok (tanpa @)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.teddy_username);
                 ui.label(egui::RichText::new("Gemini API key (gratis di Google AI Studio, tersimpan aman lokal)").size(11.5).color(DIM));
                 if ui.add(egui::TextEdit::singleline(&mut self.gemini_key).password(true)).changed() { let _ = platform::save_gemini_key(&self.gemini_key); }
-                ui.horizontal(|ui| { ui.label("Persona AI Host:"); for (id,label) in [("penyayang","Penyayang"),("sarjana","Sarjana"),("peramal","Peramal"),("komedian","Komedian"),("motivator","Motivator"),("teddy","Teddy Disco")] { if ui.selectable_label(self.ai_persona==id,label).clicked() { self.ai_persona=id.into(); } } });
+                ui.horizontal(|ui| { ui.label("Persona AI Host:"); for (id,label) in [("penyayang","Penyayang"),("sarjana","Sarjana"),("peramal","Peramal"),("komedian","Komedian"),("motivator","Motivator"),("disco","Disco")] { if ui.selectable_label(self.ai_persona==id,label).clicked() { self.ai_persona=id.into(); } } });
                 ui.horizontal(|ui| {
-                    if ui.button("Teddy: Simulator").clicked() { self.teddy_start(true); }
-                    if ui.add(egui::Button::new(egui::RichText::new("Teddy: LIVE").color(egui::Color32::WHITE)).fill(RED)).clicked() { self.teddy_start(false); }
-                    if ui.button("Teddy: Stop").clicked() {
+                    if ui.button("AI Host: Simulator").clicked() { self.teddy_start(true); }
+                    if ui.add(egui::Button::new(egui::RichText::new("AI Host: LIVE").color(egui::Color32::WHITE)).fill(RED)).clicked() { self.teddy_start(false); }
+                    if ui.button("AI Host: Stop").clicked() {
                         if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
-                        self.teddy_status = "Teddy berhenti.".into();
+                        self.teddy_status = "AI Host berhenti.".into();
                     }
                 });
                 if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(11.5).color(TEXT)); }
@@ -5506,13 +5506,9 @@ impl AdiLive {
             if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
         }
         if self.teddy_username.trim().is_empty() { self.show_teddy_prompt = true; return; }
-        let Some(dir) = self.teddy_dir() else { self.teddy_status = "Folder teddy tidak ditemukan di paket AdiLive.".into(); self.notice = Some(self.teddy_status.clone()); return; };
-        let abs = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned();
-        let video = abs(dir.join("assets/videos/danca_loop.mp4"));
-        let music = abs(dir.join("assets/musica/disco-fundo.mp3"));
-        self.push_undo();
-        let scene = model::teddy_live_scene(&mut self.profile.next_id, &video, &music);
-        if let Some(i) = self.profile.scenes.iter().position(|s| s.name == "Teddy LIVE") {
+        let Some(dir) = self.teddy_dir() else { self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into(); self.notice = Some(self.teddy_status.clone()); return; };
+        let scene = model::ai_host_scene(&mut self.profile.next_id);
+        if let Some(i) = self.profile.scenes.iter().position(|s| s.name == "AI Host" || s.name == "Teddy LIVE") {
             self.profile.scenes[i] = scene; self.profile.active_scene = i;
         } else {
             self.profile.scenes.push(scene);
@@ -5524,16 +5520,16 @@ impl AdiLive {
         self.sync_providers();
         save_profile(&self.profile);
         self.teddy_start(false);
-        self.notice = Some(self.tr2("Teddy LIVE scene ready: character + overlay + music. Press Start Streaming to go LIVE.", "Scene Teddy LIVE siap: karakter + overlay + musik. Tekan Start Streaming buat LIVE.").into());
+        self.notice = Some(self.tr2("AI Host scene ready. Press Start Streaming to go LIVE.", "Scene AI Host siap. Tekan Start Streaming buat LIVE.").into());
     }
 
     fn teddy_prompt_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new(self.tr2("Prepare Teddy LIVE", "Siapkan Teddy LIVE")).open(&mut open).collapsible(false).default_width(360.0).show(ctx, |ui| {
-            ui.label(egui::RichText::new(self.tr2("TikTok username (without @). The Portrait Teddy scene, overlay and music are set up automatically.", "Username TikTok (tanpa @). Scene Portrait Teddy, overlay, dan musik disiapkan otomatis.")).size(12.0).color(TEXT));
+        egui::Window::new(self.tr2("Prepare AI Host", "Siapkan AI Host")).open(&mut open).collapsible(false).default_width(360.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new(self.tr2("TikTok username (without @). The Portrait AI Host scene is set up automatically.", "Username TikTok (tanpa @). Scene Portrait AI Host disiapkan otomatis.")).size(12.0).color(TEXT));
             let resp = ui.text_edit_singleline(&mut self.teddy_username);
             resp.request_focus();
-            let go = ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Set up and start Teddy", "Siapkan dan jalankan Teddy")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).clicked()
+            let go = ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Set up and start AI Host", "Siapkan dan jalankan AI Host")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).clicked()
                 || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if go && !self.teddy_username.trim().is_empty() {
                 self.show_teddy_prompt = false;
@@ -5548,7 +5544,7 @@ impl AdiLive {
         let exe = std::env::current_exe().unwrap_or_default();
         let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let dir = [base.join("teddy"), std::path::PathBuf::from("packaging/teddy")].into_iter().find(|d| d.join("src/index.js").exists());
-        let Some(dir) = dir else { self.teddy_status = "Folder teddy tidak ditemukan di paket AdiLive.".into(); return; };
+        let Some(dir) = dir else { self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into(); return; };
         let node = if dir.join("node.exe").exists() { dir.join("node.exe") } else { std::path::PathBuf::from("node") };
         let user = self.teddy_username.trim().trim_start_matches('@').to_string();
         if !simulator && user.is_empty() { self.teddy_status = "Isi username TikTok akun tes dulu.".into(); return; }
@@ -5581,9 +5577,9 @@ impl AdiLive {
                         }
                     });
                 }
-                self.live.push("system", "", if simulator { "Teddy simulator jalan, Live Feed dari Teddy." } else { "Teddy LIVE jalan, Live Feed dari Teddy, menunggu siaran mulai." });
-                self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
-            Err(e) => self.teddy_status = format!("Teddy gagal jalan: {e}"),
+                self.live.push("system", "", if simulator { "AI Host simulator jalan." } else { "AI Host LIVE jalan, menunggu siaran mulai." });
+                self.teddy_child = Some(c); self.teddy_status = if simulator { "AI Host simulator jalan.".into() } else { format!("AI Host menunggu @{user} siaran.") }; }
+            Err(e) => self.teddy_status = format!("AI Host gagal jalan: {e}"),
         }
     }
 

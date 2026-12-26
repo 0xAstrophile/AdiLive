@@ -133,3 +133,11 @@ Unlicense / Unicode). No GPL code is included.
   Unicode; audited 2026-12-26, no copyleft-required packages).
 - Apple Mobile Device Service / Apple Devices is user-installed
   Apple software; AdiLive does not bundle Apple binaries.
+
+- **Microsoft Rocketbox avatar** (Business male 01, via
+  interviewflowai/talking-avatar) — MIT, Copyright (c) 2020 Microsoft.
+  Bundled as `teddy/overlay/ai-host/male.glb` for the AI Host hologram
+  head; license in `teddy/overlay/ai-host/LICENSE-rocketbox.txt`.
+- **Three.js** — MIT. Bundled in
+  `teddy/overlay/ai-host/head.bundle.js`; license in
+  `teddy/overlay/ai-host/LICENSE-three.txt`.

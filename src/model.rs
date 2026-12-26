@@ -485,26 +485,14 @@ pub struct Scene {
 }
 
 
-/// One-click Teddy LIVE scene: character video full canvas, disco
-/// music loop, Teddy overlay (localhost:3000) on top.
-pub fn teddy_live_scene(next_id: &mut u64, video_path: &str, music_path: &str) -> Scene {
-    let mut mk = |kind: SourceKind, name: &str| {
-        let mut src = Source::new(*next_id, kind, *next_id as usize);
-        *next_id += 1;
-        src.name = name.into();
-        src.x = 0.0; src.y = 0.0; src.w = 1.0; src.h = 1.0;
-        src
-    };
-    let mut video = mk(SourceKind::Media, "Teddy Karakter");
-    video.media_path = video_path.into();
-    video.media_loop = true; video.media_playing = true; video.media_volume = 0.0;
-    let mut music = mk(SourceKind::Media, "Teddy Musik Disco");
-    music.media_path = music_path.into();
-    music.media_loop = true; music.media_playing = true; music.media_volume = 0.35;
-    music.w = 0.01; music.h = 0.01; music.y = 0.99;
-    let mut overlay = mk(SourceKind::Browser, "Teddy Overlay");
-    overlay.media_path = "http://localhost:3000".into();
-    Scene { name: "Teddy LIVE".into(), sources: vec![video, music, overlay] }
+/// One-click AI Host scene: hologram host overlay full canvas.
+pub fn ai_host_scene(next_id: &mut u64) -> Scene {
+    let mut overlay = Source::new(*next_id, SourceKind::Browser, *next_id as usize);
+    *next_id += 1;
+    overlay.name = "AI Host".into();
+    overlay.x = 0.0; overlay.y = 0.0; overlay.w = 1.0; overlay.h = 1.0;
+    overlay.media_path = "http://localhost:3000/ai-host.html".into();
+    Scene { name: "AI Host".into(), sources: vec![overlay] }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
