@@ -3,12 +3,13 @@
 //! Alur jujur: canvas program dirender sebagai frame RGB mentah di thread
 //! latar (latar gradasi + kotak tiap source yang terlihat + indikator REC),
 //! dipipe ke ffmpeg, ditambah overlay teks nama scene + timecode
-//! (drawtext, bila font ditemukan) dan audio senyap. Stop menutup pipe
+//! (drawtext, bila font ditemukan) dan audio PCM campuran dari mixer
+//! (TCP localhost) bila tersedia. Stop menutup pipe
 //! sehingga ffmpeg memfinalisasi file MP4 (libx264/AAC) atau WebM
 //! (libvpx-vp9/Opus). Log rekaman ditulis di file `.log` pendamping.
 //!
-//! Ini BUKAN capture kamera/layar asli — source perangkat belum terhubung
-//! ke capture asli; yang direkam adalah representasi canvas AdiLive.
+//! Source capture yang framenya tersedia dikomposit dari frame asli;
+//! source lain dirender sebagai kotak layout.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct RecSource {
+    pub id: u64,
     pub name: String,
     pub kind_label: String,
     pub color: [u8; 3],
@@ -30,7 +32,7 @@ pub struct RecSource {
     pub visible: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RecConfig {
     pub output_dir: PathBuf,
     pub format: String, // "mp4" | "webm"
@@ -41,6 +43,13 @@ pub struct RecConfig {
     pub scene_name: String,
     pub sources: Vec<RecSource>,
     pub filename_prefix: String,
+    /// Port TCP localhost PCM s16le 48kHz stereo dari audio engine.
+    pub audio_tcp_port: Option<u16>,
+    pub audio_bitrate_kbps: u32,
+    /// Provider frame capture asli per source id: (rgb24, w, h).
+    pub frame_provider: Option<
+        std::sync::Arc<dyn Fn(u64) -> Option<(std::sync::Arc<Vec<u8>>, u32, u32)> + Send + Sync>,
+    >,
 }
 
 pub struct Recorder {
@@ -100,8 +109,12 @@ impl Recorder {
             args.join(" ")
         ));
         log.push_str(
-            "Catatan: frame adalah render canvas AdiLive (bukan capture \
-             kamera/layar asli); audio senyap.\n",
+            if cfg.audio_tcp_port.is_some() {
+                "Catatan: audio PCM campuran mixer AdiLive via TCP localhost; \
+                 frame capture asli dikomposit bila tersedia.\n"
+            } else {
+                "Catatan: audio engine tidak tersedia, trek audio senyap.\n"
+            },
         );
         std::fs::write(&log_path, &log)
             .map_err(|e| format!("gagal menulis log {}: {e}", log_path.display()))?;
@@ -130,6 +143,7 @@ impl Recorder {
         let frames_counter = Arc::clone(&frames_written);
         let (w, h, fps) = (cfg.width, cfg.height, cfg.fps.max(1));
         let sources = cfg.sources.clone();
+        let frame_provider = cfg.frame_provider.clone();
         let writer = std::thread::spawn(move || {
             let frame_dur = Duration::from_millis((1000 / fps.max(1)) as u64);
             let start = Instant::now();
@@ -138,6 +152,9 @@ impl Recorder {
             while !stop_flag.load(Ordering::Relaxed) {
                 let t = start.elapsed().as_secs_f32();
                 render_frame(&mut buf, w, h, t, &sources);
+                if let Some(provider) = &frame_provider {
+                    composite_capture_frames(&mut buf, w, h, &sources, provider.as_ref());
+                }
                 if stdin.write_all(&buf).is_err() {
                     break; // ffmpeg mati / pipe tertutup
                 }
@@ -297,11 +314,19 @@ pub fn build_args(cfg: &RecConfig, out: &Path, font: Option<&Path>) -> Vec<Strin
         cfg.fps.to_string(),
         "-i".into(),
         "pipe:0".into(),
-        "-f".into(),
-        "lavfi".into(),
-        "-i".into(),
-        "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
     ];
+    if let Some(port) = cfg.audio_tcp_port {
+        args.extend([
+            "-f".into(), "s16le".into(), "-ar".into(), "48000".into(),
+            "-ac".into(), "2".into(), "-i".into(),
+            format!("tcp://127.0.0.1:{port}"),
+        ]);
+    } else {
+        args.extend([
+            "-f".into(), "lavfi".into(), "-i".into(),
+            "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
+        ]);
+    }
     if let Some(font) = font {
         let font_esc = font
             .to_string_lossy()
@@ -339,7 +364,7 @@ pub fn build_args(cfg: &RecConfig, out: &Path, font: Option<&Path>) -> Vec<Strin
             "-c:a".into(),
             "libopus".into(),
             "-b:a".into(),
-            "96k".into(),
+            format!("{}k", cfg.audio_bitrate_kbps.clamp(64, 320)),
         ]);
     } else {
         args.extend([
@@ -354,7 +379,7 @@ pub fn build_args(cfg: &RecConfig, out: &Path, font: Option<&Path>) -> Vec<Strin
             "-c:a".into(),
             "aac".into(),
             "-b:a".into(),
-            "128k".into(),
+            format!("{}k", cfg.audio_bitrate_kbps.clamp(64, 320)),
             "-movflags".into(),
             "+faststart".into(),
         ]);
@@ -433,6 +458,35 @@ pub fn render_frame(buf: &mut [u8], w: u32, h: u32, t: f32, sources: &[RecSource
     }
 }
 
+/// Komposit frame capture asli (rgb24) ke kotak source, nearest-neighbor.
+pub fn composite_capture_frames(
+    buf: &mut [u8], w: u32, h: u32, sources: &[RecSource],
+    provider: &dyn Fn(u64) -> Option<(std::sync::Arc<Vec<u8>>, u32, u32)>,
+) {
+    let (w, h) = (w as usize, h as usize);
+    for s in sources.iter().filter(|s| s.visible) {
+        let Some((frame, fw, fh)) = provider(s.id) else { continue };
+        if fw == 0 || fh == 0 || frame.len() < (fw * fh * 3) as usize { continue; }
+        let x0 = (s.x.clamp(0.0, 1.0) * w as f32) as usize;
+        let y0 = (s.y.clamp(0.0, 1.0) * h as f32) as usize;
+        let x1 = (((s.x + s.w).clamp(0.0, 1.0)) * w as f32) as usize;
+        let y1 = (((s.y + s.h).clamp(0.0, 1.0)) * h as f32) as usize;
+        if x1 <= x0 || y1 <= y0 { continue; }
+        let a = s.opacity.clamp(0.0, 1.0);
+        for y in y0..y1.min(h) {
+            let sy = ((y - y0) * fh as usize / (y1 - y0)).min(fh as usize - 1);
+            for x in x0..x1.min(w) {
+                let sx = ((x - x0) * fw as usize / (x1 - x0)).min(fw as usize - 1);
+                let si = (sy * fw as usize + sx) * 3;
+                let di = (y * w + x) * 3;
+                for c in 0..3 {
+                    buf[di + c] = blend(buf[di + c], frame[si + c], a);
+                }
+            }
+        }
+    }
+}
+
 fn blend(dst: u8, src: u8, a: f32) -> u8 {
     (dst as f32 * (1.0 - a) + src as f32 * a).clamp(0.0, 255.0) as u8
 }
@@ -497,6 +551,9 @@ mod tests {
             scene_name: "LIVE: Utama 'tes'".into(),
             sources: Vec::new(),
             filename_prefix: "AdiLive".into(),
+            audio_tcp_port: None,
+            audio_bitrate_kbps: 160,
+            frame_provider: None,
         }
     }
 
@@ -531,6 +588,7 @@ mod tests {
     #[test]
     fn render_frame_changes_over_time() {
         let src = vec![RecSource {
+            id: 7,
             name: "Kamera".into(),
             kind_label: "Kamera".into(),
             color: [200, 30, 30],
@@ -575,6 +633,7 @@ mod tests {
                 bitrate_kbps: 800,
                 scene_name: "Scene Tes".into(),
                 sources: vec![RecSource {
+                    id: 7,
                     name: "Kamera".into(),
                     kind_label: "Kamera".into(),
                     color: [40, 90, 140],
@@ -586,6 +645,9 @@ mod tests {
                     visible: true,
                 }],
                 filename_prefix: "AdiLiveTest".into(),
+                audio_tcp_port: None,
+                audio_bitrate_kbps: 160,
+                frame_provider: None,
             };
             let rec = Recorder::start(cfg).expect("recorder mulai");
             std::thread::sleep(Duration::from_millis(1300));
@@ -596,6 +658,67 @@ mod tests {
             assert!(log_path.is_file(), "log rekaman harus ada");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn args_audio_tcp_and_composite() {
+        let mut c = cfg("mp4");
+        c.audio_tcp_port = Some(45678);
+        let args = build_args(&c, Path::new("/tmp/x.mp4"), None);
+        assert!(args.iter().any(|a| a == "tcp://127.0.0.1:45678"));
+        assert!(!args.iter().any(|a| a.contains("anullsrc")));
+        let src = vec![RecSource { id: 3, name: "Cam".into(), kind_label: "Kamera".into(),
+            color: [0,0,0], x: 0.0, y: 0.0, w: 1.0, h: 1.0, opacity: 1.0, visible: true }];
+        let mut buf = vec![0u8; 4 * 4 * 3];
+        let frame = std::sync::Arc::new(vec![255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        composite_capture_frames(&mut buf, 4, 4, &src, &|id| {
+            assert_eq!(id, 3); Some((frame.clone(), 2, 2))
+        });
+        assert_eq!(&buf[0..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn record_with_tcp_pcm_audio_is_not_silent() {
+        if find_ffmpeg().is_none() { return; }
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut phase = 0f32;
+                for _ in 0..300 {
+                    let mut pcm = Vec::with_capacity(480 * 4);
+                    for _ in 0..480 {
+                        phase += 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
+                        let v = (phase.sin() * 12000.0) as i16;
+                        pcm.extend_from_slice(&v.to_le_bytes());
+                        pcm.extend_from_slice(&v.to_le_bytes());
+                    }
+                    if stream.write_all(&pcm).is_err() { break; }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("adilive-audio-test-{}", std::process::id()));
+        let mut cfg = cfg("mp4");
+        cfg.output_dir = dir.clone();
+        cfg.width = 320; cfg.height = 180; cfg.fps = 10;
+        cfg.audio_tcp_port = Some(port);
+        let rec = Recorder::start(cfg).expect("recorder mulai");
+        std::thread::sleep(Duration::from_millis(1600));
+        let path = rec.stop().expect("recorder stop");
+        let _ = server.join();
+        let out = std::process::Command::new(find_ffmpeg().unwrap())
+            .args(["-i"]).arg(&path)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output().expect("volumedetect");
+        let text = String::from_utf8_lossy(&out.stderr);
+        let mean: f32 = text.lines().find(|l| l.contains("mean_volume"))
+            .and_then(|l| l.split(':').last())
+            .and_then(|v| v.trim().trim_end_matches(" dB").parse().ok())
+            .unwrap_or(-999.0);
+        assert!(mean > -60.0, "audio rekaman senyap, mean_volume={mean} dB\n{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

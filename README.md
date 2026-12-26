@@ -19,7 +19,7 @@ executable with a statically linked CRT and an embedded icon.
 [![Release](https://img.shields.io/github/v/release/0xAstrophile/AdiLive?label=release)](https://github.com/0xAstrophile/AdiLive/releases)
 
 [Download](#installation) · [Features](#features) ·
-[Honest status](#honest-status--what-v100-does-not-do-yet) ·
+[Honest status](#honest-status--what-v110-does-not-do-yet) ·
 [Build from source](#building-from-source) · [Changelog](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md)
 
@@ -32,9 +32,9 @@ executable with a statically linked CRT and an embedded icon.
 
 ![AdiLive UI](docs/screenshot-ui.png)
 
-## Honest status — what v1.0.0 does not do yet
+## Honest status — what v1.1.0 does not do yet
 
-Read this before downloading; AdiLive v1.0.0 is a working local studio,
+Read this before downloading; AdiLive v1.1.0 is a working local studio,
 not yet a TikTok streaming client:
 
 - **The TikTok MediaSDK is not connected and is not bundled.** There is
@@ -42,14 +42,15 @@ not yet a TikTok streaming client:
   a *local* LIVE session: Preview/Program, a local simulated Live Feed,
   a local Pause LIVE overlay, a local Goody Bag draw, and a session
   summary. AdiLive does not download the MediaSDK in this version.
-- **Device sources are layout placeholders.** Camera, game/window
-  capture, capture card, and phone cast sources have full properties
-  and canvas layout, but real capture is not wired up yet. The virtual
-  camera only reports detection status (v4l2loopback on Linux); there
-  is no output driver.
-- **Recording renders the AdiLive canvas** (source boxes plus scene
-  name and timecode overlays) through ffmpeg. It is not a real camera
-  or screen capture, and the recorded audio track is silent.
+- **Real capture needs ffmpeg on PATH.** Camera/capture-card use
+  DirectShow on Windows (Video4Linux2 on Linux); display/game capture
+  uses gdigrab desktop (x11grab on Linux); window capture targets a
+  window title. Phone cast is still a layout placeholder, and the
+  virtual camera only reports detection status.
+- **Desktop audio on Windows** is captured from a DirectShow device
+  such as Stereo Mix or a virtual cable when the PC exposes one;
+  AdiLive does not claim WASAPI loopback. Microphone and other audio
+  devices are captured, mixed, metered, and recorded for real.
 
 Everything listed under Features below does work locally today.
 
@@ -72,15 +73,16 @@ Everything listed under Features below does work locally today.
   Chatbox, Soundboard, Phone Cast — with visibility, lock, layer
   reorder, duplicate, full Properties (name/text/URL/path/device/color/
   opacity/volume, landscape + portrait position), and Filters
-  (blur/sharpen/brightness). Device capture itself is still a
-  placeholder, as noted above.
+  (brightness on canvas; blur/sharpen stored). Camera, display, game,
+  window, and capture-card sources show live ffmpeg capture frames.
 
 ### Audio
 
-- **Audio Mixer**: add/remove channels, gain in dB, mute, monitoring
-  (Off / Monitor only / +Output), Noise Suppression / Echo Cancel /
-  Compressor / Limiter filter toggles, animated VU meters, master gain
-  and ducking in settings.
+- **Audio Mixer**: real device capture via ffmpeg (DirectShow on
+  Windows, PulseAudio/ALSA on Linux), add/remove channels, device name,
+  gain in dB, mute, balance, monitoring (Off / Monitor only / +Output
+  through ffplay), noise gate / compressor / limiter in the mix, real
+  PCM VU meters, and master gain. Echo-cancel is a stored toggle only.
 - **Soundboard**: 6-pad launchpad, local tones via the system player
   (paplay/aplay/ffplay).
 
@@ -100,7 +102,8 @@ Everything listed under Features below does work locally today.
 ### Recording (ffmpeg)
 
 - MP4 (libx264/AAC) or WebM (libvpx-vp9/Opus), 16:9 1280×720 or 9:16
-  720×1280, scene-name + timecode drawtext overlay, companion `.log`
+  720×1280, live capture frames composited into the canvas, mixed
+  device audio (not silent), scene-name + timecode overlay, companion `.log`
   file, stop finalizes the file. Replay Buffer finalizes the current
   segment as a clip and restarts; Clip LIVE without the buffer records
   10 seconds. ffmpeg is an external tool AdiLive calls if present; the
@@ -145,7 +148,7 @@ Download the latest build from
 | File | What it is |
 | --- | --- |
 | `AdiLive-Setup.exe` | Installer (per-user, no admin). Installs to `%LOCALAPPDATA%\Programs\AdiLive`, adds Desktop + Start Menu shortcuts, registers an uninstaller in Settings > Apps. |
-| `AdiLive-Portable-v1.0.0.zip` | Portable build. Unzip anywhere and run `AdiLive\AdiLive.exe`; settings and recordings live in the `data\` folder next to the EXE (the `portable.txt` marker enables this). |
+| `AdiLive-Portable-v1.1.0.zip` | Portable build. Unzip anywhere and run `AdiLive\AdiLive.exe`; settings and recordings live in the `data\` folder next to the EXE (the `portable.txt` marker enables this). |
 | `AdiLive.exe` | The standalone executable (data in `%APPDATA%\AdiLive`). |
 | `*.sha256` / `*.md5` | Checksums for every download above. |
 
@@ -162,7 +165,7 @@ completely clean removal.
 **First run:** pick your UI language and scale in the Welcome modal,
 create a scene, add sources, arrange the dual canvas, check the mixer,
 and try a local LIVE session or an ffmpeg recording. There is no login
-in v1.0.0.
+in v1.1.0.
 
 ## System requirements
 
@@ -252,7 +255,7 @@ nothing published). See [docs/RELEASING.md](docs/RELEASING.md).
 ## Privacy and security
 
 - No AdiLive account, no ads, no telemetry, no analytics.
-- No TikTok login and no MediaSDK in v1.0.0; nothing is downloaded at
+- No TikTok login and no MediaSDK in v1.1.0; nothing is downloaded at
   runtime except the optional update check against GitHub Releases.
 - The LAN remote control is token-protected; only use it on networks
   you trust.
@@ -269,9 +272,9 @@ nothing published). See [docs/RELEASING.md](docs/RELEASING.md).
   `.log` file next to the output says what ffmpeg reported.
 - **SmartScreen blocks the installer** — expected for unsigned builds;
   verify the checksum, then More info → Run anyway.
-- **"Start LIVE" does not stream to TikTok** — correct for v1.0.0: LIVE
+- **"Start LIVE" does not stream to TikTok** — correct for v1.1.0: LIVE
   is local only until the MediaSDK integration lands (see
-  [Honest status](#honest-status--what-v100-does-not-do-yet)).
+  [Honest status](#honest-status--what-v110-does-not-do-yet)).
 
 ## Project structure
 

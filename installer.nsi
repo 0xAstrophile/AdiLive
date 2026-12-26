@@ -2,7 +2,7 @@
 ;
 ; Build:
 ;   makensis installer.nsi
-;   makensis /DAPP_VERSION=1.0.0 installer.nsi
+;   makensis /DAPP_VERSION=1.1.0 installer.nsi
 ;   makensis /DSOURCE_EXE=path\to\AdiLive.exe /DOUT_FILE=dist\AdiLive-Setup.exe installer.nsi
 ; or use packaging\build-installer.ps1, which syncs the version from
 ; Cargo.toml automatically.
@@ -23,7 +23,7 @@ SetCompressor /SOLID lzma
   !define APP_EXE "AdiLive.exe"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.0"
+  !define APP_VERSION "1.1.0"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "Adi Abdilah"

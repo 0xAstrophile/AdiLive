@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "AdiLive";
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 pub const DEFAULT_REPO: &str = "0xAstrophile/AdiLive";
 
 // ---------------------------------------------------------------- sources

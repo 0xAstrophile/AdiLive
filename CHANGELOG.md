@@ -6,6 +6,30 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Added
+- Real video capture through ffmpeg: camera and capture card via
+  DirectShow on Windows (Video4Linux2 on Linux), display/game capture
+  via gdigrab desktop (x11grab on Linux), and window capture by title.
+  Live frames render on both canvases and composite into recordings.
+- Real audio device capture and mixing through ffmpeg (DirectShow on
+  Windows, PulseAudio/ALSA on Linux): per-channel device, gain, mute,
+  balance, noise gate, compressor, limiter, monitor output, master
+  gain, and PCM VU meters.
+- Device picker listing detected cameras, audio devices, and windows;
+  clicking a device adds a capture source bound to it.
+- Recordings now carry the mixed device audio instead of a silent
+  track, at the configured audio bitrate.
+
+### Honest limits
+- Capture and audio require ffmpeg on PATH; without it the app still
+  runs and reports the missing tool.
+- Windows desktop audio needs a DirectShow source such as Stereo Mix
+  or a virtual cable; WASAPI loopback is not claimed.
+- Phone cast, TikTok login/LIVE, and virtual-camera output remain
+  not connected.
+
 ## [1.0.0] - 2026-12-26
 
 First public release of AdiLive, a lightweight native LIVE studio
