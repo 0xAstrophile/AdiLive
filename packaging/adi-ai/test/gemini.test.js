@@ -69,5 +69,21 @@ test('all models 503 once, retry round with backoff then succeeds (queue kept)',
   assert.equal(r.texto, 'Akhirnya bunyi!');
   assert.equal(posts, 3);
   assert.ok(statuses.some(s => s.state === 'retry'));
-  assert.ok(Math.max(...sleeps) >= 800, 'backoff before retry round');
+  assert.ok(Math.max(...sleeps) >= 400, 'backoff before retry round');
+});
+
+test('model list is cached: /models asked once across calls (latency)', async () => {
+  let modelCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/models')) { modelCalls++; return { ok: true, json: async () => ({ models: [{ name: 'models/gemini-3.8-flash' }] }) }; }
+    return { ok: true, status: 200, json: async () => ({ output_text: 'Halo!' }) };
+  };
+  const msg = [{ role: 'user', content: 'hai' }];
+  await geminiChat({ key: 'cache-key-1', messages: msg, fetchImpl });
+  await geminiChat({ key: 'cache-key-1', messages: msg, fetchImpl });
+  await Promise.all([
+    geminiChat({ key: 'cache-key-1', messages: msg, fetchImpl }),
+    geminiChat({ key: 'cache-key-1', messages: msg, fetchImpl }),
+  ]);
+  assert.equal(modelCalls, 1);
 });

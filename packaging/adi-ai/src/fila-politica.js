@@ -14,7 +14,7 @@ const QUEUE_PRIORITY = {
   meta: 104, // meta da live batida
   gift: 100,
   milestone: 90,
-  comment: 80,
+  comment: 105, // komentar langsung dibaca: di atas gift kecil, di bawah gift besar/meta
   memoria: 75, // confirmação de !lembrar / !esquecer (resposta a um pedido de quem está no chat)
   share: 60,
   challenge: 55, // anúncio do desafio

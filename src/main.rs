@@ -504,6 +504,36 @@ impl AdiLive {
             en
         }
     }
+    /// Label akun aktif buat kanan atas + Manage Broadcast:
+    /// "@username" kalau login, kosong kalau belum.
+    fn active_account_label(&self) -> Option<String> {
+        match &self.session {
+            Some(sess) if sess.is_logged_in() && !sess.username.is_empty() => {
+                Some(format!("@{}", sess.username))
+            }
+            Some(sess) if sess.is_logged_in() => Some(self.tr2("Account", "Akun").into()),
+            _ => None,
+        }
+    }
+
+    /// Ganti akun: hapus sesi lama, putus Live Feed, bersihkan
+    /// room/key akun lama, lalu buka login buat akun lain.
+    fn switch_account(&mut self) {
+        platform::delete_session();
+        self.session = None;
+        self.live.disconnect();
+        self.stream_key.clear();
+        self.profile.rtmp_url.clear();
+        self.teddy_username.clear();
+        self.show_account = false;
+        self.show_manage_broadcast = false;
+        self.show_signin = true;
+        self.notice = Some(self.tr2(
+            "Old account signed out. Sign in with the other account.",
+            "Akun lama keluar. Login pakai akun lain.",
+        ).into());
+    }
+
     fn sync_providers(&mut self) {
         fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
             if src.kind.is_capture() {
@@ -1578,6 +1608,26 @@ impl eframe::App for AdiLive {
                             (GREEN, "Ready")
                         };
                         ui.label(egui::RichText::new(label).color(dot).size(12.0).strong());
+                        // Akun aktif + Ganti Akun selalu kelihatan
+                        // kanan atas (dulu terkubur di bawah Settings,
+                        // Adi tidak nemu).
+                        if let Some(acct) = self.active_account_label() {
+                            if ui
+                                .button(self.tr2("Switch Account", "Ganti Akun"))
+                                .on_hover_text(self.tr2(
+                                    "Sign out and sign in with another account",
+                                    "Keluar lalu login pakai akun lain",
+                                ))
+                                .clicked()
+                            {
+                                self.switch_account();
+                            }
+                            ui.label(
+                                egui::RichText::new(acct).color(TEXT).size(12.0).strong(),
+                            );
+                        } else if ui.button("Sign In").clicked() {
+                            self.show_signin = true;
+                        }
                     });
                 });
             });
@@ -2266,6 +2316,12 @@ impl AdiLive {
 
     fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
         dock_header(ui, self.tr("controls"));
+        // Panel bawah pendek di layar Adi: isi Controls bisa
+        // di-scroll, tombol penting tidak ketutup panel.
+        egui::ScrollArea::vertical()
+            .id_salt("dock_controls_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         let stream_label = if stats.streaming {
             format!("Stop Streaming {}", fmt_duration(stats.stream_secs))
         } else {
@@ -2359,29 +2415,21 @@ impl AdiLive {
         } else {
             "Start Recording".into()
         };
-        if ui
-            .add_sized([ui.available_width(), 22.0], egui::Button::new(rec_label))
-            .clicked()
-        {
-            self.toggle_record();
-        }
         ui.horizontal(|ui| {
-            let studio_btn =
-                egui::Button::new("Studio Mode").fill(if self.studio_mode { BLUE } else { PANEL2 });
             if ui
-                .add_sized([ui.available_width() * 0.52, 22.0], studio_btn)
+                .add_sized(
+                    [ui.available_width() * 0.58, 22.0],
+                    egui::Button::new(rec_label),
+                )
                 .clicked()
             {
-                self.studio_mode = !self.studio_mode;
-                if !self.studio_mode {
-                    self.program_scene = self.profile.active_scene;
-                }
+                self.toggle_record();
             }
             if ui
-                .add_sized([ui.available_width(), 22.0], egui::Button::new("Settings"))
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Boost"))
                 .clicked()
             {
-                self.show_settings = true;
+                self.show_boost = true;
             }
         });
         ui.horizontal(|ui| {
@@ -2413,11 +2461,34 @@ impl AdiLive {
                     self.show_signin = true;
                 }
             }
+            if self.active_account_label().is_some()
+                && ui
+                    .add_sized(
+                        [ui.available_width(), 22.0],
+                        egui::Button::new(self.tr2("Switch Account", "Ganti Akun")),
+                    )
+                    .clicked()
+            {
+                self.switch_account();
+            }
+        });
+        ui.horizontal(|ui| {
+            let studio_btn =
+                egui::Button::new("Studio Mode").fill(if self.studio_mode { BLUE } else { PANEL2 });
             if ui
-                .add_sized([ui.available_width(), 22.0], egui::Button::new("Boost"))
+                .add_sized([ui.available_width() * 0.52, 22.0], studio_btn)
                 .clicked()
             {
-                self.show_boost = true;
+                self.studio_mode = !self.studio_mode;
+                if !self.studio_mode {
+                    self.program_scene = self.profile.active_scene;
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Settings"))
+                .clicked()
+            {
+                self.show_settings = true;
             }
         });
         ui.horizontal(|ui| {
@@ -2455,6 +2526,7 @@ impl AdiLive {
                 self.refresh_devices();
             }
         });
+            });
     }
 
     fn live_feed(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
@@ -5278,6 +5350,53 @@ impl AdiLive {
                     .color(TEXT),
                 );
                 ui.add_space(4.0);
+                // Akun aktif + Ganti Akun jelas di atas, tidak
+                // perlu berburu tombol di panel bawah.
+                ui.horizontal(|ui| {
+                    match self.active_account_label() {
+                        Some(acct) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {acct}",
+                                    self.tr2("Active account", "Akun aktif")
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(
+                                            self.tr2("Switch Account", "Ganti Akun"),
+                                        )
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                    )
+                                    .fill(BLUE),
+                                )
+                                .clicked()
+                            {
+                                self.switch_account();
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(
+                                    self.tr2("Not signed in.", "Belum login."),
+                                )
+                                .size(13.0)
+                                .strong()
+                                .color(AMBER),
+                            );
+                            if ui.button("Sign In").clicked() {
+                                self.show_manage_broadcast = false;
+                                self.show_signin = true;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("Title (max 32 characters)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.broadcast_title);
                 ui.label(egui::RichText::new("Category").size(11.5).color(DIM));
@@ -5877,11 +5996,7 @@ impl AdiLive {
                                 }
                             }
                             if ui.button(self.tr2("Switch Account", "Ganti Akun")).clicked() {
-                                platform::delete_session();
-                                self.session = None;
-                                self.live.disconnect();
-                                self.show_account = false;
-                                self.show_signin = true;
+                                self.switch_account();
                             }
                             if ui.button(self.tr2("Log Out", "Keluar")).clicked() {
                                 platform::delete_session();

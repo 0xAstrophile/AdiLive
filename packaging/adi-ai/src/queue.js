@@ -255,13 +255,28 @@ export class ThankQueue {
   // escolha do próximo continua sendo na hora (se chegar algo mais importante, ele passa
   // na frente e o preparo adiantado só fica guardado para quando a vez dele chegar).
   #adiantarProximo() {
-    if (this.stopped || this.pausada || this.adiantados.size > 0 || this.items.length === 0) return;
-    const proximo = this.items[indiceDoProximo(this.items)];
-    const promessa = this.#preparar(proximo.event).catch((e) => {
-      log('fila', `erro ao preparar ${proximo.event.type} adiantado: ${e.message}`);
-      return null;
-    });
-    this.adiantados.set(proximo.seq, promessa);
+    if (this.stopped || this.pausada || this.items.length === 0) return;
+    // Prefetch paralel sampai 3 item teratas (Gemini+TTS): saat fala
+    // sekarang selesai, berikutnya sudah siap bunyi, tidak nunggu
+    // persiapan lagi. Reproduksi tetap satu per vez.
+    const ordenados = [...this.items].sort(
+      (a, b) => b.priority - a.priority || a.seq - b.seq,
+    );
+    for (const proximo of ordenados.slice(0, 3)) {
+      if (this.adiantados.size >= 3) break;
+      if (this.adiantados.has(proximo.seq)) continue;
+      const t0 = Date.now();
+      const promessa = this.#preparar(proximo.event)
+        .then((pronto) => {
+          log('fila', `prefetch ${proximo.event.type} siap ${Date.now() - t0}ms`);
+          return pronto;
+        })
+        .catch((e) => {
+          log('fila', `erro ao preparar ${proximo.event.type} adiantado: ${e.message}`);
+          return null;
+        });
+      this.adiantados.set(proximo.seq, promessa);
+    }
   }
 
   async #drain() {
@@ -279,8 +294,11 @@ export class ThankQueue {
       try {
         const adiantado = this.adiantados.get(item.seq);
         this.adiantados.delete(item.seq);
+        this.#adiantarProximo(); // prefetch item berikutnya paralel
         this.preparando = true;
+        const tPrep = Date.now();
         vez.pronto = await (adiantado || this.#preparar(event)).finally(() => (this.preparando = false));
+        log('fila', `${event.type} ${quem(event)}: antre ${tPrep - item.at}ms, siap ${Date.now() - item.at}ms sejak masuk${adiantado ? ' (prefetch)' : ''}`);
         if (vez.pronto && this.pausada && !vez.cancelado) {
           // Pausou enquanto preparava: o anúncio pronto espera a retomada (não se perde)...
           await this.#esperarRetomada();
@@ -372,8 +390,9 @@ export class ThankQueue {
     // O card do overlay entra na mesma conta: a duração dele era só um chute do
     // buildAnnouncement, então uma frase longa da IA terminava com o card já fora da tela.
     const duracoes = [];
+    const durMedidas = await Promise.all(audioFiles.map((f) => audioDurationSeconds(f)));
     for (let i = 0; i < audioFiles.length; i++) {
-      const dur = await audioDurationSeconds(audioFiles[i]);
+      const dur = durMedidas[i];
       // ffprobe funcionando e sem conseguir ler o arquivo = áudio corrompido. Pula em vez de
       // "tocar" em 0,1s; se veio do cache de voz, apaga para ser gerado de novo na próxima vez.
       if (dur === null && (await ffprobeFunciona())) {
@@ -383,6 +402,7 @@ export class ThankQueue {
           fs.promises.unlink(arq).catch(() => {});
         }
         audioFiles.splice(i, 1);
+        durMedidas.splice(i, 1);
         i--;
         continue;
       }

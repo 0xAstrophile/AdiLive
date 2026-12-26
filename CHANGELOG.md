@@ -4,6 +4,45 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.11]
+
+Visible account switching.
+
+- The active account (@username) and a Switch Account button are
+  now always visible at the top right, next to the Ready/LIVE
+  status. Previously the account button was buried below Settings
+  in the Controls panel and easy to miss.
+- Manage Broadcast now shows the active account at the top with a
+  clear Switch Account button (or Sign In when signed out).
+- Controls panel hierarchy cleaned up and made scrollable, so
+  important buttons are never cut off at the bottom of the dock:
+  Start Streaming, Prepare Adi AI, Manage Broadcast/Pause, the
+  account row (@username + Switch Account), Recording/Boost,
+  Studio Mode/Settings, Virtual Camera/Refresh.
+- Fast comment response: the Gemini model list is cached per key
+  for 10 minutes (it was re-fetched before every call, so one
+  comment cost four sequential HTTP requests), moderation and the
+  reply now run in parallel (the reply is only spoken when
+  moderation passes), Gemini calls no longer queue behind gift/idle
+  phrases, comments outrank small gifts, the queue prefetches the
+  next three items (Gemini + TTS) in parallel while one speaks,
+  audio durations are measured in parallel, and fallback hops are
+  shorter. Queue and preparation times are logged per event.
+  Simulated benchmark (300 ms model list, 600 ms Gemini call):
+  comment moderation+reply drops from ~1800 ms sequential to
+  ~600 ms parallel with the model list asked once.
+- Personas actually work: every Manage Broadcast persona
+  (Penyayang, Sarjana, Peramal, Komedian, Motivator, Disco) now has
+  a strong style directive and example in the Gemini system prompt
+  (Disco previously fell back to the default persona), and every
+  answer is validated against the persona and language before it
+  is spoken, with one correction retry and then the fixed-phrase
+  fallback. Peramal may never promise certainty. Button audit:
+  no empty click handlers and no dummy controls in the app.
+- Switching accounts signs out the old session, disconnects the
+  Live Feed, clears the old account's room URL, stream key, and
+  Adi AI username, then opens sign-in for the other account.
+
 ## [1.4.10]
 
 Indonesian narration and Micin-style overlay polish.

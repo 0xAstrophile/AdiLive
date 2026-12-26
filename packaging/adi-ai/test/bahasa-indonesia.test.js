@@ -38,3 +38,18 @@ test('label visual Inggris contoh, narasi Indonesia', () => {
   for (const kata of ['LISTENING', 'SPEAKING', 'Gift goal', 'NEON PINK', 'MAHKOTA 3D']) assert.ok(html.includes(kata), kata);
   assert.match(html, /el\.textContent=on\?'— SPEAKING —':'— LISTENING —'/);
 });
+
+import { PERSONAS, validasiPersona } from '../src/llm.js';
+test('semua persona tombol Manage Broadcast ada definisinya (termasuk disco)', () => {
+  for (const id of ['penyayang','sarjana','peramal','komedian','motivator','disco']) {
+    assert.ok(PERSONAS[id]?.gaya, id);
+    assert.ok(PERSONAS[id]?.contoh, id);
+  }
+});
+test('validasi persona menolak jawaban nyeleneh', () => {
+  assert.ok(validasiPersona('Bem-vindo, galera!', 'disco'));
+  assert.ok(validasiPersona('Kamu pasti akan kaya tahun ini', 'peramal'));
+  assert.equal(validasiPersona('Aura kamu sepertinya cerah, mungkin ada kabar baik', 'peramal'), null);
+  assert.ok(validasiPersona('Aura kamu bagus sekali', 'sarjana'));
+  assert.equal(validasiPersona('Sayang, makasih sudah mampir ya', 'penyayang'), null);
+});

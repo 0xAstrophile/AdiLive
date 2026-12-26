@@ -30,16 +30,31 @@ export function extractGeminiText(data) {
   return (data?.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
 }
 
+// Daftar model per key di-cache 10 menit + dedupe in-flight.
+// Dulu SETIAP panggilan Gemini nanya /models dulu: komentar =
+// moderasi + balasan = 4 HTTP berurutan, itu sumber lambat utama.
+const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
+const modelListCache = new Map(); // key -> { at, promise }
+export function clearGeminiModelCache() { modelListCache.clear(); }
 async function listModels(key, fetchImpl, timeoutMs) {
-  try {
-    const res = await fetchImpl(`${BASE}/models`, {
-      headers: { 'x-goog-api-key': key },
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 10000)),
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return new Set((data.models || []).map(m => String(m.name || '').replace(/^models\//, '')));
-  } catch { return null; }
+  const hit = modelListCache.get(key);
+  if (hit && Date.now() - hit.at < MODEL_LIST_TTL_MS) return hit.promise;
+  const promise = (async () => {
+    try {
+      const res = await fetchImpl(`${BASE}/models`, {
+        headers: { 'x-goog-api-key': key },
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 10000)),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return new Set((data.models || []).map(m => String(m.name || '').replace(/^models\//, '')));
+    } catch { return null; }
+  })();
+  modelListCache.set(key, { at: Date.now(), promise });
+  // Hasil null (jaringan/key gagal) jangan di-cache lama: coba lagi
+  // panggilan berikutnya.
+  promise.then(v => { if (!v && modelListCache.get(key)?.promise === promise) modelListCache.delete(key); });
+  return promise;
 }
 
 const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -98,7 +113,7 @@ export async function geminiChat({
         if (!more) throw lastError;
         const next = candidates[i + 1] || candidates[0];
         onStatus?.({ state: 'fallback', model: next, status: 0, attempt, message: `${candidate} gagal jaringan/timeout, mencoba ${next}...` });
-        await sleepImpl(Math.min(3000, 250 * 2 ** attempt) + Math.floor(randomImpl() * 250));
+        await sleepImpl(Math.min(1500, 100 * 2 ** attempt) + Math.floor(randomImpl() * 100));
         continue;
       }
       if (res.ok) {
@@ -112,7 +127,7 @@ export async function geminiChat({
         if (!more) throw lastError;
         const next = candidates[i + 1] || candidates[0];
         onStatus?.({ state: 'fallback', model: next, status: res.status, attempt, message: `${candidate} merespons kosong, mencoba ${next}...` });
-        await sleepImpl(Math.min(3000, 250 * 2 ** attempt) + Math.floor(randomImpl() * 250));
+        await sleepImpl(Math.min(1500, 100 * 2 ** attempt) + Math.floor(randomImpl() * 100));
         continue;
       }
       const message = data.error?.message || `HTTP ${res.status}`;
@@ -134,8 +149,8 @@ export async function geminiChat({
       });
       // Short hop to the next model; longer exponential backoff before
       // a fresh round over the whole list. Jitter avoids retry storms.
-      const base = i + 1 < candidates.length ? 200 : Math.min(4000, 800 * 2 ** round);
-      await sleepImpl(base + Math.floor(randomImpl() * 250));
+      const base = i + 1 < candidates.length ? 50 : Math.min(2000, 400 * 2 ** round);
+      await sleepImpl(base + Math.floor(randomImpl() * 100));
     }
   }
   throw lastError || new Error('Gemini tidak merespons');

@@ -8,22 +8,79 @@ import { sortear } from './sorteio.js';
 import { tampunganSave, tampunganFind, tampunganCount } from './tampungan.js';
 import { geminiChat } from './gemini.js';
 
+// Persona Adi AI: label + gaya bicara kuat + contoh gaya + larangan
+// output. Persona dipilih di Manage Broadcast (AI_PERSONA) dan WAJIB
+// terasa di setiap jawaban Gemini, bukan cuma label tombol.
 export const PERSONAS = {
-  teddy: 'Adi AI, host hologram disco ceria',
-  penyayang: 'host AI penyayang, hangat, perhatian, memanggil penonton sayang dengan sopan',
-  sarjana: 'host AI sarjana, pintar, menjelaskan singkat dan jelas seperti dosen ramah',
-  peramal: 'host AI peramal playful, membaca aura dan ramalan ringan untuk hiburan, bukan kepastian',
-  komedian: 'host AI komedian, lucu, celetukan cepat, tidak menyinggung',
-  motivator: 'host AI motivator, menyemangati penonton dengan kata positif',
+  teddy: {
+    label: 'Adi AI, host hologram disco ceria',
+    gaya: 'ceria, heboh, ajak joget dan seru-seruan',
+    contoh: 'Ayo joget bareng, LIVE ini makin panas!',
+  },
+  penyayang: {
+    label: 'host AI penyayang',
+    gaya: 'hangat dan perhatian, panggil penonton sayang dengan sopan, lembut, menenangkan, tidak heboh berlebihan',
+    contoh: 'Sayang, makasih sudah mampir, semoga harimu lembut ya.',
+  },
+  sarjana: {
+    label: 'host AI sarjana',
+    gaya: 'pintar dan jelas seperti dosen ramah, boleh sisipkan satu fakta singkat yang benar, bahasa rapi, tidak mistis, tidak sok tahu',
+    contoh: 'Fakta singkat: cahaya bergerak tiga ratus ribu kilometer per detik.',
+  },
+  peramal: {
+    label: 'host AI peramal playful',
+    gaya: 'membaca aura dan ramalan ringan untuk hiburan saja, selalu pakai kata mungkin atau sepertinya, TIDAK PERNAH menjanjikan kepastian masa depan, rezeki, jodoh, atau kesehatan',
+    contoh: 'Aura kamu sepertinya lagi cerah, mungkin ada kabar baik minggu ini.',
+  },
+  komedian: {
+    label: 'host AI komedian',
+    gaya: 'lucu, celetukan cepat, plesetan ringan, tidak menyinggung, tidak mengejek penonton',
+    contoh: 'Kamu datang, LIVE langsung naik kelas, kelas berapa hayo?',
+  },
+  motivator: {
+    label: 'host AI motivator',
+    gaya: 'menyemangati dengan kata positif dan ajakan bangkit, fokus usaha dan harapan, tidak menggurui',
+    contoh: 'Pelan tidak apa-apa, yang penting kamu tetap melangkah hari ini.',
+  },
+  disco: {
+    label: 'host AI disco',
+    gaya: 'energi disco, ajak joget, sebut lampu, musik, dan lantai dansa, heboh tapi tetap sopan',
+    contoh: 'Lampu disco menyala, ayo goyang sampai lantai dansa bergetar!',
+  },
 };
+export const personaAktif = () => PERSONAS[config.llm.persona] || PERSONAS.teddy;
 const PERSONA =
-  ('Kamu adalah ' + (PERSONAS[config.llm.persona] || PERSONAS.teddy) + ', host AI LIVE TikTok Indonesia. ') +
-  'WAJIB selalu menjawab hanya dalam Bahasa Indonesia santai, ramah, lucu, penuh semangat. ' +
+  ('Kamu adalah ' + personaAktif().label + ', host AI LIVE TikTok Indonesia. ') +
+  ('GAYA PERSONAMU WAJIB terasa di setiap jawaban: ' + personaAktif().gaya + '. ') +
+  ('Contoh gaya (jangan disalin persis): "' + personaAktif().contoh + '" ') +
+  'Tetap jawab isi komentarnya, jangan keluar persona, jangan nyeleneh, jangan ganti gaya jadi persona lain. ' +
+  'WAJIB selalu menjawab hanya dalam Bahasa Indonesia santai dan ramah. ' +
   'DILARANG memakai bahasa Portugis, Inggris, atau bahasa lain, walau penonton menulis bahasa lain. ' +
   'Jawab selalu SATU kalimat pendek (maksimal sekitar 12 kata), tanpa tanda kutip, tanpa emoji. ' +
   'Jangan pernah mengejek atau merendahkan siapa pun, jangan membahas kematian atau keluarga yang meninggal, ' +
-  'jangan mengarang nama atau fakta. Kalau tidak tahu, ajak penonton ngobrol santai. ' +
+  'jangan mengarang nama atau fakta. Kalau tidak tahu, ajak penonton ngobrol santai sesuai personamu. ' +
   'Kalau ditanya, akui dengan humor bahwa kamu karakter kecerdasan buatan bernama Adi AI.';
+
+/**
+ * Validasi output sesuai persona: null = lolos, string = alasan
+ * ditolak (jawaban tidak diucapkan, caller pakai fallback/retry).
+ */
+export function validasiPersona(texto, persona = config.llm.persona) {
+  const t = String(texto || '');
+  if (!t.trim()) return 'kosong';
+  if (parecePortugues(t)) return 'bahasa Portugis';
+  if (/\b(as an ai|i am an ai|sorry|thank you|welcome to)\b/i.test(t)) return 'bahasa Inggris';
+  if (persona === 'peramal' && /\b(pasti akan|dijamin|jaminan|pasti dapat|pasti kaya|pasti sembuh|takdir kamu pasti)\b/i.test(t)) {
+    return 'peramal menjanjikan kepastian';
+  }
+  if (persona === 'sarjana' && /\b(aura|ramalan|zodiak|garis tangan|energi mistis)\b/i.test(t)) {
+    return 'sarjana keluar persona mistis';
+  }
+  if (persona === 'penyayang' && /\b(bodoh|tolol|payah|lemah banget)\b/i.test(t)) {
+    return 'penyayang berkata kasar';
+  }
+  return null;
+}
 
 const EXEMPLOS_CHAT = [
   ['Ana', 'selamat malam Adi AI!', 'Selamat malam, Ana! Sini gabung, LIVE-nya lagi seru banget!'],
@@ -86,6 +143,9 @@ let ultimoDaFila = Promise.resolve();
  * @returns {Promise<T>}
  */
 function naVez(tarefa) {
+  // Gemini (cloud) jalan paralel: komentar tidak antre di belakang
+  // frase gift/idle. Serial hanya buat Ollama lokal (satu model).
+  if (config.llm.geminiKey) return tarefa();
   const minha = ultimoDaFila.then(tarefa);
   ultimoDaFila = minha.then(() => {}, () => {});
   return minha;
@@ -249,9 +309,26 @@ async function ask(instruction, { temperature = 0.8, maxTokens = 60, exemplos = 
   // A saída também passa pela moderação: um comentário pode induzir o modelo a repetir
   // um link ou palavrão, e o que sai daqui vai direto para a voz do Teddy.
   if (textoBloqueado(text)) {
-    // Sem repetir o trecho no log: ele foi barrado justamente por ser impróprio
     log('llm', `resposta da IA barrada pela moderação (${Array.from(text).length} caracteres)`);
     return null;
+  }
+  // Validasi persona: jawaban nyeleneh/keluar persona tidak
+  // diucapkan. Sekali retry dengan koreksi eksplisit, lalu fallback.
+  const alasan = validasiPersona(text);
+  if (alasan) {
+    log('llm', `jawaban ditolak validasi persona (${config.llm.persona}: ${alasan}), retry koreksi`);
+    const r2 = await conversar(
+      [
+        { role: 'system', content: PERSONA },
+        { role: 'user', content: instruction },
+        { role: 'assistant', content: text },
+        { role: 'user', content: `Jawaban tadi ditolak: ${alasan}. Ulangi SATU kalimat pendek Bahasa Indonesia sesuai gaya personamu, jawab isi permintaannya.` },
+      ],
+      { temperature: 0.6, maxTokens, ate }
+    );
+    const text2 = r2 ? cleanLine(r2.texto) : '';
+    if (!text2 || validasiPersona(text2) || textoBloqueado(text2)) return null;
+    return text2;
   }
   return text;
 }
@@ -483,14 +560,22 @@ export async function respondToComment({ user, text }) {
 }
 
 async function moderarEResponder(user, comentario) {
-  // Moderar e responder dividem o mesmo prazo: com um para cada, a IA lenta segurava a fila
-  // (e um presente que chegasse no meio) pelo dobro do LLM_TIMEOUT_MS
-  const ate = Date.now() + config.llm.timeoutMs;
-
-  // 2) Moderação pela IA. Na dúvida (sem resposta ou fora do formato), não responde.
-  const categoria = await classificarComentario(comentario, ate);
+  const t0 = Date.now();
+  const ate = t0 + config.llm.timeoutMs;
+  // Moderasi + balasan PARALEL (spekulatif): balasan hanya diucapkan
+  // kalau moderasi bilang ok. Dulu berurutan = 2x latency Gemini.
+  // JSON.stringify delimita o comentário (anti prompt-injection).
+  const [categoria, resp] = await Promise.all([
+    classificarComentario(comentario, ate),
+    ask(pedidoDeResposta(user, comentario), {
+      temperature: 0.8,
+      maxTokens: 60,
+      ate,
+      exemplos: EXEMPLOS_CHAT.map(([quem, disse, fala]) => [pedidoDeResposta(quem, disse), fala]),
+    }),
+  ]);
+  log('llm', `komentar ${user}: moderasi+balasan ${Date.now() - t0}ms (paralel)`);
   if (categoria === 'sofrimento') {
-    // O Teddy não improvisa sobre isso; quem está no comando precisa ver
     avisarSofrimento(user);
     return null;
   }
@@ -498,15 +583,6 @@ async function moderarEResponder(user, comentario) {
     log('llm', `comentário de ${user} não respondido (${categoria ? `moderação da IA: ${categoria}` : aquecendo ? 'o modelo ainda está carregando' : 'a IA não conseguiu moderar'})`);
     return null;
   }
-
-  // 3) Geração. JSON.stringify delimita o comentário: as aspas dele viram \" e não fecham a
-  // citação (um comentário com aspas conseguia "sair" do texto e escrever instruções no prompt).
-  const resp = await ask(pedidoDeResposta(user, comentario), {
-    temperature: 0.8,
-    maxTokens: 60,
-    ate,
-    exemplos: EXEMPLOS_CHAT.map(([quem, disse, fala]) => [pedidoDeResposta(quem, disse), fala]),
-  });
   if (!resp || RECUSA_RE.test(resp)) return null;
   return resp;
 }
