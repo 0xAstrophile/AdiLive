@@ -1,7 +1,10 @@
 //! Verified self-update: check GitHub Releases, compare versions,
 //! download the Setup asset and only hand it to the installer after
-//! its SHA256 matches the release's SHA256SUMS.txt. An unverified or
-//! mismatched download is deleted and reported, never executed.
+//! (1) the release's SHA256SUMS.txt carries a valid minisign
+//! signature from the embedded AdiLive release key, and (2) the
+//! installer's SHA256 matches that signed SHA256SUMS.txt. A missing
+//! or invalid signature, or a mismatched download, is refused and
+//! the partial file deleted, never executed.
 
 use std::path::PathBuf;
 
@@ -13,6 +16,13 @@ pub const RELEASES_API_PATH: &str = "/repos/0xAstrophile/AdiLive/releases/latest
 /// 1.0.11 the installer went through the 8 MiB JSON path and every
 /// update failed with "Platform response too large".
 pub const SUMS_CAP_BYTES: u64 = 64 * 1024;
+/// AdiLive release signing public key (minisign format, key id
+/// CB2707F0A9ED1385; same key as `minisign.pub` in the repo root).
+/// SHA256SUMS.txt is only trusted when SHA256SUMS.txt.minisig from
+/// the same release verifies against this key. The private key is
+/// kept outside the repo; releases are signed with
+/// `packaging/sign-release.py`.
+pub const MINISIGN_PUBLIC_KEY: &str = "RWSFE+2p8Acny0zegMtbuc5XbyWbUzgF77T25c4/IuBK5cvRd/e6PG3Z";
 pub const INSTALLER_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +32,7 @@ pub struct ReleaseInfo {
     pub setup_url: String,
     pub setup_name: String,
     pub sums_url: String,
+    pub sums_sig_url: String,
     pub html_url: String,
 }
 
@@ -55,6 +66,7 @@ pub fn parse_release_json(json: &serde_json::Value) -> Result<ReleaseInfo, Strin
     let mut setup_url = String::new();
     let mut setup_name = String::new();
     let mut sums_url = String::new();
+    let mut sums_sig_url = String::new();
     if let Some(assets) = json["assets"].as_array() {
         for a in assets {
             let name = a["name"].as_str().unwrap_or("");
@@ -64,6 +76,8 @@ pub fn parse_release_json(json: &serde_json::Value) -> Result<ReleaseInfo, Strin
                 setup_name = name.to_owned();
             } else if name == "SHA256SUMS.txt" {
                 sums_url = url.to_owned();
+            } else if name == "SHA256SUMS.txt.minisig" {
+                sums_sig_url = url.to_owned();
             }
         }
     }
@@ -76,6 +90,7 @@ pub fn parse_release_json(json: &serde_json::Value) -> Result<ReleaseInfo, Strin
         setup_url,
         setup_name,
         sums_url,
+        sums_sig_url,
         html_url: json["html_url"].as_str().unwrap_or("").to_owned(),
     })
 }
@@ -97,122 +112,40 @@ pub fn verify_bytes(bytes: &[u8], expected_hex: &str) -> bool {
     sha256_hex(bytes) == expected_hex.to_lowercase()
 }
 
-// ---- SHA-256 (own implementation, FIPS 180-4; test vectors below) ----
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
+// ---- SHA-256 via the audited `sha2` crate (RustCrypto) ----
 
 /// Incremental SHA-256 so a streamed installer is hashed while it is
 /// written, never held whole in memory.
 pub struct Sha256 {
-    h: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total: u64,
+    inner: sha2::Sha256,
 }
 
 impl Sha256 {
     pub fn new() -> Self {
+        use sha2::Digest as _;
         Self {
-            h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total: 0,
+            inner: sha2::Sha256::new(),
         }
     }
 
-    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
-        debug_assert_eq!(chunk.len(), 64);
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
-            h[i] = h[i].wrapping_add(*v);
-        }
+    pub fn update(&mut self, data: &[u8]) {
+        use sha2::Digest as _;
+        self.inner.update(data);
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total = self.total.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let want = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + want].copy_from_slice(&data[..want]);
-            self.buf_len += want;
-            data = &data[want..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.h, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            Self::compress(&mut self.h, &data[..64]);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
+    pub fn finalize_hex(self) -> String {
+        use sha2::Digest as _;
+        self.inner
+            .finalize()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
     }
+}
 
-    pub fn finalize_hex(mut self) -> String {
-        let bit_len = self.total.wrapping_mul(8);
-        // Padding must not count toward total; feed bytes manually.
-        let mut pad = vec![0x80u8];
-        while (self.buf_len + pad.len()) % 64 != 56 {
-            pad.push(0);
-        }
-        pad.extend_from_slice(&bit_len.to_be_bytes());
-        let saved = self.total;
-        self.update(&pad);
-        self.total = saved;
-        debug_assert_eq!(self.buf_len, 0);
-        self.h.iter().map(|v| format!("{v:08x}")).collect()
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -278,7 +211,10 @@ fn download_to(url: &str, max_bytes: u64, out: &mut dyn std::io::Write) -> Resul
                 current = loc.clone();
                 continue;
             }
-            return Err(format!("download redirect without Location (HTTP {})", outcome.status));
+            return Err(format!(
+                "download redirect without Location (HTTP {})",
+                outcome.status
+            ));
         }
         if outcome.status != 200 {
             return Err(format!("download failed: HTTP {}", outcome.status));
@@ -302,6 +238,28 @@ pub fn check_latest() -> Result<ReleaseInfo, String> {
     parse_release_json(&resp.json()?)
 }
 
+/// Verify the minisign signature (`SHA256SUMS.txt.minisig` content)
+/// over the exact SHA256SUMS.txt bytes, against the embedded
+/// release public key. Prehashed ("ED") signatures only, as
+/// produced by `packaging/sign-release.py`; legacy mode is refused.
+pub fn verify_sums_signature(sums: &[u8], signature_text: &str) -> Result<(), String> {
+    verify_sums_signature_with_key(sums, signature_text, MINISIGN_PUBLIC_KEY)
+}
+
+fn verify_sums_signature_with_key(
+    sums: &[u8],
+    signature_text: &str,
+    public_key_b64: &str,
+) -> Result<(), String> {
+    let public_key = minisign_verify::PublicKey::from_base64(public_key_b64)
+        .map_err(|e| format!("embedded release public key is invalid: {e:?}"))?;
+    let signature = minisign_verify::Signature::decode(signature_text)
+        .map_err(|e| format!("SHA256SUMS.txt.minisig is malformed: {e:?}"))?;
+    public_key.verify(sums, &signature, false).map_err(|e| {
+        format!("SHA256SUMS.txt signature verification failed ({e:?}); refusing update")
+    })
+}
+
 /// Download + verify the Setup asset, streaming it to a `.part` file
 /// while hashing. On success returns the verified installer path in
 /// the temp folder; on any mismatch/over-cap/truncation the partial
@@ -310,22 +268,35 @@ pub fn download_verified_setup(info: &ReleaseInfo) -> Result<PathBuf, String> {
     if info.sums_url.is_empty() {
         return Err("release has no SHA256SUMS.txt; refusing unverified update".into());
     }
+    if info.sums_sig_url.is_empty() {
+        return Err("release has no SHA256SUMS.txt.minisig; refusing unsigned update".into());
+    }
     let mut sums_bytes = Vec::new();
     download_to(&info.sums_url, SUMS_CAP_BYTES, &mut sums_bytes)?;
+    let mut sig_bytes = Vec::new();
+    download_to(&info.sums_sig_url, SUMS_CAP_BYTES, &mut sig_bytes)?;
+    let sig_text = String::from_utf8(sig_bytes)
+        .map_err(|_| "SHA256SUMS.txt.minisig is not valid UTF-8".to_string())?;
+    // Authenticate the sums file BEFORE trusting any hash inside it.
+    verify_sums_signature(&sums_bytes, &sig_text)?;
     let sums = String::from_utf8_lossy(&sums_bytes).into_owned();
     let expected = expected_hash(&sums, &info.setup_name)
         .ok_or("SHA256SUMS.txt has no entry for the Setup asset")?;
     let path = std::env::temp_dir().join(format!("AdiLive-Setup-{}.exe", info.version));
     let part = path.with_extension("exe.part");
     let result = (|| -> Result<String, String> {
-        let file = std::fs::File::create(&part)
-            .map_err(|e| format!("could not save update: {e}"))?;
+        let file =
+            std::fs::File::create(&part).map_err(|e| format!("could not save update: {e}"))?;
         let mut hasher = Sha256::new();
         {
-            let mut tee = TeeWriter { file, hasher: &mut hasher };
+            let mut tee = TeeWriter {
+                file,
+                hasher: &mut hasher,
+            };
             download_to(&info.setup_url, INSTALLER_CAP_BYTES, &mut tee)?;
             use std::io::Write as _;
-            tee.flush().map_err(|e| format!("could not save update: {e}"))?;
+            tee.flush()
+                .map_err(|e| format!("could not save update: {e}"))?;
         }
         Ok(hasher.finalize_hex())
     })();
@@ -368,7 +339,9 @@ mod tests {
     #[test]
     fn sha256_incremental_matches_one_shot() {
         // Streamed installer hashing: odd-sized chunks, >8 MiB total.
-        let data: Vec<u8> = (0..(9 * 1024 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..(9 * 1024 * 1024 + 37))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let mut h = Sha256::new();
         for chunk in data.chunks(65_537) {
             h.update(chunk);
@@ -391,11 +364,14 @@ mod tests {
             "html_url": "https://github.com/0xAstrophile/AdiLive/releases/tag/v1.0.4",
             "assets": [
                 {"name": "AdiLive-Setup.exe", "browser_download_url": "https://example.invalid/setup"},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums"}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums"},
+                {"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://example.invalid/sums.minisig"}
             ]
         });
         let info = parse_release_json(&json).unwrap();
         assert_eq!(info.version, "1.0.4");
+        assert_eq!(info.sums_url, "https://example.invalid/sums");
+        assert_eq!(info.sums_sig_url, "https://example.invalid/sums.minisig");
         let sums = format!(
             "{}  AdiLive-Setup.exe\n{}  other.zip\n",
             "a".repeat(64),
@@ -407,5 +383,45 @@ mod tests {
         );
         assert!(expected_hash(&sums, "missing.exe").is_none());
         assert!(!verify_bytes(b"tampered", &"a".repeat(64)));
+    }
+    /// Signature made by packaging/sign-release.py with the real
+    /// release key over the sample sums below; proves the embedded
+    /// public key, the script, and minisign-verify all agree.
+    const SIGNED_SUMS: &str = concat!(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "  AdiLive-Setup.exe\n"
+    );
+    const SIGNED_SUMS_SIG: &str = "untrusted comment: signature from AdiLive release signing key\nRUSFE+2p8Acny5vfEre7809y0nGvfOYnrF6tNQ/evIbiS9mTdCv2Zx0BYaFruZScTRAT+2SbyKoE/PzbgUI5dt6K+aVkPPIzfw8=\ntrusted comment: timestamp:1798280648\tfile:SHA256SUMS.txt\thashed\n3BpzkKO8cNPC3LWqmdB160M5zLOXhXjEHirP4k8xogLyRuJ1oZ4BwifvGkEXNPFQK99CkMx367y09MY2h5D1Bg==\n";
+
+    #[test]
+    fn minisign_signature_valid_and_tamper_rejected() {
+        verify_sums_signature(SIGNED_SUMS.as_bytes(), SIGNED_SUMS_SIG)
+            .expect("valid signature must verify");
+        // Tampered sums (attacker swaps the installer hash).
+        let tampered = SIGNED_SUMS.replacen('a', "b", 1);
+        assert!(verify_sums_signature(tampered.as_bytes(), SIGNED_SUMS_SIG).is_err());
+        // Tampered signature bytes.
+        let bad_sig = SIGNED_SUMS_SIG.replacen("RUSFE", "RUSFF", 1);
+        assert!(verify_sums_signature(SIGNED_SUMS.as_bytes(), &bad_sig).is_err());
+        // Missing / garbage signature: refused, never trusted.
+        assert!(verify_sums_signature(SIGNED_SUMS.as_bytes(), "").is_err());
+        assert!(verify_sums_signature(SIGNED_SUMS.as_bytes(), "not a signature").is_err());
+        // A different (valid-format) public key must not verify it.
+        assert!(verify_sums_signature_with_key(
+            SIGNED_SUMS.as_bytes(),
+            SIGNED_SUMS_SIG,
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn embedded_key_matches_repo_minisign_pub() {
+        let pub_file = include_str!("../minisign.pub");
+        assert!(
+            pub_file.lines().any(|l| l.trim() == MINISIGN_PUBLIC_KEY),
+            "minisign.pub must carry the embedded release key"
+        );
+        minisign_verify::PublicKey::from_base64(MINISIGN_PUBLIC_KEY).expect("embedded key parses");
     }
 }

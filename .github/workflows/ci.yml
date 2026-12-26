@@ -1,0 +1,96 @@
+# AdiLive continuous integration.
+#
+# Runs on every push and pull request:
+#   - Rust: cargo fmt --check, cargo clippy, cargo test --locked
+#   - AI Host engine (packaging/teddy): npm ci + npm test
+#
+# Clippy intentionally does NOT use `-D warnings` yet: the existing
+# codebase has not been verified warning-free, so warnings are
+# reported in the log without failing the build. Once a CI run shows
+# zero warnings, add `-- -D warnings` to the clippy step to lock it in.
+name: CI
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        # eframe/egui (glow + x11 + wayland), cpal (ALSA), nokhwa
+        # (Video4Linux), and the C/C++ pieces some crates compile.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            cmake \
+            nasm \
+            libasound2-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libudev-dev \
+            libv4l-dev
+
+      - name: Install Rust stable (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: adilive-ci-ubuntu
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (warnings reported, not yet denied)
+        run: cargo clippy --locked --all-targets
+
+      - name: Run tests
+        run: cargo test --locked
+
+  teddy:
+    name: AI Host engine (packaging/teddy npm test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packaging/teddy
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packaging/teddy/package-lock.json
+
+      - name: Install dependencies from the lockfile
+        run: npm ci
+
+      - name: Run tests
+        run: npm test

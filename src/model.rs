@@ -484,15 +484,20 @@ pub struct Scene {
     pub sources: Vec<Source>,
 }
 
-
 /// One-click AI Host scene: hologram host overlay full canvas.
 pub fn ai_host_scene(next_id: &mut u64) -> Scene {
     let mut overlay = Source::new(*next_id, SourceKind::Browser, *next_id as usize);
     *next_id += 1;
     overlay.name = "AI Host".into();
-    overlay.x = 0.0; overlay.y = 0.0; overlay.w = 1.0; overlay.h = 1.0;
+    overlay.x = 0.0;
+    overlay.y = 0.0;
+    overlay.w = 1.0;
+    overlay.h = 1.0;
     overlay.media_path = "http://localhost:3000/ai-host.html".into();
-    Scene { name: "AI Host".into(), sources: vec![overlay] }
+    Scene {
+        name: "AI Host".into(),
+        sources: vec![overlay],
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -689,10 +694,18 @@ pub struct Profile {
     #[serde(default = "default_chatbox_message_limit")]
     pub chatbox_message_limit: u32,
 }
-pub fn default_live_feed_filter() -> String { "all".into() }
-pub fn default_live_feed_font_px() -> f32 { 11.5 }
-pub fn default_popout_opacity() -> f32 { 1.0 }
-pub fn default_chatbox_message_limit() -> u32 { 30 }
+pub fn default_live_feed_filter() -> String {
+    "all".into()
+}
+pub fn default_live_feed_font_px() -> f32 {
+    11.5
+}
+pub fn default_popout_opacity() -> f32 {
+    1.0
+}
+pub fn default_chatbox_message_limit() -> u32 {
+    30
+}
 pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
     crate::extras::default_hotkey_map()
 }
@@ -971,6 +984,21 @@ mod tests {
         assert_eq!(loaded.effective_fps(), 24);
         loaded.normalize_output_preset();
         assert_eq!(loaded.output_preset(), OutputPreset::P720_30);
+    }
+
+    #[test]
+    fn web_remote_is_off_by_default() {
+        // LAN remote control must be opt-in: a fresh profile and a
+        // legacy profile JSON without the field both stay disabled.
+        assert!(!Profile::default().web_remote_enabled);
+        let mut value = serde_json::to_value(Profile::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("web_remote_enabled")
+            .expect("field present in new JSON");
+        let loaded: Profile = serde_json::from_value(value).unwrap();
+        assert!(!loaded.web_remote_enabled);
     }
 
     #[test]

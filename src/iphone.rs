@@ -150,7 +150,9 @@ async fn session(state: &SharedProvider, stop: &Arc<AtomicBool>) -> Result<(), S
 
     // --- Pairing / Trust ---
     if mux.get_pair_record(&dev.udid).await.is_err() {
-        status("waiting for Trust: tap Trust This Computer on the iPhone and enter its passcode...");
+        status(
+            "waiting for Trust: tap Trust This Computer on the iPhone and enter its passcode...",
+        );
         let buid = mux
             .get_buid()
             .await
@@ -164,7 +166,11 @@ async fn session(state: &SharedProvider, stop: &Arc<AtomicBool>) -> Result<(), S
                 .await
                 .map_err(|e| format!("iPhone USB: lockdown connect failed: {e}"))?;
             match lockdown
-                .pair_once(uuid::Uuid::new_v4().to_string(), buid.clone(), Some("AdiLive"))
+                .pair_once(
+                    uuid::Uuid::new_v4().to_string(),
+                    buid.clone(),
+                    Some("AdiLive"),
+                )
                 .await
             {
                 Ok(pf) => {
@@ -187,9 +193,7 @@ async fn session(state: &SharedProvider, stop: &Arc<AtomicBool>) -> Result<(), S
                     );
                 }
                 Err(IdeviceError::PasswordProtected) => {
-                    return Err(
-                        "iPhone USB: iPhone is locked. Unlock it, then tap Trust.".into(),
-                    );
+                    return Err("iPhone USB: iPhone is locked. Unlock it, then tap Trust.".into());
                 }
                 Err(e) => return Err(format!("iPhone USB: pairing failed: {e}")),
             }
@@ -212,7 +216,9 @@ async fn session(state: &SharedProvider, stop: &Arc<AtomicBool>) -> Result<(), S
                     "iPhone USB: iOS {version} is too old for CoreDevice display (needs iOS 17.4+). Update iOS, or use AirPlay / Mobile Cast RTMP."
                 ));
             }
-            status(&format!("iPhone found (iOS {version}), starting CoreDevice tunnel..."));
+            status(&format!(
+                "iPhone found (iOS {version}), starting CoreDevice tunnel..."
+            ));
         }
     }
 
@@ -508,8 +514,7 @@ mod mf_hevc {
     impl Decoder {
         pub fn new() -> Result<Self, String> {
             let com_owned = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }
-                .map_err(|e| err("MFStartup", e))?;
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| err("MFStartup", e))?;
 
             // Enumerate HEVC -> NV12 decoder MFTs (system HEVC decoder;
             // may need the HEVC Video Extensions on some laptops).
@@ -587,8 +592,7 @@ mod mf_hevc {
                     self.width = (size >> 32) as u32;
                     self.height = (size & 0xffff_ffff) as u32;
                 }
-                self.stride = unsafe { ty.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-                    .unwrap_or(self.width);
+                self.stride = unsafe { ty.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(self.width);
                 if self.stride == 0 {
                     self.stride = self.width;
                 }
@@ -614,9 +618,7 @@ mod mf_hevc {
                 buffer
                     .SetCurrentLength(annex_b.len() as u32)
                     .map_err(|e| err("SetCurrentLength", e))?;
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| err("AddBuffer", e))?;
+                sample.AddBuffer(&buffer).map_err(|e| err("AddBuffer", e))?;
                 let _ = sample.SetSampleTime(self.sample_time);
                 let _ = sample.SetSampleDuration(333_333);
             }

@@ -1,0 +1,153 @@
+# Changelog
+
+All notable changes to AdiLive are documented here, newest first.
+The release workflow and `packaging/gh_release_adilive.py` read the
+section matching the release version from this file.
+
+## [1.4.5]
+
+Security and repository hardening release.
+
+- TikTok login no longer scans the main browser profile's cookie
+  store. Login uses an isolated AdiLive login window, or a cookie you
+  paste manually. The session stays local, protected with Windows
+  DPAPI.
+- Web remote control is off by default; when enabled it binds to the
+  LAN only and requires a random 128-bit token.
+- Updater downloads are verified with SHA-256 plus a minisign
+  signature checked against the embedded public key before install.
+- `SECURITY.md` rewritten to match the current behaviour (login,
+  DPAPI session storage, web remote, verified updates, MediaSDK not
+  bundled, binaries not yet code-signed).
+- CI added (`.github/workflows/ci.yml`): `cargo fmt --check`,
+  `cargo clippy`, `cargo test --locked`, and `npm test` for the AI
+  Host engine in `packaging/teddy`, on push and pull requests.
+- Release notes consolidated into this `CHANGELOG.md`; the old
+  per-version `RELEASE-NOTES-v*.md` files were merged in below and
+  removed.
+- README completed in English with screenshots, build instructions
+  for Windows (MSVC) and Linux, system requirements, and an
+  explanation of the `packaging/teddy` AI Host engine.
+- License aligned to MIT across README, `LICENSE`, `SECURITY.md`, and
+  `Cargo.toml`.
+- AI Host voice locked to Edge TTS `id-ID-ArdiNeural` at rate +10%
+  only. The SAPI/robot fallback voices were removed everywhere: on
+  failure the status line reports the error and retries, never a
+  substitute voice. Full-level playback (player volume 1.0) and
+  96k mono Edge audio, following the AdiStudio mixer-channel audio
+  path pattern.
+- Hologram head centered in the 720x1280 canvas; viewer comment/chat
+  cards removed from the LIVE overlay (the host still reads and
+  answers comments aloud; gift animation and host captions stay).
+- Large modules split gradually: `ui.rs` from `main.rs`, `proto.rs`
+  from `platform.rs`, `tts.rs` from `extras.rs`, `media_mf.rs` from
+  `media.rs`. SHA-256 now uses the `sha2` crate.
+
+## [1.4.4]
+
+- AI Host voice fixed: Edge TTS first, automatic local Windows SAPI fallback when the network voice fails, clear voice status in Manage Broadcast and Live Feed, and a Test Voice button. Voice plays to the Windows desktop output and enters the stream through Desktop Audio loopback (keep Desktop Audio unmuted, capture all desktop audio).
+- AI Host hologram now uses the human head shape from the supplied facecap model: smooth orange wireframe hologram, normal proportions, Indonesian lip-sync, blue on gifts, TikTok safe-zone layout.
+- License note: three.js is MIT; the facecap head model license is not verified and is documented honestly in THIRD_PARTY_NOTICES.md.
+
+## [1.4.3]
+
+AI Host gets a friendly face.
+
+- The scary orange wireframe head is gone. AI Host now uses the
+  TalkingHead runtime (MIT) with a Visage avatar (MIT), bundled fully
+  offline (avatar model compressed to about 1.1 MB).
+- Indonesian lip-sync: the avatar animates real visemes from the
+  spoken phrase using TalkingHead's `lipsync-id` module, while AdiLive
+  TTS provides the voice.
+- Same AI Host layout: comment card on top, word-by-word caption,
+  chat on the left, gift cards and burst animation on the right,
+  warm/blue accent light on gifts, happy mood and celebration on gift.
+- Avatar renders at 60 FPS target (modelFPS 60, pixel ratio capped,
+  simplified geometry) for smooth movement on a real GPU.
+- Compared alternatives: Talking Avatar (MIT, face close-up, English
+  trained) and OpenIris (photoreal hologram head). TalkingHead was
+  chosen for native Indonesian lip-sync and a friendly full avatar;
+  its sample brunette avatar is CC BY-NC so it was not used — the
+  bundled Visage avatar is MIT.
+
+Honest limits: not yet tested LIVE on the test account PC; headless
+software rendering in the sandbox is not representative of GPU FPS.
+
+Layout and performance fixes from the first real LIVE:
+
+- AI Host browser source now renders at native portrait 720x1280
+  (was 1280x720 landscape stretched into portrait, squishing the
+  avatar and text). Compose now aspect-fits every source instead of
+  stretching, with bilinear sampling.
+- TikTok viewer safe zones: avatar large and centered in the upper
+  middle, comment card below the top bar, caption above the bottom
+  UI, chat above the comment input area, gift cards on the left away
+  from the right action rail.
+- Encoder drops: 1:1 full-frame compose fast path, AI Host preset
+  720x1280@60 with auto-adapt enabled so drops step down instead of
+  piling up.
+- Expressive Indonesian TTS: per-persona pitch/rate/volume, emotion
+  from punctuation and keywords, natural SSML pauses. Voice choice
+  Wanita (Gadis) or Pria (Ardi) in Manage Broadcast; Gadis is the
+  default matching the avatar.
+
+## [1.4.2]
+
+AI Host head rebuilt as a real 3D hologram, close to the reference video.
+
+- Realistic 3D head mesh (Microsoft Rocketbox avatar via interviewflowai/talking-avatar, MIT) rendered with Three.js (MIT), bundled offline
+- Dense orange wireframe over a solid hologram surface, blue on gift, pupils, blinking, gentle head motion
+- Mouth moves with speech via ARKit/viseme morph targets (jawOpen, viseme_aa)
+- No more flat code-drawn oval head
+- Performance: morph targets stripped 67 to 8, wireframe mesh replaced by a surface grid shader, pixel ratio capped with adaptive quality, smooth jaw/head motion. Software-render test (SwiftShader, DPR 2): 1.2 fps before, about 22 fps after; a real GPU targets 60 fps.
+- Premium overlay: hologram glow, glass comment card, smooth chat/caption/gift animations.
+- Teddy branding removed from the UI: button, scene and controls are AI Host; the connector engine stays internal.
+
+## [1.4.0]
+
+AI Host like the reference video: wireframe talking head (orange/blue), top comment card, word captions, live chat feed, gift icons and burst animation on every gift.
+
+- Reads comments and replies mentioning the viewer's name
+- Greets new joiners, talks on its own when the room is quiet
+- Personas: Penyayang, Sarjana, Peramal, Komedian, Motivator, Teddy Disco
+- Brain: your own free Gemini API key from Google AI Studio, stored locally protected (DPAPI on Windows), never in chat
+- Live Feed chat/gifts come through the Teddy connector
+
+## [1.3.3]
+
+- Live Feed now comes from the bundled Teddy Travolta connector (tiktok-live-connector), not the signing-blocked im/fetch path that the platform refused with an empty body.
+- Chat, gifts, follows, joins, shares, likes, viewers and milestones from Teddy fill the AdiLive Live Feed panel automatically when Teddy LIVE or the simulator runs.
+- Connect Live Feed and Start Streaming start Teddy for your username; Disconnect stops it.
+- Honest limit: the account must actually be LIVE for real events; Teddy waits and reconnects until the broadcast starts. Not yet proven on a real LIVE account.
+
+## [1.3.2]
+
+- One-click **Prepare Teddy LIVE** button in Controls: builds the Portrait Teddy LIVE scene automatically (character video full canvas, disco music, Teddy overlay http://localhost:3000), asks for the TikTok username if needed, then starts Teddy LIVE. Press Start Streaming to go LIVE.
+- Teddy now speaks Indonesian by default: voice id-ID-ArdiNeural and Indonesian reaction phrases for gifts, follows, joins, likes, shares, milestones and idle chat.
+- AdiLive UI defaults to Bahasa Indonesia (existing profiles switch once); English remains available in Settings.
+
+## [1.3.1]
+
+- Default Teddy character media is now bundled - nothing to add yourself.
+- Six vertical character scene videos in teddy/assets/videos: danca_loop (idle dance), comemoracao (gift celebration), fala (talking), bar (share toast), boasvindas (welcome), moonwalk (like storm).
+- Background disco music and big-gift jingle in teddy/assets/musica.
+- All scenes are enabled automatically when Teddy starts from AdiLive.
+- The character art and music are original, code-drawn/synthesized for AdiLive; no upstream media is redistributed. Replace the files in teddy/assets any time to use your own character.
+
+## [1.3.0]
+
+Teddy Travolta Live (github.com/klucilla/teddytravolta, MIT) is now built into AdiLive as-is, with Node.js and production dependencies bundled. No separate install.
+
+- Manage Broadcast panel: enter TikTok username, Teddy Simulator or Teddy LIVE, Stop.
+- Teddy reacts to gifts, chat, follows and likes with Edge TTS voice and overlay at http://localhost:3000 (add as Browser source).
+- Character videos/music are not distributed by the upstream project; add your own in teddy/assets per its guide. Without media, voice and overlay still run.
+- Go LIVE in AdiLive first (test account), then Teddy LIVE connects to that broadcast and waits for it if needed.
+
+## [1.2.0]
+
+AdiLive is now derived from AdiStudio and stays in sync with it as AdiStudio continues to be developed.
+
+- Setup shrinks from 131 MB to 18 MB, Portable from 180 MB to 25 MB. No bundled FFmpeg or Chromium.
+- Native Windows capture, camera, WASAPI audio, hardware encoding, recording, virtual camera, phone cast.
+- Browser source uses system Edge. TikTok LIVE via login session and RTMP stream key.
+- Honest limit: TikTok chat/gift feed can be rejected by the platform without request signing; LIVE is ready to test with a test account.

@@ -14,9 +14,9 @@ export function reiniciarStatusTts() {
  * State+engine yang sama tidak diulang (satu live bisa ratusan
  * frase, dan pesan pause Edge berubah tiap detik; Live Feed tidak
  * boleh penuh baris yang sama), tetapi perubahan state/engine
- * selalu lolos — mis. Edge pulih setelah fallback SAPI, atau
- * error player setelah fallback.
- * @param {{ state: 'ok'|'fallback'|'error', engine: string, message: string, error?: string }} status
+ * selalu lolos — mis. Edge pulih setelah error, atau error
+ * player setelah TTS ok.
+ * @param {{ state: 'ok'|'error', engine: string, message: string, error?: string }} status
  * @param {{ env?: NodeJS.ProcessEnv, write?: (linha: string) => void }} [opcoes] só para testes
  * @returns {boolean} true se a linha foi escrita
  */

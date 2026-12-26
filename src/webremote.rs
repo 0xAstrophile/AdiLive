@@ -44,21 +44,29 @@ pub struct WebRemote {
 }
 
 pub fn generate_token() -> String {
-    // session token from time+pid entropy (LAN control, not account auth)
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        ^ (std::process::id() as u128) << 64;
-    let mut x = seed as u64 ^ (seed >> 64) as u64;
-    let mut out = String::new();
-    for _ in 0..16 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        out.push_str(&format!("{:x}", x & 0xf));
+    // 128-bit session token from the OS CSPRNG (getrandom), hex
+    // encoded. Never derive it from time/pid: the remote can start
+    // a stream, so the token must be unguessable on the LAN. If the
+    // OS RNG is unavailable there is no safe fallback — fail closed
+    // by refusing to start rather than minting a weak token.
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable for Web Remote token");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time token comparison: the loop always scans the full
+/// expected token, so response timing does not leak how many
+/// leading characters of a guessed token were correct.
+pub fn token_matches(provided: Option<&str>, expected: &str) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    let (p, e) = (provided.as_bytes(), expected.as_bytes());
+    let mut diff: u8 = if p.len() == e.len() { 0 } else { 1 };
+    for i in 0..e.len() {
+        diff |= p.get(i).copied().unwrap_or(0) ^ e[i];
     }
-    out
+    diff == 0
 }
 
 const PAGE: &str = r#"<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -169,7 +177,7 @@ fn handle(
             body.len()
         );
     };
-    if param("token").as_deref() != Some(token) {
+    if !token_matches(param("token").as_deref(), token) {
         respond(stream, 401, "text/plain", "unauthorized: token required");
         return;
     }
@@ -225,6 +233,27 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn token_is_128_bit_hex_and_unique() {
+        let a = generate_token();
+        let b = generate_token();
+        assert_eq!(a.len(), 32, "128 bits as hex: {a}");
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b, "CSPRNG tokens must not repeat");
+        assert!(token_matches(Some(&a), &a));
+        assert!(!token_matches(Some(&b), &a));
+        assert!(!token_matches(None, &a));
+        assert!(!token_matches(Some(""), &a));
+        // Same prefix, wrong tail / wrong length: still rejected.
+        let mut wrong = a.clone();
+        wrong.replace_range(31..32, if a.ends_with('0') { "1" } else { "0" });
+        assert!(!token_matches(Some(&wrong), &a));
+        assert!(!token_matches(Some(&a[..31]), &a));
+        assert!(!token_matches(Some(&format!("{a}0")), &a));
     }
 
     #[test]

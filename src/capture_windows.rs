@@ -162,8 +162,7 @@ pub fn run_capture(
         st.error = None;
         st.method = "Windows Graphics Capture".into();
         st.status = Some(
-            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize."
-                .into(),
+            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize.".into(),
         );
     }
     let started = std::time::Instant::now();
@@ -228,10 +227,7 @@ pub fn run_capture(
                     // also yields no new WGC frames. Either way the
                     // preview must not stay frozen: switch to the
                     // polling BitBlt fallback, which is always fresh.
-                    let age = st
-                        .last_frame
-                        .map(|t| t.elapsed().as_secs())
-                        .unwrap_or(0);
+                    let age = st.last_frame.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                     drop(st);
                     let _ = control.stop();
                     return bitblt_fallback(
@@ -420,7 +416,11 @@ fn bitblt_fallback(
                 st.last_frame = Some(std::time::Instant::now());
                 st.status = None;
                 st.error = None;
-                st.frame = Some(Arc::new(Frame { width: w, height: h, rgba }));
+                st.frame = Some(Arc::new(Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                }));
                 st.width = w;
                 st.height = h;
                 if last.elapsed() >= std::time::Duration::from_secs(1) {

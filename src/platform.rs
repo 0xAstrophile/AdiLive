@@ -8,6 +8,11 @@
 //! WARNING shown in UI/README: unofficial clients can be restricted
 //! by the platform. AdiLive never claims this is safe.
 
+use crate::proto::encode_varint;
+pub use crate::proto::{
+    proto_bytes, proto_decode, proto_encode_bytes_field, proto_encode_varint_field, proto_string,
+    proto_varint, ProtoValue,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -157,11 +162,15 @@ pub fn load_session() -> Option<Session> {
 
 pub fn save_gemini_key(key: &str) -> Result<(), String> {
     let path = session_path().with_file_name("gemini.bin");
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     std::fs::write(&path, protect(key.trim().as_bytes())).map_err(|e| e.to_string())
 }
 pub fn load_gemini_key() -> String {
-    std::fs::read(session_path().with_file_name("gemini.bin")).map(|d| String::from_utf8_lossy(&unprotect(&d)).trim().to_string()).unwrap_or_default()
+    std::fs::read(session_path().with_file_name("gemini.bin"))
+        .map(|d| String::from_utf8_lossy(&unprotect(&d)).trim().to_string())
+        .unwrap_or_default()
 }
 pub fn delete_session() {
     let _ = std::fs::remove_file(session_path());
@@ -187,12 +196,13 @@ impl HttpResponse {
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-
 /// Cap for ordinary platform/API JSON responses. Asset downloads must
 /// NOT use this path; see `https_download` with its own explicit cap.
 pub const PLATFORM_RESPONSE_CAP: usize = 8 * 1024 * 1024;
 
-fn tls_connect(host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+fn tls_connect(
+    host: &str,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     let addr = (host, 443)
         .to_socket_addrs()
         .map_err(|e| format!("Could not resolve {host}: {e}"))?
@@ -324,10 +334,18 @@ pub fn https_download(
         }
     }
     if status != 200 {
-        return Ok(DownloadOutcome { status, headers: resp_headers, bytes_written: 0 });
+        return Ok(DownloadOutcome {
+            status,
+            headers: resp_headers,
+            bytes_written: 0,
+        });
     }
     let written = stream_body(&mut reader, &resp_headers, max_bytes, out)?;
-    Ok(DownloadOutcome { status, headers: resp_headers, bytes_written: written })
+    Ok(DownloadOutcome {
+        status,
+        headers: resp_headers,
+        bytes_written: written,
+    })
 }
 
 /// Copy an HTTP body (Content-Length, chunked, or read-to-EOF) to
@@ -359,7 +377,11 @@ fn stream_body<R: BufRead>(
     {
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).map_err(|e| format!("Reading download failed: {e}"))? == 0 {
+            if reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Reading download failed: {e}"))?
+                == 0
+            {
                 return Err("Download ended inside a chunk header".into());
             }
             let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
@@ -381,11 +403,16 @@ fn stream_body<R: BufRead>(
             }
             // trailing CRLF after each chunk
             let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).map_err(|_| "Download ended after a chunk")?;
+            reader
+                .read_exact(&mut crlf)
+                .map_err(|_| "Download ended after a chunk")?;
         }
         return Ok(written);
     }
-    if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(len) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         if len > max_bytes {
             return Err(format!(
                 "download is {} MiB, over the {} MiB safety cap; refusing",
@@ -495,138 +522,6 @@ pub fn absorb_set_cookies(session: &mut Session, resp: &HttpResponse) {
                 }
             }
         }
-    }
-}
-
-// ---------- generic protobuf wire decoding ----------
-
-#[derive(Clone, Debug)]
-pub enum ProtoValue {
-    Varint(u64),
-    Bytes(Vec<u8>),
-    Fixed32(u32),
-    Fixed64(u64),
-}
-
-pub fn proto_decode(data: &[u8]) -> Vec<(u32, ProtoValue)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    fn varint(data: &[u8], pos: &mut usize) -> Option<u64> {
-        let mut result = 0u64;
-        let mut shift = 0;
-        loop {
-            if *pos >= data.len() || shift >= 64 {
-                return None;
-            }
-            let b = data[*pos];
-            *pos += 1;
-            result |= ((b & 0x7f) as u64) << shift;
-            if b & 0x80 == 0 {
-                return Some(result);
-            }
-            shift += 7;
-        }
-    }
-    while pos < data.len() {
-        let Some(tag) = varint(data, &mut pos) else {
-            break;
-        };
-        let field = (tag >> 3) as u32;
-        let wire = tag & 7;
-        if field == 0 {
-            break;
-        }
-        match wire {
-            0 => match varint(data, &mut pos) {
-                Some(v) => out.push((field, ProtoValue::Varint(v))),
-                None => break,
-            },
-            2 => {
-                let Some(len) = varint(data, &mut pos) else {
-                    break;
-                };
-                let len = len as usize;
-                if pos + len > data.len() {
-                    break;
-                }
-                out.push((field, ProtoValue::Bytes(data[pos..pos + len].to_vec())));
-                pos += len;
-            }
-            5 => {
-                if pos + 4 > data.len() {
-                    break;
-                }
-                out.push((
-                    field,
-                    ProtoValue::Fixed32(u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap())),
-                ));
-                pos += 4;
-            }
-            1 => {
-                if pos + 8 > data.len() {
-                    break;
-                }
-                out.push((
-                    field,
-                    ProtoValue::Fixed64(u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap())),
-                ));
-                pos += 8;
-            }
-            _ => break,
-        }
-    }
-    out
-}
-
-pub fn proto_string(fields: &[(u32, ProtoValue)], field: u32) -> Option<String> {
-    fields.iter().find_map(|(f, v)| {
-        if *f == field {
-            if let ProtoValue::Bytes(b) = v {
-                return String::from_utf8(b.clone()).ok();
-            }
-        }
-        None
-    })
-}
-pub fn proto_varint(fields: &[(u32, ProtoValue)], field: u32) -> Option<u64> {
-    fields.iter().find_map(|(f, v)| {
-        if *f == field {
-            if let ProtoValue::Varint(n) = v {
-                return Some(*n);
-            }
-        }
-        None
-    })
-}
-pub fn proto_bytes<'a>(fields: &'a [(u32, ProtoValue)], field: u32) -> Option<&'a [u8]> {
-    fields.iter().find_map(|(f, v)| {
-        if *f == field {
-            if let ProtoValue::Bytes(b) = v {
-                return Some(b.as_slice());
-            }
-        }
-        None
-    })
-}
-
-pub fn proto_encode_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
-    encode_varint(out, ((field as u64) << 3) | 0);
-    encode_varint(out, value);
-}
-pub fn proto_encode_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    encode_varint(out, ((field as u64) << 3) | 2);
-    encode_varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-fn encode_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            break;
-        }
-        out.push(b | 0x80);
     }
 }
 
@@ -797,9 +692,7 @@ mod tests {
         });
         assert_eq!(
             parse_qr_status(&json),
-            QrStatus::RateLimited(
-                "Maximum number of attempts reached. Try again later.".into()
-            )
+            QrStatus::RateLimited("Maximum number of attempts reached. Try again later.".into())
         );
         // error_code as string also handled.
         let json = serde_json::json!({"data": {"error_code": "7"}});
@@ -842,9 +735,11 @@ mod tests {
         // order + CSRF header; no Referer/Origin/other cookies.
         let mut session = Session::default();
         for (k, v) in [
-            ("msToken", "m"), ("tt_csrf_token", "t"),
+            ("msToken", "m"),
+            ("tt_csrf_token", "t"),
             ("passport_csrf_token", "csrf-fixture"),
-            ("ttwid", "ttwid-fixture"), ("sessionid", "s"),
+            ("ttwid", "ttwid-fixture"),
+            ("sessionid", "s"),
         ] {
             session.cookies.insert(k.into(), v.into());
         }
@@ -853,16 +748,26 @@ mod tests {
             headers,
             vec![
                 ("User-Agent".to_string(), QR_USER_AGENT.to_string()),
-                ("Accept".to_string(), "application/json, text/javascript".to_string()),
-                ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
-                ("Cookie".to_string(),
-                 "ttwid=ttwid-fixture; passport_csrf_token=csrf-fixture".to_string()),
-                ("x-tt-passport-csrf-token".to_string(), "csrf-fixture".to_string()),
+                (
+                    "Accept".to_string(),
+                    "application/json, text/javascript".to_string()
+                ),
+                (
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string()
+                ),
+                (
+                    "Cookie".to_string(),
+                    "ttwid=ttwid-fixture; passport_csrf_token=csrf-fixture".to_string()
+                ),
+                (
+                    "x-tt-passport-csrf-token".to_string(),
+                    "csrf-fixture".to_string()
+                ),
             ]
         );
         assert_eq!(QR_POLL_MS, 700);
     }
-
 
     #[test]
     fn qr_gate_locks_hand_rolled_qr_behind_cooldown() {
@@ -877,7 +782,9 @@ mod tests {
         let until = qr_cooldown_until(now, QR_RATE_LIMIT_COOLDOWN_SECS);
         assert_eq!(
             qr_gate(until, now),
-            QrGate::CoolingDown { remaining_secs: 600 }
+            QrGate::CoolingDown {
+                remaining_secs: 600
+            }
         );
         assert_eq!(
             qr_gate(until, now + 599),
@@ -1592,7 +1499,11 @@ pub enum QrStatus {
 pub fn parse_qr_status(json: &serde_json::Value) -> QrStatus {
     let error_code = json["data"]["error_code"]
         .as_i64()
-        .or_else(|| json["data"]["error_code"].as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| {
+            json["data"]["error_code"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+        })
         .unwrap_or(0);
     if error_code == 7 {
         let desc = json["data"]["description"]
@@ -1667,7 +1578,10 @@ pub fn qr_base_headers() -> Vec<(String, String)> {
     vec![
         ("User-Agent".into(), QR_USER_AGENT.into()),
         ("Accept".into(), "application/json, text/javascript".into()),
-        ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+        (
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ),
     ]
 }
 
@@ -1744,7 +1658,6 @@ pub fn qr_start_decision(csrf_missing: bool) -> QrStartDecision {
     }
 }
 
-
 /// Decisive QR diagnostic for status/Self-Test: cookie NAMES only
 /// (never values), whether passport_csrf_token was issued, hosts.
 /// error_code 7 with csrf=tidak means the platform never bound the
@@ -1768,21 +1681,31 @@ pub fn qr_diag(qr: &QrLogin) -> String {
 pub fn qr_login_start() -> Result<QrLogin, String> {
     let mut session = Session::default();
     let headers = qr_base_headers();
-    let resp = https_request("POST", "www.tiktok.com", qr_get_qrcode_path(), &headers, Some(b""))?;
+    let resp = https_request(
+        "POST",
+        "www.tiktok.com",
+        qr_get_qrcode_path(),
+        &headers,
+        Some(b""),
+    )?;
     absorb_set_cookies(&mut session, &resp);
     let json = resp.json().map_err(|e| {
         format!("QR login tidak tersedia ({e}). Pakai cara utama: Login di Jendela TikTok.")
     })?;
     let (token, qr_url) = parse_qrcode_response(&json)?;
     if !session.cookies.contains_key("ttwid") {
-        if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &qr_base_headers(), None) {
+        if let Ok(resp) = https_request(
+            "GET",
+            "www.tiktok.com",
+            "/login/qrcode",
+            &qr_base_headers(),
+            None,
+        ) {
             for sc in &resp.set_cookies {
                 if let Some(pair) = sc.split(';').next() {
                     if let Some((k, v)) = pair.split_once('=') {
                         if k.trim() == "ttwid" && !v.trim().is_empty() {
-                            session
-                                .cookies
-                                .insert("ttwid".into(), v.trim().to_owned());
+                            session.cookies.insert("ttwid".into(), v.trim().to_owned());
                         }
                     }
                 }

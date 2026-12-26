@@ -657,14 +657,12 @@ pub fn capture_status(
         && device_id.trim().is_empty()
     {
         return Some(
-            "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya."
-                .into(),
+            "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya.".into(),
         );
     }
     if frames_received == 0 {
         return Some(status.map(|s| s.to_string()).unwrap_or_else(|| {
-            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize."
-                .into()
+            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize.".into()
         }));
     }
     if let Some(age) = last_frame_age_secs {
@@ -696,39 +694,59 @@ mod status_tests {
     #[test]
     fn capture_status_explains_black_and_waiting() {
         // No window chosen (template Gameplay source).
-        let s = capture_status(SourceKind::GameCapture, "", None, None, 0, None, false)
-            .unwrap();
+        let s = capture_status(SourceKind::GameCapture, "", None, None, 0, None, false).unwrap();
         assert!(s.contains("Belum ada window dipilih"));
         // Window chosen, no frame yet.
-        let s = capture_status(
-            SourceKind::GameCapture, "Game", None, None, 0, None, false,
-        )
-        .unwrap();
+        let s =
+            capture_status(SourceKind::GameCapture, "Game", None, None, 0, None, false).unwrap();
         assert!(s.contains("Menunggu frame"));
         // Live black frame.
         let s = capture_status(
-            SourceKind::GameCapture, "Game", None, None, 120, Some(0.1), true,
+            SourceKind::GameCapture,
+            "Game",
+            None,
+            None,
+            120,
+            Some(0.1),
+            true,
         )
         .unwrap();
         assert!(s.contains("hitam"));
         // Stale: must not blame a minimized window (the target
         // was open when WGC stalled on Ximena's laptop).
         let s = capture_status(
-            SourceKind::GameCapture, "Game", None, None, 120, Some(42.0), false,
+            SourceKind::GameCapture,
+            "Game",
+            None,
+            None,
+            120,
+            Some(42.0),
+            false,
         )
         .unwrap();
         assert!(s.contains("Frame terakhir 42 detik"));
         assert!(!s.contains("diminimize"));
         // Healthy live: silent.
         assert!(capture_status(
-            SourceKind::GameCapture, "Game", None, None, 120, Some(0.1), false
+            SourceKind::GameCapture,
+            "Game",
+            None,
+            None,
+            120,
+            Some(0.1),
+            false
         )
         .is_none());
         // Error wins.
         assert_eq!(
             capture_status(
-                SourceKind::GameCapture, "Game", Some("Window not found: Game"),
-                None, 0, None, false
+                SourceKind::GameCapture,
+                "Game",
+                Some("Window not found: Game"),
+                None,
+                0,
+                None,
+                false
             )
             .unwrap(),
             "Window not found: Game"
@@ -750,13 +768,23 @@ mod status_tests {
 
     #[test]
     fn black_frame_detection() {
-        let black = Frame { width: 64, height: 64, rgba: vec![0; 64 * 64 * 4] };
+        let black = Frame {
+            width: 64,
+            height: 64,
+            rgba: vec![0; 64 * 64 * 4],
+        };
         assert!(frame_is_black(&black));
         let mut lit = black.rgba.clone();
         lit[100] = 200;
         // sampled step may skip index 100; light a broad area
-        for i in (0..lit.len()).step_by(16) { lit[i] = 200; }
-        let lit = Frame { width: 64, height: 64, rgba: lit };
+        for i in (0..lit.len()).step_by(16) {
+            lit[i] = 200;
+        }
+        let lit = Frame {
+            width: 64,
+            height: 64,
+            rgba: lit,
+        };
         assert!(!frame_is_black(&lit));
     }
 }

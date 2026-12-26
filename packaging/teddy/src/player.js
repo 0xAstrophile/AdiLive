@@ -1,7 +1,7 @@
 // Reprodução de áudio no Windows.
 // Preferência: ffplay (sem janela, confiável p/ MP3). ffplay/ffprobe
-// TIDAK dibundel AdiLive, jadi fallback wajib jalan tanpa mereka:
-// MP3 -> PowerShell MediaPlayer, WAV (hasil SAPI lokal) ->
+// TIDAK dibundel AdiLive, jadi player wajib jalan tanpa mereka:
+// MP3 Ardi -> PowerShell MediaPlayer, WAV (bila ada) ->
 // System.Media.SoundPlayer (scripts/play-wav.ps1). Keduanya memutar
 // ke output desktop default Windows; AdiLive menangkapnya lagi
 // lewat WASAPI loopback ke channel Desktop Audio di mixer/stream.
@@ -9,9 +9,14 @@
 // emudecia até o fim da live, e o ocioso e o desafio paravam junto, porque esperam a fila).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { config, log } from './config.js';
-import { playWavScriptPath } from './sapi-tts.js';
+import path from 'node:path';
+import { ROOT_DIR, config, log } from './config.js';
 import { emitTtsStatus } from './tts-status.js';
+
+/** Path script SoundPlayer yang dibundel (relatif terhadap paket teddy). */
+export function playWavScriptPath() {
+  return path.join(ROOT_DIR, 'scripts', 'play-wav.ps1');
+}
 
 let ffplayAvailable = null;
 let falhasSeguidasFfplay = 0;
@@ -29,7 +34,7 @@ const FALHAS_PARA_DESISTIR = 3;
 /**
  * Durasi WAV dari header RIFF sendiri (byteRate + ukuran chunk
  * data), tanpa ffprobe yang tidak dibundel. null bila bukan WAV
- * yang bisa dibaca. Chunk dicari satu-satu karena SAPI bisa
+ * yang bisa dibaca. Chunk dicari satu-satu karena penulis WAV bisa
  * menulis chunk tambahan (LIST/fact) sebelum data.
  * @param {Buffer} buf
  * @returns {number|null} detik
@@ -185,14 +190,22 @@ function tocarCom(cmd, args, opts, prazoMs, signal) {
   });
 }
 
+// Level penuh deterministik ala channel mixer AdiStudio (gain
+// channel tetap, bukan ikut volume aplikasi): ffplay -volume 100
+// dan MediaPlayer Volume=1.0 di bawah. Default WPF MediaPlayer
+// Volume=0.5 membuat TTS masuk mixer setengah level.
+export function ffplayArgs(file) {
+  return ['-nodisp', '-autoexit', '-loglevel', 'quiet', '-volume', '100', file];
+}
+
 function playWithFfplay(file, prazoMs, signal) {
-  return tocarCom('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', file], {}, prazoMs, signal);
+  return tocarCom('ffplay', ffplayArgs(file), {}, prazoMs, signal);
 }
 
 /**
- * Jalur putar tanpa ffplay: WAV -> SoundPlayer (paling andal untuk
- * WAV SAPI, tidak butuh Media Feature Pack), selain itu
- * MediaPlayer. Diekspor untuk unit test.
+ * Jalur putar tanpa ffplay: WAV -> SoundPlayer (tidak butuh Media
+ * Feature Pack), selain itu MediaPlayer. Diekspor untuk unit test.
+ * Ini player file saja, bukan TTS: tidak ada voice pengganti.
  */
 export function fallbackPlayerRoute(file) {
   return /\.wav$/i.test(file) ? 'soundplayer' : 'powershell';
@@ -215,10 +228,11 @@ function playWavWithSoundPlayer(file, prazoMs, signal) {
 // tipográficas (’ ‘) como aspas simples, e um caminho com "D’Ávila" quebrava o comando.
 // Se o arquivo não abrir em 5s (MP3 corrompido, Windows N sem Media Feature Pack), desiste
 // em vez de ficar esperando a duração para sempre.
-function playWithPowerShell(file, prazoMs, signal) {
-  const script = `
+export function powerShellPlayerScript() {
+  return `
     Add-Type -AssemblyName PresentationCore;
     $p = New-Object System.Windows.Media.MediaPlayer;
+    $p.Volume = 1.0;
     $p.Open([Uri]::new($env:TEDDY_AUDIO_FILE));
     $n = 0;
     while (-not $p.NaturalDuration.HasTimeSpan) { Start-Sleep -Milliseconds 100; $n++; if ($n -ge 50) { $p.Close(); exit 1 } };
@@ -226,9 +240,12 @@ function playWithPowerShell(file, prazoMs, signal) {
     Start-Sleep -Milliseconds ($p.NaturalDuration.TimeSpan.TotalMilliseconds + 300);
     $p.Close();
   `;
+}
+
+function playWithPowerShell(file, prazoMs, signal) {
   return tocarCom(
     'powershell',
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-Command', powerShellPlayerScript()],
     { env: { ...process.env, TEDDY_AUDIO_FILE: file } },
     prazoMs + 6000, // + o tempo de abrir o PowerShell e carregar o arquivo
     signal
@@ -321,9 +338,19 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
   if (signal?.aborted) return INTERROMPIDO;
   const via = fallbackPlayerRoute(file);
   try {
-    const r = via === 'soundplayer'
+    let r = via === 'soundplayer'
       ? await playWavWithSoundPlayer(file, prazoMs, signal)
       : await playWithPowerShell(file, prazoMs, signal);
+    // Pola App Audio auto-rebind/retry AdiStudio: player native
+    // gagal di awal (belum ada suara keluar) dicoba sekali lagi
+    // sebelum status error; gagal di tengah tidak diulang supaya
+    // frase tidak terdengar dua kali di stream.
+    if (!r.ok && !r.interrompido && deveTentarReserva(r) && !encerrando && !signal?.aborted) {
+      log('player', `${via} gagal di awal (kode ${r.code}); retry sekali`);
+      r = via === 'soundplayer'
+        ? await playWavWithSoundPlayer(file, prazoMs, signal)
+        : await playWithPowerShell(file, prazoMs, signal);
+    }
     if (r.ok) return { ok: true, via };
     if (r.interrompido) return { ...INTERROMPIDO, via };
     const motivo = r.estourou ? 'prazo estourado' : `saiu com código ${r.code}`;

@@ -155,3 +155,12 @@ Unlicense / Unicode). No GPL code is included.
   `avatar.glb` (optimized/compressed from the Visage female avatar).
   License: `LICENSE-visage.txt`. The earlier Rocketbox wireframe head
   was removed in v1.4.3.
+
+## Rust crates added in 1.4.5
+
+- `getrandom` 0.3 — OS CSPRNG for the web remote token. License:
+  MIT OR Apache-2.0.
+- `sha2` 0.10 — SHA-256 for updater verification. License:
+  MIT OR Apache-2.0.
+- `minisign-verify` 0.2 — minisign signature verification for
+  updater downloads, by the minisign author. License: MIT.

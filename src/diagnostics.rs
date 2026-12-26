@@ -111,10 +111,8 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
     // is black is exactly the 2026-12-26 laptop failure, so
     // actually start Display Capture and wait for frames.
     {
-        let provider = crate::capture::start_provider(
-            crate::model::SourceKind::DisplayCapture,
-            "0",
-        );
+        let provider =
+            crate::capture::start_provider(crate::model::SourceKind::DisplayCapture, "0");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         let (mut frames, mut method, mut error, mut black, mut dims) =
             (0u64, String::new(), None, false, (0u32, 0u32));
@@ -339,13 +337,7 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         g,
         "TTS voice",
         Status::Pass,
-        if cfg!(windows) {
-            "Windows SAPI built in; built-in fallback voice if SAPI fails".into()
-        } else if crate::extras::tts_available() {
-            "espeak-ng/espeak found; built-in fallback voice otherwise".into()
-        } else {
-            "built-in fallback voice (robotic) - no system engine found".into()
-        },
+        "Edge TTS id-ID-ArdiNeural rate +10% only; no fallback voice".into(),
     ));
 
     // Account facts (booleans only).
@@ -586,28 +578,39 @@ pub fn report_text(checks: &[Check], manual_done: &[bool]) -> String {
 /// Option: unread values display as "-" never fake 0%.
 #[derive(Clone, Debug, Default)]
 pub struct DiagSample {
-    pub at_secs: u64,        // seconds since app start (sample clock)
+    pub at_secs: u64, // seconds since app start (sample clock)
     pub encoder_fps: f32,
     pub video_kbps: u32,
     pub send_kbps: u32,
     pub dropped: u64,
     pub cpu_pct: Option<f32>,
     pub gpu_pct: Option<f32>,
-    pub target: String,      // e.g. "1280x720@30 4628kbps"
+    pub target: String, // e.g. "1280x720@30 4628kbps"
     pub event: String,
 }
 impl DiagSample {
     pub fn cpu_label(&self) -> String {
-        self.cpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into())
+        self.cpu_pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "-".into())
     }
     pub fn gpu_label(&self) -> String {
-        self.gpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into())
+        self.gpu_pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "-".into())
     }
     pub fn row(&self) -> String {
         format!(
             "{}s fps={:.0} video={}kbps send={}kbps drops={} cpu={} gpu={} target={} {}",
-            self.at_secs, self.encoder_fps, self.video_kbps, self.send_kbps,
-            self.dropped, self.cpu_label(), self.gpu_label(), self.target, self.event
+            self.at_secs,
+            self.encoder_fps,
+            self.video_kbps,
+            self.send_kbps,
+            self.dropped,
+            self.cpu_label(),
+            self.gpu_label(),
+            self.target,
+            self.event
         )
     }
 }
@@ -649,7 +652,6 @@ impl SampleRing {
         s
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -701,7 +703,10 @@ mod tests {
         // sub-minute samples do not add minute snapshots
         let mut r2 = SampleRing::default();
         for sec in 0..30u64 {
-            r2.push(DiagSample { at_secs: sec, ..Default::default() });
+            r2.push(DiagSample {
+                at_secs: sec,
+                ..Default::default()
+            });
         }
         assert_eq!(r2.recent.len(), 20);
         assert_eq!(r2.minute.len(), 1);

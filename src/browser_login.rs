@@ -1,152 +1,57 @@
-//! "Login Otomatis dari Browser": import the user's OWN TikTok
-//! session from their OWN browser profile on this PC, only after an
-//! explicit click/consent in the UI. Everything stays local: cookies
-//! are read from the profile, verified against TikTok itself, then
-//! stored in AdiLive's DPAPI-protected session file. Cookie values
-//! are never logged and never sent anywhere except TikTok.
+//! TikTok login via AdiLive's OWN isolated browser window only:
+//! a dedicated Chromium profile (`login_profile_dir`) opened on
+//! tiktok.com/login, whose session cookie is captured over CDP
+//! while the window is open, or read back from that same isolated
+//! profile after it closes. AdiLive deliberately never reads the
+//! user's main Edge/Chrome/Brave/Firefox profiles. The other login
+//! paths are QR and manual cookie paste (main.rs). Everything
+//! stays local; cookie values are never logged and never sent
+//! anywhere except TikTok.
 //!
-//! Chromium (Edge/Chrome/Brave): `Local State` holds a DPAPI-wrapped
-//! AES key; cookie values are AES-256-GCM with a `v10` prefix.
-//! Newer Chrome "app-bound" `v20` values cannot be read this way and
-//! are reported honestly. Firefox stores cookies in plaintext
-//! `cookies.sqlite`.
+//! Isolated profile on disk: `Local State` holds a DPAPI-wrapped
+//! AES key; cookie values are AES-256-GCM with a `v10` prefix
+//! (custom --user-data-dir profiles are not app-bound `v20`).
 
 use crate::platform::{unprotect_bytes, Session};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// AdiLive's isolated login profile (the only profile ever read).
 #[derive(Clone, Debug)]
 pub struct BrowserProfile {
     pub browser: &'static str,
     pub profile_name: String,
-    /// Chromium: folder containing `Local State` (parent of profiles).
-    /// Firefox: profile folder itself.
+    /// Folder containing `Local State` (the --user-data-dir root).
     pub root: PathBuf,
-    /// Chromium: profile folder containing `Network/Cookies`.
+    /// Profile folder containing `Network/Cookies`.
     pub profile_dir: PathBuf,
-    pub firefox: bool,
 }
+
+pub const ISOLATED_BROWSER_LABEL: &str = "AdiLive Login";
 
 fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key).map(PathBuf::from)
 }
 
-/// Candidate browser roots. `ADILIVE_BROWSER_ROOTS` (path-list
-/// separated) overrides for tests: entries named `chromium:<dir>` or
-/// `firefox:<dir>`.
-pub fn detect_profiles() -> Vec<BrowserProfile> {
-    let mut out = Vec::new();
-    if let Ok(over) = std::env::var("ADILIVE_BROWSER_ROOTS") {
-        for entry in std::env::split_paths(&over) {
-            let s = entry.to_string_lossy().to_string();
-            if let Some(dir) = s.strip_prefix("chromium:") {
-                collect_chromium(&mut out, "Browser", Path::new(dir));
-            } else if let Some(dir) = s.strip_prefix("firefox:") {
-                collect_firefox(&mut out, Path::new(dir));
-            }
-        }
-        return out;
-    }
-    #[cfg(windows)]
-    {
-        // AdiLive's own isolated login profile first: the proven
-        // reference pattern (isolated browser login window, session
-        // cookie captured from its own profile). Custom
-        // --user-data-dir profiles are not app-bound (v20) encrypted
-        // by Chromium, so the session stays readable v10/DPAPI.
-        if let Some(dir) = login_profile_dir() {
-            collect_chromium(&mut out, "AdiLive Login", &dir);
-        }
-        if let Some(local) = env_path("LOCALAPPDATA") {
-            collect_chromium(&mut out, "Microsoft Edge", &local.join("Microsoft/Edge/User Data"));
-            collect_chromium(&mut out, "Google Chrome", &local.join("Google/Chrome/User Data"));
-            collect_chromium(
-                &mut out,
-                "Brave",
-                &local.join("BraveSoftware/Brave-Browser/User Data"),
-            );
-            collect_chromium(
-                &mut out,
-                "Brave Beta",
-                &local.join("BraveSoftware/Brave-Browser-Beta/User Data"),
-            );
-            collect_chromium(
-                &mut out,
-                "Brave Nightly",
-                &local.join("BraveSoftware/Brave-Browser-Nightly/User Data"),
-            );
-        }
-        if let Some(roaming) = env_path("APPDATA") {
-            collect_firefox(&mut out, &roaming.join("Mozilla/Firefox/Profiles"));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(dir) = login_profile_dir() {
-            collect_chromium(&mut out, "AdiLive Login", &dir);
-        }
-        if let Some(home) = env_path("HOME") {
-            collect_chromium(&mut out, "Google Chrome", &home.join(".config/google-chrome"));
-            collect_chromium(&mut out, "Microsoft Edge", &home.join(".config/microsoft-edge"));
-            collect_chromium(&mut out, "Brave", &home.join(".config/BraveSoftware/Brave-Browser"));
-            collect_firefox(&mut out, &home.join(".mozilla/firefox"));
-        }
-    }
-    out
-}
-
-fn collect_chromium(out: &mut Vec<BrowserProfile>, browser: &'static str, root: &Path) {
+/// The isolated login profile, if the login window has run before
+/// and left a readable Chromium profile behind. This is the ONLY
+/// on-disk profile AdiLive reads; the user's main browser profiles
+/// are never scanned.
+pub fn isolated_profile() -> Option<BrowserProfile> {
+    let root = login_profile_dir()?;
     if !root.join("Local State").is_file() {
-        return;
+        return None;
     }
-    let mut dirs = vec![root.join("Default")];
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("Profile ") {
-                dirs.push(e.path());
-            }
-        }
+    let profile_dir = root.join("Default");
+    if !(profile_dir.join("Network/Cookies").is_file() || profile_dir.join("Cookies").is_file()) {
+        return None;
     }
-    dirs.sort();
-    for dir in dirs {
-        if dir.join("Network/Cookies").is_file() || dir.join("Cookies").is_file() {
-            out.push(BrowserProfile {
-                browser,
-                profile_name: dir
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                root: root.to_path_buf(),
-                profile_dir: dir,
-                firefox: false,
-            });
-        }
-    }
-}
-
-fn collect_firefox(out: &mut Vec<BrowserProfile>, profiles_root: &Path) {
-    let Ok(rd) = std::fs::read_dir(profiles_root) else {
-        return;
-    };
-    let mut dirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.join("cookies.sqlite").is_file())
-        .collect();
-    dirs.sort();
-    for dir in dirs {
-        out.push(BrowserProfile {
-            browser: "Firefox",
-            profile_name: dir
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            root: dir.clone(),
-            profile_dir: dir,
-            firefox: true,
-        });
-    }
+    Some(BrowserProfile {
+        browser: ISOLATED_BROWSER_LABEL,
+        profile_name: "Default".into(),
+        root,
+        profile_dir,
+    })
 }
 
 /// Cookie names worth importing for a TikTok web session.
@@ -173,14 +78,15 @@ fn wanted(name: &str) -> bool {
     WANTED.contains(&name)
 }
 
-/// Read TikTok cookies from one profile. Returns Ok(None) when the
+/// Read TikTok cookies from the isolated login profile. Returns Ok(None) when the
 /// profile has no TikTok session (not logged in there).
 pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, String> {
-    let cookies = if profile.firefox {
-        firefox_cookies(&profile.profile_dir.join("cookies.sqlite"))?
-    } else {
-        chromium_cookies(profile)?
-    };
+    // Hard guard: only AdiLive's own isolated login profile may be
+    // read from disk, never a main browser profile.
+    if profile.browser != ISOLATED_BROWSER_LABEL {
+        return Err("AdiLive hanya membaca profil login terisolasinya sendiri".into());
+    }
+    let cookies = chromium_cookies(profile)?;
     let mut session = Session {
         cookies,
         ..Default::default()
@@ -199,125 +105,59 @@ pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, 
     }
 }
 
-/// Scan every detected profile; first TikTok session wins.
-/// Returns the found session (if any) plus one honest status line
-/// per browser/profile, so the UI never sits in silent waiting
-/// while a profile error (locked DB, v20, DPAPI) is the real cause
-/// (2026-12-26: Brave logged in, AdiLive waited forever).
-pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
+/// Look for a TikTok session in AdiLive's isolated login window /
+/// profile only. Returns the found session (if any) plus one honest
+/// status line for the UI, so it never sits in silent waiting.
+pub fn scan_isolated_login() -> (Option<(String, Session)>, Vec<String>) {
     // Isolated login window first, via CDP: Chromium holds its
     // Cookies DB with no share-read, so file reads fail with
-    // os error 32 while the window is open (proven 2026-12-26:
-    // Ximena logged in, import only happened after she closed
-    // the window herself). CDP reads the live cookie jar, so
-    // the session imports while the window is still open.
+    // os error 32 while the window is open (proven 2026-12-26).
+    // CDP reads the live cookie jar, so the session imports while
+    // the window is still open.
     match isolated_cdp_probe() {
-        CdpProbe::Session(session) => {
-            return (
-                Some(("AdiLive Login (jendela TikTok)".into(), session)),
-                vec!["AdiLive Login (jendela TikTok): sesi TikTok ditemukan".into()],
-            );
-        }
-        CdpProbe::Waiting => {
-            // Window open, not logged in yet. Skip the isolated
-            // profile in the file scan (locked, would only add
-            // os error 32 noise) but still check user browsers.
-            let profiles: Vec<BrowserProfile> = detect_profiles()
-                .into_iter()
-                .filter(|p| p.browser != "AdiLive Login")
-                .collect();
-            let (found, mut report) = scan_profiles(&profiles);
-            if found.is_none() {
-                report.insert(
-                    0,
-                    "Jendela TikTok terbuka, belum ada sesi. Selesaikan login di jendela itu — AdiLive mengambil sesinya otomatis, tidak perlu menutup jendela."
-                        .into(),
-                );
-            }
-            return (found, report);
-        }
-        CdpProbe::NoWindow => {}
-    }
-    scan_profiles(&detect_profiles())
-}
-
-/// Scan an explicit profile list (first session wins). Split out
-/// so the isolated-profile import is regression-testable with a
-/// synthetic Chromium fixture, no real browser needed.
-pub fn scan_profiles(profiles: &[BrowserProfile]) -> (Option<(String, Session)>, Vec<String>) {
-    if profiles.is_empty() {
-        return (
+        CdpProbe::Session(session) => (
+            Some(("AdiLive Login (jendela TikTok)".into(), session)),
+            vec!["AdiLive Login (jendela TikTok): sesi TikTok ditemukan".into()],
+        ),
+        CdpProbe::Waiting => (
             None,
             vec![
-                "Browser tidak terdeteksi (Edge/Chrome/Brave/Firefox). Buka TikTok di browser, login, lalu coba lagi."
+                "Jendela TikTok terbuka, belum ada sesi. Selesaikan login di jendela itu — AdiLive mengambil sesinya otomatis, tidak perlu menutup jendela."
                     .into(),
             ],
-        );
+        ),
+        // Window closed (or never opened): the session may still be
+        // in AdiLive's own isolated profile on disk.
+        CdpProbe::NoWindow => match isolated_profile() {
+            Some(profile) => scan_isolated_profile(&profile),
+            None => (
+                None,
+                vec![
+                    "Jendela login TikTok belum dibuka. Ketuk tombol Login di Jendela TikTok, login di sana, sisanya otomatis."
+                        .into(),
+                ],
+            ),
+        },
     }
-    let mut no_session: Vec<String> = Vec::new();
-    let mut v20: Vec<String> = Vec::new();
-    let mut other_errors: Vec<String> = Vec::new();
-    for p in profiles {
-        let label = format!("{} ({})", p.browser, p.profile_name);
-        match import_from_profile(p) {
-            Ok(Some(session)) => {
-                return (
-                    Some((label.clone(), session)),
-                    vec![format!("{label}: sesi TikTok ditemukan")],
-                );
-            }
-            Ok(None) => no_session.push(label),
-            Err(e) if e.contains("app-bound (v20)") => v20.push(label),
-            Err(e) => other_errors.push(format!("{label}: {e}")),
-        }
-    }
-    (None, summarize_scan(&no_session, &v20, &other_errors))
 }
 
-/// Collapse a many-profile scan into a short honest summary instead
-/// of a 20-line wall (2026-12-26: ~20 Brave profiles). Counts plus
-/// the profiles that matter; v20 stays explicitly named.
-pub fn summarize_scan(
-    no_session: &[String],
-    v20: &[String],
-    other_errors: &[String],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if !no_session.is_empty() {
-        out.push(format!(
-            "{} profil tanpa sesi TikTok ({})",
-            no_session.len(),
-            no_session.join(", ")
-        ));
-    }
-    if !v20.is_empty() {
-        out.push(format!(
-            "{} profil sesi TikTok-nya app-bound v20, tidak bisa dibaca AdiLive ({}) — coba Edge/Firefox atau QR",
-            v20.len(),
-            v20.join(", ")
-        ));
-    }
-    out.extend(other_errors.iter().take(3).cloned());
-    if other_errors.len() > 3 {
-        out.push(format!("…dan {} profil lain error", other_errors.len() - 3));
-    }
-    if out.is_empty() {
-        out.push("tidak ada profil browser yang bisa dicek".into());
-    }
-    out
-}
-
-pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
-    let (found, report) = scan_browsers();
-    match found {
-        Some(f) => Ok(Some(f)),
-        None => {
-            if report.iter().all(|l| l.contains("tanpa sesi TikTok")) {
-                Ok(None)
-            } else {
-                Err(report.join("; "))
-            }
-        }
+/// Read the isolated profile from disk (window already closed).
+/// Split out so the import is regression-testable with a synthetic
+/// Chromium fixture, no real browser needed.
+pub fn scan_isolated_profile(profile: &BrowserProfile) -> (Option<(String, Session)>, Vec<String>) {
+    let label = format!("{} ({})", profile.browser, profile.profile_name);
+    match import_from_profile(profile) {
+        Ok(Some(session)) => (
+            Some((label.clone(), session)),
+            vec![format!("{label}: sesi TikTok ditemukan")],
+        ),
+        Ok(None) => (
+            None,
+            vec![format!(
+                "{label}: belum ada sesi TikTok. Login dulu di jendela TikTok AdiLive."
+            )],
+        ),
+        Err(e) => (None, vec![format!("{label}: {e}")]),
     }
 }
 
@@ -367,18 +207,15 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
     // v20 session cookie present but unreadable, even if other
     // v10 cookies decoded: previously this silently looked like
     // "not logged in" and the UI waited forever (2026-12-26).
-    if saw_v20_session
-        && !out.contains_key("sessionid")
-        && !out.contains_key("sessionid_ss")
-    {
+    if saw_v20_session && !out.contains_key("sessionid") && !out.contains_key("sessionid_ss") {
         return Err(
-            "Sesi TikTok ada di browser ini tapi memakai enkripsi app-bound (v20) yang tidak bisa dibaca AdiLive. Coba profil/browser lain (Edge/Firefox), atau pakai QR login."
+            "Sesi TikTok di profil login AdiLive memakai enkripsi app-bound (v20) yang tidak bisa dibaca. Login ulang di jendela TikTok AdiLive, atau pakai QR/cookie manual."
                 .into(),
         );
     }
     if out.is_empty() && saw_v20 {
         return Err(
-            "Browser ini memakai enkripsi app-bound (v20) yang tidak bisa dibaca AdiLive. Coba Edge/Firefox, atau pakai QR login."
+            "Profil login AdiLive memakai enkripsi app-bound (v20) yang tidak bisa dibaca. Login ulang di jendela TikTok AdiLive, atau pakai QR/cookie manual."
                 .into(),
         );
     }
@@ -386,8 +223,7 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
 }
 
 fn chromium_key(local_state: &Path) -> Result<Vec<u8>, String> {
-    let bytes = read_shared(local_state)
-        .map_err(|e| format!("Local State tidak terbaca: {e}"))?;
+    let bytes = read_shared(local_state).map_err(|e| format!("Local State tidak terbaca: {e}"))?;
     let text = String::from_utf8_lossy(&bytes);
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Local State rusak: {e}"))?;
@@ -440,26 +276,6 @@ pub fn decrypt_chromium_value(key: &[u8], enc: &[u8]) -> Result<String, String> 
     Ok(String::from_utf8_lossy(body).to_string())
 }
 
-fn firefox_cookies(db_path: &Path) -> Result<HashMap<String, String>, String> {
-    let rows = read_cookie_rows(db_path, "moz_cookies")?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let host = row.get("host").cloned().unwrap_or_default();
-        if !(host == "tiktok.com" || host.ends_with(".tiktok.com")) {
-            continue;
-        }
-        let name = row.get("name").cloned().unwrap_or_default();
-        if wanted(&name) {
-            if let Some(v) = row.get("value") {
-                if !v.is_empty() {
-                    out.insert(name, v.clone());
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 // ---------- minimal read-only SQLite reader ----------
 // Just enough to read one table from a browser cookie DB copy:
 // header, sqlite_master lookup, table b-tree walk, record decode,
@@ -491,10 +307,10 @@ impl Row {
     }
 }
 
-/// Read a file the browser may hold open. std::fs::copy/read uses
-/// default sharing and fails with os error 32 ("process cannot
-/// access the file") while Brave is running (proven 2026-12-26,
-/// ~20 Brave profiles). On Windows open with
+/// Read a file the login window may hold open. std::fs::copy/read
+/// uses default sharing and fails with os error 32 ("process cannot
+/// access the file") while Chromium is running (proven 2026-12-26).
+/// On Windows open with
 /// FILE_SHARE_READ|WRITE|DELETE so the live Cookies/-wal can be
 /// read without closing the browser.
 fn read_shared(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -540,13 +356,13 @@ fn read_shared(path: &Path) -> std::io::Result<Vec<u8>> {
 fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
     // Read (shared) rather than copy: the live DB is locked by the
     // browser. Chromium cookie DBs run in WAL mode, so recent
-    // cookies (e.g. a fresh TikTok login while Brave stays open)
-    // live ONLY in the -wal sidecar until checkpoint. Reading just
-    // the main file made a logged-in Brave look logged-out
+    // cookies (e.g. a fresh TikTok login while the window stays
+    // open) live ONLY in the -wal sidecar until checkpoint. Reading
+    // just the main file made a logged-in profile look logged-out
     // (2026-12-26). Read and replay the WAL too.
     let mut data = read_shared(db_path).map_err(|e| {
         if e.raw_os_error() == Some(32) {
-            "database cookie terkunci browser yang masih jalan — tutup browser itu lalu coba lagi (os error 32)".to_string()
+            "database cookie terkunci jendela login yang masih jalan — tutup jendela TikTok itu lalu coba lagi (os error 32)".to_string()
         } else {
             format!("database cookie browser tidak bisa dibaca: {e}")
         }
@@ -799,11 +615,7 @@ impl Sqlite<'_> {
             let opage = self.page(overflow)?;
             let next = u32::from_be_bytes([opage[0], opage[1], opage[2], opage[3]]) as usize;
             let take = (len - out.len()).min(usable - 4);
-            out.extend_from_slice(
-                opage
-                    .get(4..4 + take)
-                    .ok_or("halaman overflow terpotong")?,
-            );
+            out.extend_from_slice(opage.get(4..4 + take).ok_or("halaman overflow terpotong")?);
             overflow = next;
         }
         out.truncate(len);
@@ -885,19 +697,6 @@ fn parse_record(payload: &[u8]) -> Result<Vec<Value>, String> {
 }
 
 #[cfg(test)]
-mod summarize_tests {
-    #[test]
-    fn summarize_scan_collapses_many_profiles() {
-        let no: Vec<String> = (0..15).map(|i| format!("Brave (Profile {i})")).collect();
-        let v20 = vec!["Brave (Profile 16)".to_string(), "Brave (Profile 17)".into()];
-        let out = super::summarize_scan(&no, &v20, &[]);
-        assert_eq!(out.len(), 2);
-        assert!(out[0].starts_with("15 profil tanpa sesi"));
-        assert!(out[1].contains("2 profil") && out[1].contains("v20"));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -908,7 +707,10 @@ mod tests {
         let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap();
         let nonce = [3u8; 12];
         let ct = cipher
-            .encrypt(aes_gcm::Nonce::from_slice(&nonce), b"fixture-session-value".as_ref())
+            .encrypt(
+                aes_gcm::Nonce::from_slice(&nonce),
+                b"fixture-session-value".as_ref(),
+            )
             .unwrap();
         let mut enc = b"v10".to_vec();
         enc.extend_from_slice(&nonce);
@@ -924,21 +726,19 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_fixture_cookies_and_moz() {
-        // Fixture DBs generated with python sqlite3 (see AUDIT 1.0.6):
-        // cookies(host_key,name,value,encrypted_value) and
-        // moz_cookies(host,name,value) with tiktok + other rows.
+    fn sqlite_fixture_cookies() {
+        // Fixture DB generated with python sqlite3 (see AUDIT 1.0.6):
+        // cookies(host_key,name,value,encrypted_value) with tiktok
+        // + other rows, as in the isolated login profile.
         let chromium = include_bytes!("../tests/fixtures/chromium_cookies.db");
         let rows = parse_sqlite_table(chromium, "cookies").unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].get("host_key").unwrap(), ".tiktok.com");
         assert_eq!(rows[0].get("name").unwrap(), "sessionid");
-        assert!(rows[0].get_blob("encrypted_value").unwrap().starts_with(b"v10"));
-
-        let firefox = include_bytes!("../tests/fixtures/firefox_cookies.db");
-        let rows = parse_sqlite_table(firefox, "moz_cookies").unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("value").unwrap(), "fixture-firefox-session");
+        assert!(rows[0]
+            .get_blob("encrypted_value")
+            .unwrap()
+            .starts_with(b"v10"));
     }
 
     #[test]
@@ -967,7 +767,13 @@ mod tests {
         );
         assert_eq!(
             cols,
-            vec!["creation_utc", "host_key", "name", "value", "encrypted_value"]
+            vec![
+                "creation_utc",
+                "host_key",
+                "name",
+                "value",
+                "encrypted_value"
+            ]
         );
     }
 }
@@ -1208,11 +1014,15 @@ mod login_window_tests {
     fn login_window_uses_isolated_profile_and_qrcode_page() {
         let args = super::login_window_args(std::path::Path::new("C:/AdiLive/login-profile"));
         assert!(args[0].contains("--user-data-dir=") && args[0].contains("login-profile"));
-        assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
         assert!(!args.iter().any(|a| a.contains("headless")));
         // CDP on localhost random port: session import from the
         // live window, whose Cookies file is locked no-share.
-        assert!(args.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
     }
 }
@@ -1222,14 +1032,12 @@ mod isolated_profile_tests {
     use super::*;
 
     fn fixture_profile() -> BrowserProfile {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/isolated_profile");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/isolated_profile");
         BrowserProfile {
             browser: "AdiLive Login",
             profile_name: "Default".into(),
             profile_dir: root.join("Default"),
             root,
-            firefox: false,
         }
     }
 
@@ -1273,11 +1081,22 @@ mod isolated_profile_tests {
         // Scan path: first-found wins, honest Indonesian report,
         // account fields empty until platform verification fills
         // them (confirmation state in UI shows @username after).
-        let (found, report) = scan_profiles(&[profile]);
+        let (found, report) = scan_isolated_profile(&profile);
         let (label, session) = found.expect("scan must find fixture session");
         assert_eq!(label, "AdiLive Login (Default)");
         assert!(report[0].contains("sesi TikTok ditemukan"));
         assert!(session.username.is_empty());
+    }
+
+    #[test]
+    fn main_browser_profile_is_never_read() {
+        // Even if some caller hands over a main-browser profile,
+        // import refuses before touching the disk.
+        let mut profile = fixture_profile();
+        profile.browser = "Google Chrome";
+        assert!(import_from_profile(&profile).is_err());
+        let (found, _report) = scan_isolated_profile(&profile);
+        assert!(found.is_none());
     }
 
     #[test]
@@ -1369,8 +1188,7 @@ mod isolated_profile_tests {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
-            let req: serde_json::Value =
-                serde_json::from_slice(&payload).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(req["method"], "Storage.getCookies");
             let resp = serde_json::json!({
                 "id": req["id"],
@@ -1391,13 +1209,13 @@ mod isolated_profile_tests {
             let _ = s.write_all(&frame);
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
-        let dir = std::env::temp_dir().join(format!(
-            "adilive-cdp-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("adilive-cdp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n"))
-            .unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/x\n"),
+        )
+        .unwrap();
         match isolated_cdp_probe_in(&dir) {
             CdpProbe::Session(session) => {
                 assert_eq!(
@@ -1410,10 +1228,7 @@ mod isolated_profile_tests {
         let _ = std::fs::remove_dir_all(&dir);
         server.join().unwrap();
         // Stale port file / no window = NoWindow, never an error.
-        assert!(matches!(
-            isolated_cdp_probe_in(&dir),
-            CdpProbe::NoWindow
-        ));
+        assert!(matches!(isolated_cdp_probe_in(&dir), CdpProbe::NoWindow));
     }
 
     /// Cookie DB held open by another handle still reads (the
@@ -1440,6 +1255,8 @@ mod isolated_profile_tests {
             args[0],
             "--user-data-dir=C:/Users/Nama Pengguna/AppData/Roaming/AdiLive/login-profile"
         );
-        assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
     }
 }

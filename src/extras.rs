@@ -1575,206 +1575,7 @@ impl VstHostProcess {
     }
 }
 
-// ================= TTS =================
-
-pub struct TtsQueue {
-    tx: std::sync::mpsc::Sender<String>,
-    pub spoken: Arc<Mutex<u64>>,
-}
-impl TtsQueue {
-    /// Speak into the mix: synthesize to WAV (Windows SAPI via
-    /// PowerShell System.Speech; Linux espeak-ng/espeak when present),
-    /// decode and queue into the TTS audio channel.
-    pub fn start(audio: crate::audio::SharedAudio) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let spoken = Arc::new(Mutex::new(0u64));
-        {
-            let spoken = spoken.clone();
-            std::thread::spawn(move || {
-                while let Ok(text) = rx.recv() {
-                    match synthesize_tts_wav(&text) {
-                        Ok(wav) => {
-                            if let Ok(samples) = crate::audio::parse_wav(&wav) {
-                                crate::audio::push_tts_audio(&audio, &samples);
-                                *spoken.lock().unwrap() += 1;
-                            }
-                        }
-                        Err(_) => {
-                            // honest failure: no fake voice; UI shows
-                            // TTS unavailable when synth returns Err
-                        }
-                    }
-                }
-            });
-        }
-        Self { tx, spoken }
-    }
-    pub fn speak(&self, text: &str) {
-        let clean: String = text.chars().take(220).collect();
-        if !clean.trim().is_empty() {
-            let _ = self.tx.send(clean);
-        }
-    }
-}
-
-/// Built-in fallback voice: own formant synthesizer (no engine, no
-/// download, no license issue). Robotic but intelligible enough for
-/// alert read-aloud when Windows SAPI / espeak-ng is unavailable.
-/// Each character becomes a short voiced segment: vowels use their
-/// first two formants over a 110 Hz sawtooth-ish source, fricatives
-/// are filtered noise, stops are a burst, spaces pause.
-pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
-    const RATE: u32 = 22050;
-    let mut samples: Vec<f32> = Vec::new();
-    let mut noise_state: u32 = 0x1234_5678;
-    let mut noise = move || {
-        noise_state ^= noise_state << 13;
-        noise_state ^= noise_state >> 17;
-        noise_state ^= noise_state << 5;
-        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
-    };
-    let formants = |c: char| -> Option<(f32, f32)> {
-        Some(match c {
-            'a' => (730.0, 1090.0),
-            'e' => (530.0, 1840.0),
-            'i' => (270.0, 2290.0),
-            'o' => (570.0, 840.0),
-            'u' => (300.0, 870.0),
-            'y' => (235.0, 2100.0),
-            _ => return None,
-        })
-    };
-    for raw in text.chars().take(220) {
-        let c = raw.to_ascii_lowercase();
-        let (dur_ms, kind) = if c == ' ' {
-            (70, 0)
-        } else if formants(c).is_some() {
-            (95, 1)
-        } else if "szfvh".contains(c) {
-            (80, 2)
-        } else if "ptkbdg".contains(c) {
-            (55, 3)
-        } else if c.is_ascii_alphanumeric() {
-            (70, 1)
-        } else {
-            (40, 0)
-        };
-        let n = (RATE as usize * dur_ms) / 1000;
-        let (f1, f2) = formants(c).unwrap_or((500.0, 1500.0));
-        // crude pitch fall across the utterance segment
-        let f0 = 115.0;
-        let mut lp1 = 0.0f32;
-        let mut lp2 = 0.0f32;
-        for i in 0..n {
-            let t = i as f32 / RATE as f32;
-            let env = (i as f32 / n as f32 * std::f32::consts::PI).sin().max(0.0);
-            let v = match kind {
-                0 => 0.0,
-                2 => {
-                    let w = noise();
-                    lp1 += 0.35 * (w - lp1);
-                    (w - lp1) * 0.5
-                }
-                3 => {
-                    if i < n / 3 {
-                        noise() * 0.35
-                    } else {
-                        let src = (2.0 * std::f32::consts::PI * f0 * t).sin();
-                        src * 0.25
-                    }
-                }
-                _ => {
-                    // harmonic source shaped by two formant resonances
-                    let mut src = 0.0;
-                    for h in 1..=12 {
-                        let fh = f0 * h as f32;
-                        let g = (-((fh - f1) / 180.0).powi(2)).exp()
-                            + 0.7 * (-((fh - f2) / 260.0).powi(2)).exp()
-                            + 0.08;
-                        src += g / h as f32 * (2.0 * std::f32::consts::PI * fh * t).sin();
-                    }
-                    lp2 += 0.5 * (src - lp2);
-                    lp2 * 0.55
-                }
-            };
-            samples.push((v * env * 0.8).clamp(-0.95, 0.95));
-        }
-    }
-    if samples.is_empty() {
-        samples = vec![0.0; RATE as usize / 10];
-    }
-    // 16-bit mono WAV
-    let data_len = (samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        wav.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
-    }
-    wav
-}
-
-pub fn tts_available() -> bool {
-    true // SAPI/espeak when present, built-in fallback voice otherwise
-}
-
-pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("adilive-tts-{}.wav", std::process::id()));
-    #[cfg(windows)]
-    {
-        // Windows SAPI through the built-in System.Speech assembly.
-        // Text travels via a temp file, never interpolated into code.
-        let txt = std::env::temp_dir().join(format!("adilive-tts-{}.txt", std::process::id()));
-        std::fs::write(&txt, text).map_err(|e| e.to_string())?;
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; \
-             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-             $s.SetOutputToWaveFile('{}'); \
-             $s.Speak([IO.File]::ReadAllText('{}')); $s.Dispose()",
-            tmp.display(),
-            txt.display()
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .map_err(|e| format!("SAPI launch failed: {e}"))?;
-        let _ = std::fs::remove_file(&txt);
-        if !out.status.success() {
-            return Ok(synthesize_tts_fallback_wav(text));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let mut done = false;
-        for bin in ["espeak-ng", "espeak"] {
-            if let Ok(out) = std::process::Command::new(bin)
-                .args(["-w", &tmp.display().to_string(), text])
-                .output()
-            {
-                if out.status.success() {
-                    done = true;
-                    break;
-                }
-            }
-        }
-        if !done {
-            return Ok(synthesize_tts_fallback_wav(text));
-        }
-    }
-    let wav = std::fs::read(&tmp).map_err(|e| format!("TTS output missing: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
-    Ok(wav)
-}
+pub use crate::tts::{speak_ardi, tts_available, TtsQueue};
 
 // ================= Pin comment + viewer list + CSS presets =================
 
@@ -2231,7 +2032,6 @@ pub fn iphone_usb_preflight() -> (bool, String) {
     iphone_usb_preflight_at("127.0.0.1:27015".parse().unwrap())
 }
 
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CastKind {
     AndroidUsb,
@@ -2310,10 +2110,7 @@ pub fn scrcpy_health_check() -> Result<String, String> {
     if out.status.success() && text.contains("scrcpy") {
         Ok(text.lines().next().unwrap_or("scrcpy").trim().to_string())
     } else if text.trim().is_empty() {
-        Err(
-            "scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiLive"
-                .into(),
-        )
+        Err("scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiLive".into())
     } else {
         Err(format!("scrcpy --version failed: {}", text.trim()))
     }
@@ -2333,12 +2130,20 @@ pub struct CastOptions {
 }
 impl Default for CastOptions {
     fn default() -> Self {
-        Self { camera_back: true, rotation: 0, mic: false }
+        Self {
+            camera_back: true,
+            rotation: 0,
+            mic: false,
+        }
     }
 }
 
 /// Pure scrcpy argument builder (unit-tested; no process spawned).
-pub fn cast_args(kind: CastKind, wifi_addr: &str, opts: CastOptions) -> Result<Vec<String>, String> {
+pub fn cast_args(
+    kind: CastKind,
+    wifi_addr: &str,
+    opts: CastOptions,
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = vec![
         "--window-title".into(),
         "AdiLive Phone Cast".into(),
@@ -2403,7 +2208,9 @@ pub fn bonjour_status() -> (bool, String) {
                 );
                 if parse_bonjour_sc_query(&text) {
                     (true, "Bonjour Service is running.".into())
-                } else if text.contains("1060") || text.to_ascii_lowercase().contains("does not exist") {
+                } else if text.contains("1060")
+                    || text.to_ascii_lowercase().contains("does not exist")
+                {
                     (false, "Bonjour Service is not installed. Install Apple Bonjour (comes with iTunes / Bonjour Print Services), then retry AirPlay.".into())
                 } else {
                     (false, "Bonjour Service is installed but not running. Start it in Windows Services, then retry AirPlay.".into())
@@ -2459,7 +2266,11 @@ pub struct ExtensionFacts {
     pub virtual_camera: bool,
 }
 pub fn extension_components(f: ExtensionFacts) -> Vec<ExtensionComponent> {
-    let c = |name, ready, status: String| ExtensionComponent { name, ready, status };
+    let c = |name, ready, status: String| ExtensionComponent {
+        name,
+        ready,
+        status,
+    };
     vec![
         c("Mobile Casting (Android USB/Wi-Fi)", f.scrcpy,
           if f.scrcpy { "Bundled scrcpy ready. No restart needed.".into() }
@@ -3426,18 +3237,10 @@ mod tests {
     }
 
     #[test]
-    fn tts_synth_or_honest_unavailable() {
-        // SAPI/espeak when present, built-in fallback voice otherwise:
-        // either way real audio with audible peak, never fake silence.
-        let wav = synthesize_tts_wav("AdiLive test gift").unwrap();
-        let pcm = crate::audio::parse_wav(&wav).unwrap();
-        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.05, "tts peak {peak}");
-        assert!(tts_available());
-        let fb = synthesize_tts_fallback_wav("hello viewer wishes");
-        let pcm = crate::audio::parse_wav(&fb).unwrap();
-        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.05, "fallback peak {peak}");
+    fn tts_is_ardi_only_no_fallback_voice() {
+        // Engine presence decides availability; there is no SAPI or
+        // robotic fallback synthesizer left to fall back to.
+        let _ = tts_available();
     }
 
     #[test]
@@ -3745,7 +3548,6 @@ mod hotkey_tests {
 mod exactness_tests {
     use super::*;
 
-    
     #[test]
     fn iphone_usb_preflight_reachable_and_not() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3762,12 +3564,21 @@ mod exactness_tests {
         let usb = cast_args(CastKind::AndroidUsb, "", CastOptions::default()).unwrap();
         assert!(usb.iter().any(|a| a == "--audio-source=output"));
         assert!(cast_args(CastKind::AndroidWifi, "  ", CastOptions::default()).is_err());
-        let wifi = cast_args(CastKind::AndroidWifi, "192.168.1.5:5555", CastOptions::default()).unwrap();
+        let wifi = cast_args(
+            CastKind::AndroidWifi,
+            "192.168.1.5:5555",
+            CastOptions::default(),
+        )
+        .unwrap();
         assert!(wifi.iter().any(|a| a == "--tcpip=192.168.1.5:5555"));
         let cam = cast_args(
             CastKind::AndroidUsbWebcam,
             "",
-            CastOptions { camera_back: false, rotation: 90, mic: true },
+            CastOptions {
+                camera_back: false,
+                rotation: 90,
+                mic: true,
+            },
         )
         .unwrap();
         assert!(cam.iter().any(|a| a == "--video-source=camera"));

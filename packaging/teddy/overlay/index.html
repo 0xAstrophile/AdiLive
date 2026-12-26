@@ -2,27 +2,20 @@
 <style>
 *{margin:0;box-sizing:border-box;font-family:Inter,system-ui,'Segoe UI',sans-serif}
 body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh}
-#stage{position:relative;width:100%;height:100%;background:radial-gradient(ellipse at 50% 38%,#161616 0,#000 62%)}
-#head{position:absolute;left:50%;top:15%;transform:translateX(-50%);height:46%}
-#alert{position:absolute;top:9%;left:4%;right:22%;background:rgba(28,28,30,.92);border-radius:18px;padding:18px 22px;display:flex;gap:16px;align-items:center;opacity:0;transition:opacity .35s,transform .35s;transform:translateY(-12px)}
-#alert.show{opacity:1;transform:none}
-#avatar{width:64px;height:64px;border-radius:50%;background:linear-gradient(135deg,#f59e0b,#ef4444);display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:800;flex:none}
-#alert .name{color:#d4d4d8;font-size:24px}
-#alert .text{font-size:36px;font-weight:800;line-height:1.15}
-#caption{position:absolute;left:0;right:0;top:63%;text-align:center;font-size:54px;font-weight:900;text-shadow:0 3px 18px #000;padding:0 8%}
-#chat{position:absolute;left:4%;bottom:7%;width:58%;display:flex;flex-direction:column;gap:14px;font-size:25px}
-.chatname{color:#a1a1aa;font-size:21px}.joined{color:#d4d4d8;font-size:22px}
-#gifts{position:absolute;right:5%;top:38%;display:flex;flex-direction:column;gap:34px;text-align:center;font-size:15px;font-weight:700}
+#stage{position:relative;width:100%;height:100%;background:radial-gradient(ellipse at 50% 50%,#161616 0,#000 62%)}
+/* Kepala pas tengah canvas 720x1280 (pusat 360,640), tanpa geser/miring. */
+#head{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);height:46%}
+#caption{position:absolute;left:6%;right:18%;top:76%;text-align:center;font-size:54px;font-weight:900;text-shadow:0 3px 18px #000;padding:0 8%}
+#gifts{position:absolute;right:3.5%;top:9%;transform:scale(.78);transform-origin:top right;display:flex;flex-direction:column;gap:34px;text-align:center;font-size:15px;font-weight:700}
 .gifticon{font-size:64px}
-#burst{position:absolute;right:3%;top:30%;font-size:110px;opacity:0}
+#burst{position:absolute;left:7%;top:30%;font-size:110px;opacity:0}
 #burst.pop{animation:pop 1.6s ease-out}
 @keyframes pop{0%{opacity:0;transform:scale(.4) rotate(-14deg)}25%{opacity:1;transform:scale(1.25) rotate(6deg)}100%{opacity:0;transform:scale(1) translateY(-70px)}}
 .spark{position:absolute;font-size:34px;animation:rise 2.4s ease-out forwards}
 @keyframes rise{to{transform:translateY(-260px) rotate(40deg);opacity:0}}
 </style></head><body><div id="stage">
 <canvas id="head" width="720" height="820"></canvas>
-<div id="alert"><div id="avatar">A</div><div><div class="name" id="aname"></div><div class="text" id="atext"></div></div></div>
-<div id="caption"></div><div id="chat"></div>
+<div id="caption"></div>
 <div id="gifts"><div><div class="gifticon">🌹</div>ANSWER ME FIRST</div><div><div class="gifticon">🍩</div>HYPE ME UP</div></div>
 <div id="burst">🎁</div></div>
 <script>
@@ -52,23 +45,14 @@ function caption(text){const words=String(text||'').split(/\s+/).filter(Boolean)
  talkingUntil=Date.now()+Math.max(1800,words.length*420);let i=0;clearInterval(capTimer);
  const step=()=>{$('caption').textContent=words.slice(Math.max(0,i-2),i+1).join(' ');i++;if(i>words.length){clearInterval(capTimer);setTimeout(()=>$('caption').textContent='',900)}};
  step();capTimer=setInterval(step,420)}
-function chatLine(name,text,joined){const d=document.createElement('div');
- if(joined){d.className='joined';d.textContent=name+' joined'}
- else{const n=document.createElement('div');n.className='chatname';n.textContent=name;const t=document.createElement('div');t.textContent=text;d.append(n,t)}
- $('chat').appendChild(d);while($('chat').children.length>6)$('chat').firstChild.remove()}
 function burst(){const b=$('burst');b.classList.remove('pop');void b.offsetWidth;b.classList.add('pop');
  for(let i=0;i<22;i++){const s=document.createElement('div');s.className='spark';s.textContent=['✨','🌹','⭐','💛'][i%4];
  s.style.left=(55+Math.random()*40)+'%';s.style.top=(45+Math.random()*25)+'%';document.body.appendChild(s);setTimeout(()=>s.remove(),2500)}}
 function show(a){
  if(['overlay_config','meta_progress','ocultar_card'].includes(a.type))return;
- const name=a.nome||'Penonton';
- if(a.type==='comment')chatLine(name,a.commentText||'');
- else if(a.type==='join'||a.type==='coletiva')chatLine(name,'',true);
- else if(a.type==='gift'){chatLine(name,'Sent '+(a.giftName||'gift'));burst()}
- else if(a.type==='follow')chatLine(name,'Followed');
- const label=a.type==='gift'?('Sent '+(a.giftName||'gift')):a.type==='comment'?(a.commentText||''):a.type==='join'?'Baru datang':a.type==='follow'?'Follow':'';
- if(label){$('aname').textContent=name;$('atext').textContent=label;$('avatar').textContent=(name[0]||'A').toUpperCase();
-  $('alert').classList.add('show');setTimeout(()=>$('alert').classList.remove('show'),5200)}
+ // Visual komentar/chat penonton dihilangkan (lihat ai-host.html):
+ // host tetap balas bersuara, tampil hanya caption host + gift.
+ if(a.type==='gift')burst();
  if(a.phrase)caption(a.phrase);
  if(a.type==='gift')hue=hue===24?205:24;
 }
@@ -77,7 +61,6 @@ function connect(){const ws=new WebSocket('ws://'+location.host+'/'+(token?'?tok
  ws.onmessage=e=>{try{show(JSON.parse(e.data))}catch(_){}};ws.onclose=()=>setTimeout(connect,2000);ws.onerror=()=>ws.close()}
 if(location.host)connect();
 if(new URLSearchParams(location.search).has('demo')){
- chatLine('elle_ttv','',true);chatLine('kobe_official','Who is the best streamer?');chatLine('kai_official','gg');
  setTimeout(()=>show({type:'comment',nome:'Elle',commentText:'Who is the best streamer?',phrase:'Yang terbaik itu kamu, Elle, jelas dong!'}),600);
  setTimeout(()=>show({type:'gift',nome:'Nova',giftName:'Rose',phrase:'Makasih banyak Nova, mawar kamu bikin aku semangat!'}),5200);
 }

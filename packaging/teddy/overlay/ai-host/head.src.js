@@ -13,10 +13,11 @@
 // time/voice shader on skin+wireframe (hidupkan; in the standalone it was
 // defined but never called, and serpih was hidden every frame — both are
 // actually wired here), zoom/brightness (?zoom=0.5..1.8, ?terang=0.2..2,
-// arrow keys, __zoom/__terang), mouse-follow head, and Indonesian
-// speechSynthesis voice ranking (Natural > Ardi). Browser TTS is opt-in via
-// ?tts=browser (or __speakBrowser(text)) so it never doubles the AdiLive
-// server TTS; ?suara=<substring> pins a voice by name. Particle radii are
+// arrow keys, __zoom/__terang). Head stays dead-centre in the overlay
+// stage: no bob, tilt, sway or mouse-follow (only angguk/geleng on
+// __aksi). Audio is AdiLive server TTS only, locked to
+// id-ID-ArdiNeural rate +10%; browser speechSynthesis fallback was
+// removed so no other voice can ever speak. Particle radii are
 // shrunk to the portrait safe zone (the standalone's ring sat off-canvas in
 // the overlay's head box); the bundled meshopt facecap.glb (289 KB) is kept
 // instead of the standalone's uncompressed 3.6 MB embed — same model/morphs.
@@ -78,15 +79,12 @@ let celebrateUntil = 0;
 const morphNow = {};      // smoothed current weights by name
 window.__morph = morphNow; // diagnostics
 
-// Improved-standalone state: expression, zoom, brightness, mouse follow.
+// Improved-standalone state: expression, zoom, brightness.
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 let zoom = clamp(parseFloat(params.get('zoom')) || 1, 0.5, 1.8);
 let terang = clamp(parseFloat(params.get('terang')) || 1, 0.2, 2);
 let aksi = '', aksiMulai = -1e9;         // senang|kaget|angguk|geleng, 1.5 s
-let mouseX = 0, mouseY = 0, mouseAt = -1e9;
-let browserSpeaking = false;
-let daftarSuara = [], chosenVoice = null; // Indonesian speechSynthesis voices
-window.__state = () => ({ mode, zoom, terang, aksi, voice: chosenVoice?.name || null });
+window.__state = () => ({ mode, zoom, terang, aksi, voice: 'id-ID-ArdiNeural', rate: '+10%' });
 
 function glowTexture() {
   const c = document.createElement('canvas'); c.width = c.height = 256;
@@ -102,7 +100,7 @@ function glowTexture() {
 async function initHologram() {
   const scene = new THREE.Scene();
   const cam = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
-  cam.position.set(0, 0.05, 5.5);
+  cam.position.set(0, 0, 5.5); // centred on the head, no vertical offset
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(1); // overlay capture is 720x1280; keep it light
   node.appendChild(renderer.domElement);
@@ -231,11 +229,17 @@ async function initHologram() {
     else m.material = gigiMat;
   });
   // Normal proportions: uniform scale to a fixed head height, centred.
+  // The model bbox includes neck below the chin, so bbox-centring left
+  // the visible face 34px above canvas centre at 720x1280 (measured
+  // from a screenshot: face centre y=606 vs canvas 640). The -0.18
+  // world offset (=34px in the head box) puts the face itself at
+  // dead centre; it scales with zoom because it is on the model.
   const box = new THREE.Box3().setFromObject(model);
   const size = box.getSize(new THREE.Vector3()), centre = box.getCenter(new THREE.Vector3());
   const k = 2.8 / size.y;
   model.scale.multiplyScalar(k);
   model.position.sub(centre.multiplyScalar(k));
+  model.position.y -= 0.18;
   kepala.add(model);
   kepala.updateMatrixWorld(true);
   eyes.forEach(m => {
@@ -251,7 +255,7 @@ async function initHologram() {
     map: glowTexture(), color: holoColor, transparent: true, opacity: 0.34,
     depthWrite: false, blending: THREE.AdditiveBlending,
   }));
-  glow.scale.setScalar(2.6); glow.position.set(0, 0.05, -0.9); glow.renderOrder = -1;
+  glow.scale.setScalar(2.6); glow.position.set(0, 0, -0.9); glow.renderOrder = -1;
   scene.add(glow);
 
   const rings = new THREE.Group();
@@ -328,22 +332,15 @@ async function initHologram() {
         morphNow[name] = next; inf[dict[name]] = next;
       }
     }
-    // Head motion: follow the mouse for 3 s after it moves (OBS Interact /
-    // standalone behaviour), otherwise the gentle idle sway; angguk/geleng
-    // add their nod/shake on top.
-    const speaking = speech || now < talkUntil || browserSpeaking;
-    const ikut = now - mouseAt < 3000;
-    const ry = ikut ? mouseX * 0.6 : Math.sin(t * 0.55) * (speaking ? 0.13 : 0.2);
-    const rx = ikut ? mouseY * 0.3
-      : Math.sin(t * 0.85) * 0.045 + (speaking ? Math.sin(t * 5.2) * 0.012 : 0);
-    const ease = 1 - Math.exp(-dt * 5);
-    kepala.rotation.y += (ry - kepala.rotation.y) * ease;
-    kepala.rotation.x += (rx + jaw * 0.04 - kepala.rotation.x) * ease;
-    if (aksi === 'angguk' && kuat > 0) kepala.rotation.x += Math.sin(u * Math.PI * 6) * kuat * 0.06;
-    if (aksi === 'geleng' && kuat > 0) kepala.rotation.y += Math.sin(u * Math.PI * 6) * kuat * 0.09;
-    kepala.rotation.z = Math.sin(t * 0.43) * 0.04;
-    kepala.position.y = Math.sin(t * 1.4) * 0.025;
-    kepala.scale.setScalar(zoom * (1 + 0.006 * Math.sin(t * 1.4)));
+    // Head position: dead-centre, no tilt/sway/bob/mouse-follow.
+    // Base rotation and position stay exactly 0 so the hologram
+    // never looks miring/geser in the 720x1280 canvas; only the
+    // explicit angguk/geleng expressions move it, briefly.
+    kepala.rotation.set(0, 0, 0);
+    if (aksi === 'angguk' && kuat > 0) kepala.rotation.x = Math.sin(u * Math.PI * 6) * kuat * 0.06;
+    if (aksi === 'geleng' && kuat > 0) kepala.rotation.y = Math.sin(u * Math.PI * 6) * kuat * 0.09;
+    kepala.position.set(0, 0, 0);
+    kepala.scale.setScalar(zoom);
     garis.opacity = 0.28 * terang;
     debuMat.opacity = Math.min(0.9, 0.6 * terang);
     serpihMat.opacity = Math.min(0.8, 0.3 * terang);
@@ -355,10 +352,9 @@ async function initHologram() {
       m.position.set(Math.cos(a) * d.j, d.y + Math.sin(t * d.v * 3 + d.a) * 0.15, Math.sin(a) * d.j * 0.55 - 0.35);
       m.rotation.x = t * d.v; m.rotation.y = t * d.v;
     });
-    // Shader clock + voice amplitude (jaw opening, or browser-TTS envelope).
+    // Shader clock + voice amplitude (jaw opening).
     U.waktu.value = t;
-    U.suara.value = clamp(Math.max((morphNow.jawOpen || 0) / 0.62,
-      browserSpeaking ? Math.abs(Math.sin(t * 9) * 0.65 + Math.sin(t * 14.7) * 0.35) : 0), 0, 1);
+    U.suara.value = clamp((morphNow.jawOpen || 0) / 0.62, 0, 1);
     renderer.render(scene, cam);
     frames++;
     if (now - at >= 1000) { window.__fps = Math.round(frames * 1000 / (now - at)); frames = 0; at = now; }
@@ -412,47 +408,10 @@ async function initAvatar() {
 (mode === 'hologram' ? initHologram() : initAvatar())
   .catch(e => { document.title = 'err ' + e.message; console.error(e); });
 
-// Indonesian browser voices, ranked Natural first then Ardi (standalone
-// isiSuara). ?suara=<substring> pins one by name. Only used when browser TTS
-// is opted into, so the AdiLive server voice is never doubled.
-function isiSuara() {
-  if (!window.speechSynthesis) return;
-  const nilai = x => (/natural/i.test(x.name) ? 2 : 0) + (/ardi/i.test(x.name) ? 1 : 0);
-  daftarSuara = speechSynthesis.getVoices()
-    .filter(x => /^(id|in)[-_]/i.test(x.lang))
-    .sort((a, b) => nilai(b) - nilai(a));
-  const pin = (params.get('suara') || '').toLowerCase();
-  chosenVoice = (pin && daftarSuara.find(x => x.name.toLowerCase().includes(pin)))
-    || daftarSuara[0] || null;
-  window.__voices = daftarSuara.map(v => v.name);
-}
-isiSuara();
-if (window.speechSynthesis) speechSynthesis.onvoiceschanged = isiSuara;
-
-// Speak via speechSynthesis, sentence by sentence with the standalone's
-// rate/pitch nudges for ! and ?. Drives browserSpeaking for the shader.
-window.__speakBrowser = text => {
-  if (!window.speechSynthesis || !text) return false;
-  speechSynthesis.cancel();
-  const bagian = String(text).match(/[^.!?]+[.!?]*/g) || [String(text)];
-  bagian.forEach(k => {
-    const utt = new SpeechSynthesisUtterance(k.trim());
-    utt.lang = 'id-ID';
-    if (chosenVoice) utt.voice = chosenVoice;
-    utt.rate = /!\s*$/.test(k) ? 1.08 : 1.0;
-    utt.pitch = /\?\s*$/.test(k) ? 1.08 : /!\s*$/.test(k) ? 1.05 : 1.0;
-    utt.onstart = () => { browserSpeaking = true; };
-    utt.onend = utt.onerror = () => { browserSpeaking = false; };
-    speechSynthesis.speak(utt);
-  });
-  return true;
-};
-
 // Called by overlay with the spoken phrase: animate Indonesian visemes.
-// Audio is AdiLive TTS unless ?tts=browser opts into speechSynthesis.
+// Audio is AdiLive server TTS only (Ardi +10%); no browser voice here.
 window.__speak = text => {
   if (!ready || !text) return;
-  if (params.get('tts') === 'browser') window.__speakBrowser(text);
   if (mode === 'avatar') {
     try { head.speakText(String(text), { avatarMute: true, lipsyncLang: 'id' }); } catch (e) { console.error(e); }
     return;
@@ -485,11 +444,6 @@ if (mode === 'hologram') {
     if (e.code === 'ArrowDown') window.__zoom(zoom - 0.05);
     if (e.code === 'ArrowRight') window.__terang(terang + 0.1);
     if (e.code === 'ArrowLeft') window.__terang(terang - 0.1);
-  });
-  addEventListener('mousemove', e => {
-    mouseX = e.clientX / innerWidth * 2 - 1;
-    mouseY = e.clientY / innerHeight * 2 - 1;
-    mouseAt = performance.now();
   });
 }
 // Back-compat: old overlay called __talk(ms) with no text.

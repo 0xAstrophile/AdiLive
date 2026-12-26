@@ -213,6 +213,9 @@ mod tests {
         assert!(main.contains("detached-studio-preview"));
         assert!(main.contains("ViewportCommand::Fullscreen"));
         assert!(main.contains("host-notice"));
-        assert!(main.matches("self.tr2(").count() >= 80, "dialog bodies bilingual");
+        assert!(
+            main.matches("self.tr2(").count() >= 80,
+            "dialog bodies bilingual"
+        );
     }
 }

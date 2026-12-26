@@ -31,7 +31,9 @@ cat > "$OUT/PROVENANCE.md" <<EOF
   x86_64-pc-windows-msvc, static CRT) on the maintainer build server.
 - Installer: NSIS per-user, unsigned (SmartScreen may warn).
 - Update verification: the in-app updater only launches a downloaded
-  installer after its SHA256 matches this release's SHA256SUMS.txt.
+  installer after its SHA256 matches this release's SHA256SUMS.txt
+  and the minisign signature SHA256SUMS.txt.minisig verifies
+  against the public key embedded in the app (minisign.pub).
 - Third-party components and licenses: THIRD_PARTY_NOTICES.md and
   scrcpy/NOTICE-AdiLive.txt inside the portable zip.
 - Clean-room: no code/assets/bridge/MediaSDK from any reference
@@ -41,4 +43,5 @@ cp "$OUT/PROVENANCE.md" "$OUT/AdiLive/"
 ( cd "$OUT" && zip -qr "AdiLive-Portable.zip" AdiLive )
 cp "$SETUP" "$OUT/AdiLive-Setup.exe"
 ( cd "$OUT" && sha256sum AdiLive-Setup.exe AdiLive-Portable.zip > SHA256SUMS.txt && cat SHA256SUMS.txt )
+python3 packaging/sign-release.py sign "$OUT/SHA256SUMS.txt"
 echo "release assets in $OUT/"

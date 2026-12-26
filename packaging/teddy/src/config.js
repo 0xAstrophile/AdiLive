@@ -43,6 +43,13 @@ export const desligavel = (v, def, min) => {
   return Math.max(n, min);
 };
 
+// Suara AI Host dikunci persis voice video Adi: Ardi, rate +10%.
+// TTS_VOICE lama di .env/config tersimpan SENGAJA diabaikan — persona
+// boleh beda teks/gaya bicara, tapi voice+rate tidak boleh diganti
+// (Gadis/Antonio/dll) dan tidak ada fallback voice lain (SAPI/browser).
+export const TTS_VOICE = 'id-ID-ArdiNeural';
+export const TTS_RATE = '+10%';
+
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const AUDIO_CACHE_DIR = path.join(ROOT_DIR, 'assets', 'audio', 'cache');
 
@@ -96,7 +103,9 @@ export const config = {
     sceneMoonwalk: process.env.OBS_SCENE_MOONWALK || '',
   },
 
-  ttsVoice: process.env.TTS_VOICE || 'id-ID-ArdiNeural',
+  // Dikunci (lihat TTS_VOICE/TTS_RATE di atas): env lama diabaikan.
+  ttsVoice: TTS_VOICE,
+  ttsRate: TTS_RATE,
   overlayPort: inteiro(process.env.OVERLAY_PORT, 3000, { max: 65535 }),
   // Por segurança o overlay escuta só localmente. Se o OBS rodar em OUTRA máquina
   // da rede, defina OVERLAY_HOST=0.0.0.0 explicitamente (e saiba o que está fazendo).

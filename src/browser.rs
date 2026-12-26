@@ -1314,8 +1314,7 @@ mod tests {
         };
         assert!(std::path::Path::new(&browser).exists(), "browser not found");
         // Animated page: full-screen hue sweep + moving box + counter.
-        let dir =
-            std::env::temp_dir().join(format!("adilive-browsertest-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("adilive-browsertest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let page = dir.join("anim.html");
         std::fs::write(

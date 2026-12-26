@@ -10,3 +10,5 @@ packaging/scrcpy/*.png
 packaging/teddy/node_modules/
 packaging/teddy/node.exe
 packaging/teddy/.env
+__pycache__/
+packaging/teddy/test/bukti/

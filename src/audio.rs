@@ -557,14 +557,10 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
                         .error
                         .clone()
                         .unwrap_or_else(|| "Audio stream berhenti.".into());
-                    ch.error = Some(format!(
-                        "{base} Memulihkan otomatis (percobaan {attempt})…"
-                    ));
+                    ch.error = Some(format!("{base} Memulihkan otomatis (percobaan {attempt})…"));
                 }
                 let deadline = std::time::Instant::now() + wait;
-                while !stop.load(Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
+                while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }

@@ -27,7 +27,10 @@ mod mp4;
 mod mux;
 mod platform;
 mod probe;
+mod proto;
 mod rtmp;
+mod tts;
+mod ui;
 mod update;
 mod vcam;
 mod webremote;
@@ -40,6 +43,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+use ui::{
+    apply_named_font, apply_theme, dock_header, ease_out, fmt_duration, icon_button, open_folder,
+    open_url, panel_frame, Icon,
+};
 
 enum QrEvent {
     Qr(String),
@@ -55,16 +62,16 @@ enum AutoEvent {
     Error(String),
 }
 
-const BG: egui::Color32 = egui::Color32::from_rgb(13, 16, 23);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(22, 27, 38);
-const PANEL2: egui::Color32 = egui::Color32::from_rgb(28, 34, 48);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(42, 50, 68);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
-const DIM: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
-const BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
-const RED: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
-const AMBER: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
+pub(crate) const BG: egui::Color32 = egui::Color32::from_rgb(13, 16, 23);
+pub(crate) const PANEL: egui::Color32 = egui::Color32::from_rgb(22, 27, 38);
+pub(crate) const PANEL2: egui::Color32 = egui::Color32::from_rgb(28, 34, 48);
+pub(crate) const BORDER: egui::Color32 = egui::Color32::from_rgb(42, 50, 68);
+pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
+pub(crate) const DIM: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+pub(crate) const BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+pub(crate) const RED: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+pub(crate) const GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
+pub(crate) const AMBER: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
 
 fn profile_path() -> PathBuf {
     #[cfg(windows)]
@@ -111,7 +118,10 @@ fn load_profile() -> Profile {
             }
             p.active_scene = p.active_scene.min(p.scenes.len() - 1);
             p.normalize_output_preset();
-            if !p.language_default_applied { p.language_id = true; p.language_default_applied = true; }
+            if !p.language_default_applied {
+                p.language_id = true;
+                p.language_default_applied = true;
+            }
             return p;
         }
     }
@@ -377,7 +387,7 @@ impl AdiLive {
             teddy_username: String::new(),
             gemini_key: platform::load_gemini_key(),
             ai_persona: "penyayang".into(),
-            ai_voice: "id-ID-GadisNeural".into(),
+            ai_voice: "id-ID-ArdiNeural".into(),
             teddy_child: None,
             teddy_status: String::new(),
             teddy_status_shared: Arc::new(std::sync::Mutex::new(String::new())),
@@ -484,7 +494,11 @@ impl AdiLive {
     }
     /// Inline bilingual string for dialog bodies (EN, ID).
     fn tr2(&self, en: &'static str, id: &'static str) -> &'static str {
-        if self.language_id { id } else { en }
+        if self.language_id {
+            id
+        } else {
+            en
+        }
     }
     fn sync_providers(&mut self) {
         fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
@@ -635,9 +649,15 @@ impl AdiLive {
             // automatically for the signed-in account/room.
             if self.teddy_child.is_none() {
                 if self.teddy_username.trim().is_empty() {
-                    if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
+                    if let Some(sess) = &self.session {
+                        if !sess.username.is_empty() {
+                            self.teddy_username = sess.username.clone();
+                        }
+                    }
                 }
-                if !self.teddy_username.trim().is_empty() { self.teddy_start(false); }
+                if !self.teddy_username.trim().is_empty() {
+                    self.teddy_start(false);
+                }
             }
         }
     }
@@ -660,7 +680,7 @@ fn apply_teddy_feed_line(live: &platform::LiveFeed, line: &str) -> bool {
 }
 
 /// Sama seperti apply_teddy_feed_line, plus status TTS/AI Host
-/// (kind=tts_status dari Teddy: Edge jalan, fallback SAPI lokal,
+/// (kind=tts_status dari Teddy: Edge Ardi jalan/gagal,
 /// atau error jelas) ditulis ke `status` bersama supaya Manage
 /// Broadcast menampilkannya, bukan cuma Live Feed.
 fn apply_teddy_feed_line_with_status(
@@ -668,15 +688,23 @@ fn apply_teddy_feed_line_with_status(
     line: &str,
     status: Option<&Arc<std::sync::Mutex<String>>>,
 ) -> bool {
-    let Some(json) = line.trim().strip_prefix("ADILIVE_FEED ") else { return false };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return false };
+    let Some(json) = line.trim().strip_prefix("ADILIVE_FEED ") else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
     let kind = v["kind"].as_str().unwrap_or("");
     let user = v["user"].as_str().unwrap_or("").to_string();
     match kind {
         "connected" => {
             let mut st = live.state.lock().unwrap();
             st.connected = true;
-            if let Some(r) = v["roomId"].as_str() { if !r.is_empty() { st.room_id = r.into(); } }
+            if let Some(r) = v["roomId"].as_str() {
+                if !r.is_empty() {
+                    st.room_id = r.into();
+                }
+            }
             st.status = "Live Feed tersambung.".into();
             drop(st);
             live.push("system", "", "Live Feed tersambung.");
@@ -690,14 +718,20 @@ fn apply_teddy_feed_line_with_status(
         }
         "viewers" => {
             let n = v["count"].as_u64().unwrap_or(0);
-            if n > 0 { live.state.lock().unwrap().viewers = n; }
+            if n > 0 {
+                live.state.lock().unwrap().viewers = n;
+            }
         }
         "comment" => live.push("chat", &user, v["text"].as_str().unwrap_or("")),
         "gift" => {
             let name = v["giftName"].as_str().unwrap_or("gift");
             let repeat = v["repeatCount"].as_u64().unwrap_or(1).max(1);
             let coins = v["coins"].as_u64().unwrap_or(0);
-            live.push("gift", &user, &format!("kirim {name} x{repeat} ({coins} koin)"));
+            live.push(
+                "gift",
+                &user,
+                &format!("kirim {name} x{repeat} ({coins} koin)"),
+            );
         }
         "follow" => live.push("follow", &user, "mulai mengikuti"),
         "join" => live.push("join", &user, "masuk LIVE"),
@@ -713,7 +747,10 @@ fn apply_teddy_feed_line_with_status(
             live.push("system", "", &format!("{n} penonton"));
         }
         "tts_status" => {
-            let message = v["message"].as_str().unwrap_or("Status TTS tidak diketahui.").to_string();
+            let message = v["message"]
+                .as_str()
+                .unwrap_or("Status TTS tidak diketahui.")
+                .to_string();
             if let Some(status) = status {
                 *status.lock().unwrap() = message.clone();
             }
@@ -722,157 +759,6 @@ fn apply_teddy_feed_line_with_status(
         _ => return false,
     }
     true
-}
-
-fn fmt_duration(secs: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60
-    )
-}
-
-fn panel_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .inner_margin(egui::Margin::same(6))
-        .corner_radius(6)
-}
-
-fn dock_header(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).size(11.0).color(DIM).strong());
-    ui.add_space(2.0);
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    Eye,
-    EyeOff,
-    Lock,
-    Unlock,
-    Plus,
-    Trash,
-    Gear,
-    Up,
-    Down,
-}
-
-/// Self-drawn pictogram button (no icon font, no copied assets).
-fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
-    let painter = ui.painter();
-    let bg = if resp.hovered() { PANEL } else { PANEL2 };
-    painter.rect_filled(rect, 4.0, bg);
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0, BORDER),
-        egui::StrokeKind::Inside,
-    );
-    let color = if active { AMBER } else { TEXT };
-    let stroke = egui::Stroke::new(1.6, color);
-    let c = rect.center();
-    match icon {
-        Icon::Eye | Icon::EyeOff => {
-            // almond outline + pupil; slash when hidden
-            let pts: Vec<egui::Pos2> = (0..=16)
-                .map(|i| {
-                    let t = i as f32 / 16.0 * std::f32::consts::TAU;
-                    egui::pos2(c.x + t.cos() * 8.0, c.y + t.sin() * 4.5)
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, stroke));
-            painter.circle_filled(c, 2.4, color);
-            if icon == Icon::EyeOff {
-                painter.line_segment(
-                    [
-                        egui::pos2(c.x - 8.0, c.y + 6.0),
-                        egui::pos2(c.x + 8.0, c.y - 6.0),
-                    ],
-                    egui::Stroke::new(1.8, RED),
-                );
-            }
-        }
-        Icon::Lock | Icon::Unlock => {
-            let body =
-                egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(11.0, 8.0));
-            painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
-            painter.circle_filled(egui::pos2(c.x, c.y + 2.5), 1.8, color);
-            let shackle: Vec<egui::Pos2> = (0..=10)
-                .map(|i| {
-                    let t = std::f32::consts::PI + i as f32 / 10.0 * std::f32::consts::PI;
-                    let lift = if icon == Icon::Unlock && i > 5 {
-                        -2.5
-                    } else {
-                        0.0
-                    };
-                    egui::pos2(c.x + t.cos() * 4.0, c.y - 1.5 + t.sin() * 4.0 + lift)
-                })
-                .collect();
-            painter.add(egui::Shape::line(shackle, stroke));
-        }
-        Icon::Plus => {
-            painter.line_segment(
-                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)],
-                stroke,
-            );
-        }
-        Icon::Trash => {
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 6.0, c.y - 4.0),
-                    egui::pos2(c.x + 6.0, c.y - 4.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 2.0, c.y - 7.0),
-                    egui::pos2(c.x + 2.0, c.y - 7.0),
-                ],
-                stroke,
-            );
-            let body = egui::Rect::from_min_max(
-                egui::pos2(c.x - 4.5, c.y - 3.0),
-                egui::pos2(c.x + 4.5, c.y + 7.0),
-            );
-            painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 5.0)],
-                stroke,
-            );
-        }
-        Icon::Gear => {
-            painter.circle_stroke(c, 4.0, stroke);
-            painter.circle_filled(c, 1.6, color);
-            for i in 0..8 {
-                let t = i as f32 / 8.0 * std::f32::consts::TAU;
-                painter.line_segment(
-                    [
-                        egui::pos2(c.x + t.cos() * 5.0, c.y + t.sin() * 5.0),
-                        egui::pos2(c.x + t.cos() * 7.5, c.y + t.sin() * 7.5),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        Icon::Up | Icon::Down => {
-            let dir = if icon == Icon::Up { -1.0 } else { 1.0 };
-            let pts = vec![
-                egui::pos2(c.x - 5.0, c.y - dir * 3.0),
-                egui::pos2(c.x, c.y + dir * 3.5),
-                egui::pos2(c.x + 5.0, c.y - dir * 3.0),
-            ];
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, color)));
-        }
-    }
-    resp.on_hover_text(tooltip)
 }
 
 impl AdiLive {
@@ -994,10 +880,7 @@ impl AdiLive {
                             canvas_rect.min.x + src.x * canvas_rect.width(),
                             canvas_rect.min.y + src.y * canvas_rect.height(),
                         ),
-                        egui::vec2(
-                            src.w * canvas_rect.width(),
-                            src.h * canvas_rect.height(),
-                        ),
+                        egui::vec2(src.w * canvas_rect.width(), src.h * canvas_rect.height()),
                     );
                     let box_rect = egui::Rect::from_center_size(
                         r.center(),
@@ -1526,12 +1409,8 @@ impl eframe::App for AdiLive {
                             // switching and add-source kinds live here
                             // as submenus so no function is lost.
                             ui.menu_button(self.tr("scenes"), |ui| {
-                                let names: Vec<String> = self
-                                    .profile
-                                    .scenes
-                                    .iter()
-                                    .map(|s| s.name.clone())
-                                    .collect();
+                                let names: Vec<String> =
+                                    self.profile.scenes.iter().map(|s| s.name.clone()).collect();
                                 for (i, name) in names.iter().enumerate() {
                                     if ui.button(name).clicked() {
                                         self.switch_scene(i);
@@ -1650,11 +1529,17 @@ impl eframe::App for AdiLive {
                                 self.show_camera_devices = true;
                                 ui.close();
                             }
-                            if ui.button(self.tr2("Live Feed Settings", "Pengaturan Live Feed")).clicked() {
+                            if ui
+                                .button(self.tr2("Live Feed Settings", "Pengaturan Live Feed"))
+                                .clicked()
+                            {
                                 self.show_live_feed_settings = true;
                                 ui.close();
                             }
-                            if ui.button(self.tr2("LIVE Diagnostics", "Diagnostik LIVE")).clicked() {
+                            if ui
+                                .button(self.tr2("LIVE Diagnostics", "Diagnostik LIVE"))
+                                .clicked()
+                            {
                                 self.show_selftest = true;
                                 ui.close();
                             }
@@ -2416,9 +2301,34 @@ impl AdiLive {
             };
             ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
         }
-        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Prepare AI Host (one click)", "Siapkan AI Host (satu klik)")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).on_hover_text(self.tr2("Portrait AI Host hologram scene, then the host starts.", "Scene Portrait hologram AI Host, lalu host jalan.")).clicked() { self.prepare_teddy_live(); }
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(
+                    egui::RichText::new(
+                        self.tr2("Prepare AI Host (one click)", "Siapkan AI Host (satu klik)"),
+                    )
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+                )
+                .fill(egui::Color32::from_rgb(22, 163, 74)),
+            )
+            .on_hover_text(self.tr2(
+                "Portrait AI Host hologram scene, then the host starts.",
+                "Scene Portrait hologram AI Host, lalu host jalan.",
+            ))
+            .clicked()
+        {
+            self.prepare_teddy_live();
+        }
         self.sync_teddy_status();
-        if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(10.5).color(DIM)); }
+        if !self.teddy_status.is_empty() {
+            ui.label(
+                egui::RichText::new(&self.teddy_status)
+                    .size(10.5)
+                    .color(DIM),
+            );
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
@@ -3096,31 +3006,6 @@ impl AdiLive {
     }
 }
 
-fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-}
-
-fn open_folder(path: &str) {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
-}
-
 impl AdiLive {
     fn dialogs(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
         // ---------- detached Studio Preview (reference: separate
@@ -3136,7 +3021,10 @@ impl AdiLive {
             let (cw, ch) = orient.canvas_size();
             let tex = self.render_texture(ctx, scene_idx, 2, orient);
             let title = if self.detached_program {
-                self.tr2("AdiLive - Studio Preview (Program)", "AdiLive - Pratinjau Studio (Program)")
+                self.tr2(
+                    "AdiLive - Studio Preview (Program)",
+                    "AdiLive - Pratinjau Studio (Program)",
+                )
             } else {
                 self.tr2("AdiLive - Studio Preview", "AdiLive - Pratinjau Studio")
             };
@@ -3182,18 +3070,13 @@ impl AdiLive {
                                 );
                                 if streaming {
                                     ui.label(
-                                        egui::RichText::new("LIVE")
-                                            .color(RED)
-                                            .strong()
-                                            .size(12.0),
+                                        egui::RichText::new("LIVE").color(RED).strong().size(12.0),
                                     );
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(
-                                            egui::RichText::new(hint).color(DIM).size(11.0),
-                                        );
+                                        ui.label(egui::RichText::new(hint).color(DIM).size(11.0));
                                     },
                                 );
                             });
@@ -3258,68 +3141,70 @@ impl AdiLive {
                                 .inner_margin(egui::Margin::same(8)),
                         )
                         .show_inside(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Live Feed")
-                                .color(TEXT)
-                                .strong()
-                                .size(15.0),
-                        );
-                        ui.separator();
-                        let rows = [
-                            (
-                                "Status",
-                                if stats.streaming {
-                                    format!("LIVE {}", fmt_duration(stats.stream_secs))
-                                } else {
-                                    "Offline".into()
-                                },
-                            ),
-                            (
-                                "Recording",
-                                if stats.recording {
-                                    fmt_duration(stats.record_secs)
-                                } else {
-                                    "Off".into()
-                                },
-                            ),
-                            (
-                                "Stream bitrate",
-                                format!("{} kbps", stats.stream_bitrate_kbps),
-                            ),
-                            ("Encoded frames", stats.encoded_frames.to_string()),
-                            ("Dropped frames", stats.dropped_frames.to_string()),
-                            ("Canvas", format!("{} - {} FPS", orient.label(), fps)),
-                        ];
-                        for (k, v) in rows {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).size(12.0).color(DIM));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
-                                    },
-                                );
-                            });
-                        }
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("Session events")
-                                .size(11.0)
-                                .color(DIM)
-                                .strong(),
-                        );
-                        if stats.events.is_empty() {
                             ui.label(
-                                egui::RichText::new("No events yet. Start recording or streaming.")
+                                egui::RichText::new("Live Feed")
+                                    .color(TEXT)
+                                    .strong()
+                                    .size(15.0),
+                            );
+                            ui.separator();
+                            let rows = [
+                                (
+                                    "Status",
+                                    if stats.streaming {
+                                        format!("LIVE {}", fmt_duration(stats.stream_secs))
+                                    } else {
+                                        "Offline".into()
+                                    },
+                                ),
+                                (
+                                    "Recording",
+                                    if stats.recording {
+                                        fmt_duration(stats.record_secs)
+                                    } else {
+                                        "Off".into()
+                                    },
+                                ),
+                                (
+                                    "Stream bitrate",
+                                    format!("{} kbps", stats.stream_bitrate_kbps),
+                                ),
+                                ("Encoded frames", stats.encoded_frames.to_string()),
+                                ("Dropped frames", stats.dropped_frames.to_string()),
+                                ("Canvas", format!("{} - {} FPS", orient.label(), fps)),
+                            ];
+                            for (k, v) in rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Session events")
+                                    .size(11.0)
+                                    .color(DIM)
+                                    .strong(),
+                            );
+                            if stats.events.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No events yet. Start recording or streaming.",
+                                    )
                                     .size(11.5)
                                     .color(DIM),
-                            );
-                        } else {
-                            for ev in stats.events.iter().rev().take(30) {
-                                ui.label(egui::RichText::new(ev).size(11.5).color(TEXT));
+                                );
+                            } else {
+                                for ev in stats.events.iter().rev().take(30) {
+                                    ui.label(egui::RichText::new(ev).size(11.5).color(TEXT));
+                                }
                             }
-                        }
-                    });
+                        });
                 },
             );
             if close {
@@ -3373,9 +3258,7 @@ impl AdiLive {
                             .show(ui, |ui| {
                                 ui.set_max_width(340.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&notice).color(TEXT).size(12.5),
-                                    );
+                                    ui.label(egui::RichText::new(&notice).color(TEXT).size(12.5));
                                     if ui.small_button("x").clicked() {
                                         dismiss = true;
                                     }
@@ -3431,7 +3314,10 @@ impl AdiLive {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label(self.tr2("Profile / OBS / Streamlabs / .ttls file path:", "Path file profil / OBS / Streamlabs / .ttls:"));
+                    ui.label(self.tr2(
+                        "Profile / OBS / Streamlabs / .ttls file path:",
+                        "Path file profil / OBS / Streamlabs / .ttls:",
+                    ));
                     ui.text_edit_singleline(&mut self.import_path);
                     ui.horizontal(|ui| {
                         if ui.button(self.tr2("Import", "Impor")).clicked() {
@@ -3523,7 +3409,9 @@ impl AdiLive {
         if self.show_signin {
             self.signin_dialog(ctx);
         }
-        if self.show_teddy_prompt { self.teddy_prompt_dialog(ctx); }
+        if self.show_teddy_prompt {
+            self.teddy_prompt_dialog(ctx);
+        }
         if self.show_manage_broadcast {
             self.manage_broadcast_dialog(ctx);
         }
@@ -3724,11 +3612,7 @@ impl AdiLive {
                 _ => "",
             };
             if !pad.is_empty() {
-                let _ = audio::play_soundboard(
-                    &self.audio_state,
-                    &format!("builtin:{pad}"),
-                    0.8,
-                );
+                let _ = audio::play_soundboard(&self.audio_state, &format!("builtin:{pad}"), 0.8);
             }
             if self.profile.tts_enabled
                 && matches!(ev.kind.as_str(), "gift" | "follow" | "chat")
@@ -4138,7 +4022,6 @@ impl AdiLive {
         }
     }
 
-
     fn scrcpy_bundled_present(&self) -> bool {
         if let Ok(cur) = std::env::current_exe() {
             if let Some(dir) = cur.parent() {
@@ -4204,33 +4087,38 @@ impl AdiLive {
                         );
                         ui.vertical(|ui| {
                             ui.label(
-                                egui::RichText::new(comp.name).strong().color(TEXT).size(12.5),
+                                egui::RichText::new(comp.name)
+                                    .strong()
+                                    .color(TEXT)
+                                    .size(12.5),
                             );
                             ui.label(egui::RichText::new(&comp.status).size(11.0).color(DIM));
                         });
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let label = match comp.name {
-                                    n if n.starts_with("Mobile Casting") => Some(("Open", "camera")),
-                                    n if n.starts_with("Direct USB") => Some(("Open", "webcam")),
-                                    n if n.starts_with("iPhone AirPlay") => Some(("Open", "airplay")),
-                                    n if n.starts_with("Camera") => Some(("Open", "camera")),
-                                    n if n.starts_with("Viewer Wishes") => Some(("Settings", "livefeed")),
-                                    n if n.starts_with("Plugins") => Some(("Manage", "extras")),
-                                    _ => None,
-                                };
-                                if let Some((label, act)) = label {
-                                    if ui.button(label).clicked() {
-                                        action = Some(act);
-                                    }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = match comp.name {
+                                n if n.starts_with("Mobile Casting") => Some(("Open", "camera")),
+                                n if n.starts_with("Direct USB") => Some(("Open", "webcam")),
+                                n if n.starts_with("iPhone AirPlay") => Some(("Open", "airplay")),
+                                n if n.starts_with("Camera") => Some(("Open", "camera")),
+                                n if n.starts_with("Viewer Wishes") => {
+                                    Some(("Settings", "livefeed"))
                                 }
-                            },
-                        );
+                                n if n.starts_with("Plugins") => Some(("Manage", "extras")),
+                                _ => None,
+                            };
+                            if let Some((label, act)) = label {
+                                if ui.button(label).clicked() {
+                                    action = Some(act);
+                                }
+                            }
+                        });
                     });
                     ui.separator();
                 }
-                if ui.button(self.tr2("Refresh status", "Segarkan status")).clicked() {
+                if ui
+                    .button(self.tr2("Refresh status", "Segarkan status"))
+                    .clicked()
+                {
                     action = Some("refresh");
                 }
             });
@@ -4260,7 +4148,11 @@ impl AdiLive {
             .default_width(520.0)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new(self.tr2("Cameras / capture cards", "Kamera / capture card")).strong().color(TEXT),
+                    egui::RichText::new(
+                        self.tr2("Cameras / capture cards", "Kamera / capture card"),
+                    )
+                    .strong()
+                    .color(TEXT),
                 );
                 let cameras = capture::list_cameras();
                 if cameras.is_empty() {
@@ -4275,21 +4167,25 @@ impl AdiLive {
                 for cam in &cameras {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&cam.name).size(12.0).color(TEXT));
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button(self.tr2("Add as Source", "Tambah sebagai Sumber")).clicked() {
-                                    add_camera = Some((cam.id.clone(), cam.name.clone()));
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(self.tr2("Add as Source", "Tambah sebagai Sumber"))
+                                .clicked()
+                            {
+                                add_camera = Some((cam.id.clone(), cam.name.clone()));
+                            }
+                        });
                     });
                 }
                 if ui.button(self.tr("refresh_devices")).clicked() {
                     refresh = true;
                 }
                 ui.separator();
-                ui.label(egui::RichText::new(self.tr2("Phone cast", "Cast HP")).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(self.tr2("Phone cast", "Cast HP"))
+                        .strong()
+                        .color(TEXT),
+                );
                 for kind in [
                     extras::CastKind::AndroidUsb,
                     extras::CastKind::AndroidWifi,
@@ -4302,7 +4198,11 @@ impl AdiLive {
                     }
                 }
                 if !self.cast_status.is_empty() {
-                    ui.label(egui::RichText::new(&self.cast_status).size(11.5).color(AMBER));
+                    ui.label(
+                        egui::RichText::new(&self.cast_status)
+                            .size(11.5)
+                            .color(AMBER),
+                    );
                 }
             });
         if refresh {
@@ -4489,7 +4389,9 @@ impl AdiLive {
         }
         if iphone_disconnect {
             for scene in &mut self.profile.scenes {
-                scene.sources.retain(|src| src.kind != SourceKind::IphoneUsb);
+                scene
+                    .sources
+                    .retain(|src| src.kind != SourceKind::IphoneUsb);
             }
             self.sync_providers();
             self.iphone_usb_status = "iPhone USB disconnected.".into();
@@ -4688,11 +4590,13 @@ impl AdiLive {
                 ui.horizontal(|ui| {
                     if ui.radio(!self.language_id, "English").clicked() {
                         self.language_id = false;
-                        self.profile.language_id = false; self.profile.language_default_applied = true;
+                        self.profile.language_id = false;
+                        self.profile.language_default_applied = true;
                     }
                     if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
                         self.language_id = true;
-                        self.profile.language_id = true; self.profile.language_default_applied = true;
+                        self.profile.language_id = true;
+                        self.profile.language_default_applied = true;
                     }
                 });
                 ui.label(
@@ -4721,7 +4625,10 @@ impl AdiLive {
                         }
                     }
                 });
-                if ui.button(self.tr2("Reset scale 100% (Ctrl+0)", "Reset skala 100% (Ctrl+0)")).clicked() {
+                if ui
+                    .button(self.tr2("Reset scale 100% (Ctrl+0)", "Reset skala 100% (Ctrl+0)"))
+                    .clicked()
+                {
                     self.ui_scale = 1.0;
                     self.profile.ui_scale_percent = 100;
                     ctx.set_pixels_per_point(1.0);
@@ -4828,12 +4735,19 @@ impl AdiLive {
                 }
                 gifters.sort_by(|a, b| b.1.cmp(&a.1));
                 if !gifters.is_empty() {
-                    ui.label(egui::RichText::new(self.tr2("Top Gifters", "Top Gifter")).strong().color(TEXT));
+                    ui.label(
+                        egui::RichText::new(self.tr2("Top Gifters", "Top Gifter"))
+                            .strong()
+                            .color(TEXT),
+                    );
                     for (user, pts) in gifters.iter().take(10) {
                         ui.label(format!("{user} - {pts} pts"));
                     }
                 }
-                if ui.button(self.tr2("Copy Summary", "Salin Ringkasan")).clicked() {
+                if ui
+                    .button(self.tr2("Copy Summary", "Salin Ringkasan"))
+                    .clicked()
+                {
                     let text = format!(
                         "AdiLive LIVE Summary: chats {} gifts {} follows {} joins {}",
                         count("chat"),
@@ -4970,26 +4884,28 @@ impl AdiLive {
         });
     }
 
-    fn start_auto_import(&mut self, wait_for_browser_login: bool) {
+    /// Poll ONLY AdiLive's isolated TikTok login window/profile
+    /// for a session (never the user's main browser profiles).
+    fn start_auto_import(&mut self) {
         self.auto_cancel.store(true, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
         self.auto_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.auto_rx = Some(rx);
-        self.auto_status = "Mencari sesi TikTok di browser kamu...".into();
+        self.auto_status = "Menunggu login di jendela TikTok AdiLive...".into();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(300);
             // Sessions the platform already rejected this run
-            // (stale Brave session found before the isolated
-            // login completes). Previously verification ran on
-            // the UI thread and failure ended polling forever,
-            // so a stale session permanently blocked login.
+            // (a stale session in the isolated profile from an
+            // earlier login). Previously verification ran on the
+            // UI thread and failure ended polling forever, so a
+            // stale session permanently blocked login.
             let mut rejected: Vec<String> = Vec::new();
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                match browser_login::scan_browsers() {
+                match browser_login::scan_isolated_login() {
                     (Some((browser, mut session)), _report) => {
                         let fingerprint = session
                             .cookies
@@ -5005,14 +4921,8 @@ impl AdiLive {
                                     let _ = tx.send(AutoEvent::Found(browser, session));
                                     return;
                                 }
-                                Err(e) => {
+                                Err(_e) => {
                                     rejected.push(fingerprint);
-                                    if !wait_for_browser_login {
-                                        let _ = tx.send(AutoEvent::Error(format!(
-                                            "Sesi dari {browser} ditolak platform (mungkin kedaluwarsa): {e} Login ulang di browser lalu coba lagi."
-                                        )));
-                                        return;
-                                    }
                                     let _ = tx.send(AutoEvent::Status(format!(
                                         "Sesi lama dari {browser} ditolak platform, diabaikan. Menunggu kamu selesai login di jendela TikTok... otomatis terdeteksi."
                                     )));
@@ -5021,22 +4931,16 @@ impl AdiLive {
                         }
                     }
                     (None, report) => {
-                        if !wait_for_browser_login {
-                            let _ = tx.send(AutoEvent::Error(format!(
-                                "Belum ada akun TikTok yang login di browser. Hasil cek: {}. Ketuk tombol di bawah: AdiLive membuka tiktok.com/login, kamu login di sana, sisanya otomatis.",
-                                report.join("; ")
-                            )));
-                            return;
-                        }
                         let _ = tx.send(AutoEvent::Status(format!(
-                            "Menunggu kamu selesai login di browser... otomatis terdeteksi. Hasil cek terakhir: {}",
+                            "Menunggu kamu selesai login di jendela TikTok... otomatis terdeteksi. Hasil cek terakhir: {}",
                             report.join("; ")
                         )));
                     }
                 }
-                if wait_for_browser_login && Instant::now() > deadline {
+                if Instant::now() > deadline {
                     let _ = tx.send(AutoEvent::Error(
-                        "Menunggu login browser kehabisan waktu (5 menit). Coba lagi.".into(),
+                        "Menunggu login di jendela TikTok kehabisan waktu (5 menit). Coba lagi."
+                            .into(),
                     ));
                     return;
                 }
@@ -5054,38 +4958,34 @@ impl AdiLive {
         {
             for ev in qr_events {
                 match ev {
-                    QrEvent::Qr(url) => {
-                        match qrcode::QrCode::new(url.as_bytes()) {
-                            Ok(code) => {
-                                let modules = code.to_colors();
-                                let w = code.width();
-                                let scale = 6usize;
-                                let mut pixels =
-                                    vec![egui::Color32::WHITE; w * scale * w * scale];
-                                for y in 0..w {
-                                    for x in 0..w {
-                                        if modules[y * w + x] == qrcode::Color::Dark {
-                                            for dy in 0..scale {
-                                                for dx in 0..scale {
-                                                    pixels[(y * scale + dy) * (w * scale)
-                                                        + x * scale
-                                                        + dx] = egui::Color32::BLACK;
-                                                }
+                    QrEvent::Qr(url) => match qrcode::QrCode::new(url.as_bytes()) {
+                        Ok(code) => {
+                            let modules = code.to_colors();
+                            let w = code.width();
+                            let scale = 6usize;
+                            let mut pixels = vec![egui::Color32::WHITE; w * scale * w * scale];
+                            for y in 0..w {
+                                for x in 0..w {
+                                    if modules[y * w + x] == qrcode::Color::Dark {
+                                        for dy in 0..scale {
+                                            for dx in 0..scale {
+                                                pixels[(y * scale + dy) * (w * scale)
+                                                    + x * scale
+                                                    + dx] = egui::Color32::BLACK;
                                             }
                                         }
                                     }
                                 }
-                                let image =
-                                    egui::ColorImage::new([w * scale, w * scale], pixels);
-                                self.qr_texture = Some(ctx.load_texture(
-                                    "qr-login",
-                                    image,
-                                    egui::TextureOptions::NEAREST,
-                                ));
                             }
-                            Err(e) => self.qr_status = format!("QR gagal digambar: {e}"),
+                            let image = egui::ColorImage::new([w * scale, w * scale], pixels);
+                            self.qr_texture = Some(ctx.load_texture(
+                                "qr-login",
+                                image,
+                                egui::TextureOptions::NEAREST,
+                            ));
                         }
-                    }
+                        Err(e) => self.qr_status = format!("QR gagal digambar: {e}"),
+                    },
                     QrEvent::Status(s) => self.qr_status = s,
                     QrEvent::Done(session) => {
                         let name = session.username.clone();
@@ -5101,10 +5001,8 @@ impl AdiLive {
                         self.qr_rx = None;
                         self.qr_texture = None;
                         if cooldown_secs > 0 {
-                            self.profile.qr_cooldown_until_unix = platform::qr_cooldown_until(
-                                platform::now_unix(),
-                                cooldown_secs,
-                            );
+                            self.profile.qr_cooldown_until_unix =
+                                platform::qr_cooldown_until(platform::now_unix(), cooldown_secs);
                             save_profile(&self.profile);
                         }
                     }
@@ -5173,7 +5071,7 @@ impl AdiLive {
                 );
                 ui.checkbox(
                     &mut self.auto_consent,
-                    "Saya setuju AdiLive membaca sesi TikTok dari browser saya sendiri di PC ini",
+                    "Saya setuju AdiLive membaca sesi TikTok dari jendela login terisolasi AdiLive di PC ini (bukan dari browser utama saya)",
                 );
                 if !self.auto_consent {
                     ui.label(
@@ -5196,34 +5094,25 @@ impl AdiLive {
                 {
                     // Proven pattern: isolated login window (own
                     // profile, real visible QR page), then poll
-                    // that profile + user browsers.
+                    // only that isolated window/profile.
                     match browser_login::open_login_window() {
-                        Ok(_) => {}
-                        Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
+                        Ok(_) => self.start_auto_import(),
+                        // No Chromium for the isolated window: do
+                        // NOT fall back to the main browser, whose
+                        // profile AdiLive no longer reads. Point at
+                        // the remaining paths instead.
+                        Err(e) => {
+                            self.auto_status = format!(
+                                "Jendela login terisolasi tidak bisa dibuka: {e}. Pakai QR panel atau cookie manual di bawah."
+                            );
+                        }
                     }
-                    self.start_auto_import(true);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Sudah login TikTok di Edge/Chrome/Brave/Firefox?")
-                            .size(11.5)
-                            .color(DIM),
-                    );
-                    if ui
-                        .add_enabled(
-                            self.auto_consent && self.auto_rx.is_none(),
-                            egui::Button::new("Ambil Sesi dari Browser Otomatis"),
-                        )
-                        .clicked()
-                    {
-                        self.start_auto_import(false);
-                    }
-                    if self.auto_rx.is_some() && ui.button("Batal").clicked() {
-                        self.auto_cancel.store(true, Ordering::SeqCst);
-                        self.auto_rx = None;
-                        self.auto_status = "Dibatalkan.".into();
-                    }
-                });
+                if self.auto_rx.is_some() && ui.button("Batal").clicked() {
+                    self.auto_cancel.store(true, Ordering::SeqCst);
+                    self.auto_rx = None;
+                    self.auto_status = "Dibatalkan.".into();
+                }
                 if !self.auto_status.is_empty() {
                     ui.label(egui::RichText::new(&self.auto_status).size(11.5).color(DIM));
                 }
@@ -5252,7 +5141,7 @@ impl AdiLive {
                         if ui.button("Bukan Akun Saya").clicked() {
                             self.pending_session = None;
                             self.auto_status =
-                                "Dibatalkan. Login akun yang benar di browser, lalu coba lagi."
+                                "Dibatalkan. Login akun yang benar di jendela TikTok AdiLive, lalu coba lagi."
                                     .into();
                         }
                     });
@@ -5509,7 +5398,7 @@ impl AdiLive {
                 ui.text_edit_singleline(&mut self.teddy_username);
                 ui.label(egui::RichText::new("Gemini API key (gratis di Google AI Studio, tersimpan aman lokal)").size(11.5).color(DIM));
                 if ui.add(egui::TextEdit::singleline(&mut self.gemini_key).password(true)).changed() { let _ = platform::save_gemini_key(&self.gemini_key); }
-                ui.horizontal(|ui| { ui.label("Suara AI Host:"); for (id,label) in [("id-ID-GadisNeural","Wanita (Gadis)"),("id-ID-ArdiNeural","Pria (Ardi)")] { if ui.selectable_label(self.ai_voice==id,label).clicked() { self.ai_voice=id.into(); } } });
+                ui.label("Suara AI Host: Ardi (id-ID-ArdiNeural, rate +10%)"); self.ai_voice = "id-ID-ArdiNeural".into();
                 ui.horizontal(|ui| { ui.label("Persona AI Host:"); for (id,label) in [("penyayang","Penyayang"),("sarjana","Sarjana"),("peramal","Peramal"),("komedian","Komedian"),("motivator","Motivator"),("disco","Disco")] { if ui.selectable_label(self.ai_persona==id,label).clicked() { self.ai_persona=id.into(); } } });
                 ui.horizontal(|ui| {
                     if ui.button("AI Host: Simulator").clicked() { self.teddy_start(true); }
@@ -5520,13 +5409,13 @@ impl AdiLive {
                         *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone();
                     }
                     if ui.button(self.tr2("Test Voice", "Tes Suara")).on_hover_text(self.tr2(
-                        "Speak one test sentence: Edge TTS first, local Windows SAPI if Edge fails. Played to the Windows desktop output, captured back by WASAPI loopback into the Desktop Audio mixer channel and the stream.",
-                        "Ucapkan satu frase tes: Edge TTS dulu, SAPI lokal Windows bila Edge gagal. Diputar ke output desktop Windows, ditangkap lagi oleh WASAPI loopback ke channel Desktop Audio di mixer dan stream.",
+                        "Speak one test sentence: Edge TTS voice id-ID-ArdiNeural at rate +10% only; no fallback voice. Played to the Windows desktop output, captured back by WASAPI loopback into the Desktop Audio mixer channel and the stream.",
+                        "Ucapkan satu frase tes: Hanya Edge TTS id-ID-ArdiNeural rate +10%; tidak ada suara cadangan. Diputar ke output desktop Windows, ditangkap lagi oleh WASAPI loopback ke channel Desktop Audio di mixer dan stream.",
                     )).clicked() { self.teddy_voice_test(); }
                 });
                 ui.label(egui::RichText::new(self.tr2(
-                    "AI Host voice path: Edge TTS, or local Windows SAPI when Edge fails -> Windows desktop output -> WASAPI loopback -> Desktop Audio mixer -> stream. Keep Desktop Audio unmuted and capture set to all desktop audio, or the voice is heard on this PC but not in the stream.",
-                    "Jalur suara AI Host: Edge TTS, atau SAPI lokal Windows bila Edge gagal -> output desktop Windows -> WASAPI loopback -> mixer Desktop Audio -> stream. Pastikan Desktop Audio tidak mute dan capture = semua audio desktop, kalau tidak suara terdengar di PC ini tapi tidak masuk stream.",
+                    "AI Host voice path: Edge TTS id-ID-ArdiNeural +10% only (failure shows status and retries, never a fallback voice) -> Windows desktop output -> WASAPI loopback -> Desktop Audio mixer -> stream. Keep Desktop Audio unmuted and capture set to all desktop audio, or the voice is heard on this PC but not in the stream.",
+                    "Jalur suara AI Host: hanya Edge TTS id-ID-ArdiNeural +10% (gagal tampil status dan retry, tidak ada suara cadangan) -> output desktop Windows -> WASAPI loopback -> mixer Desktop Audio -> stream. Pastikan Desktop Audio tidak mute dan capture = semua audio desktop, kalau tidak suara terdengar di PC ini tapi tidak masuk stream.",
                 )).size(11.0).color(DIM));
                 if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(11.5).color(TEXT)); }
             });
@@ -5534,7 +5423,6 @@ impl AdiLive {
             self.show_manage_broadcast = false;
         }
     }
-
 
     /// Salin status TTS/AI Host terbaru dari thread pembaca stdout
     /// Teddy (ADILIVE_FEED tts_status) ke field UI, dan reap proses
@@ -5556,7 +5444,7 @@ impl AdiLive {
     }
 
     /// Tombol Tes Suara: jalankan one-shot teddy/src/cek-suara.js
-    /// (Edge TTS dulu, fallback SAPI lokal Windows bila gagal),
+    /// (hanya Edge TTS Ardi +10%, tanpa fallback),
     /// putar ke output desktop, dan tampilkan status ADILIVE_FEED
     /// -nya di Manage Broadcast. Suara masuk mixer/stream lewat
     /// WASAPI loopback channel Desktop Audio yang sudah ada —
@@ -5571,7 +5459,11 @@ impl AdiLive {
             self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into();
             return;
         };
-        let node = if dir.join("node.exe").exists() { dir.join("node.exe") } else { PathBuf::from("node") };
+        let node = if dir.join("node.exe").exists() {
+            dir.join("node.exe")
+        } else {
+            PathBuf::from("node")
+        };
         let warning = if self.profile.desktop_muted {
             " Perhatian: Desktop Audio sedang mute, jadi suara terdengar di PC tapi TIDAK masuk mixer/stream."
         } else if self.profile.desktop_app_pid != 0 {
@@ -5615,9 +5507,8 @@ impl AdiLive {
                     });
                 }
                 self.tts_test_child = Some(c);
-                self.teddy_status = format!(
-                    "Tes suara jalan: Edge TTS dulu, kalau gagal otomatis SAPI lokal Windows.{warning}"
-                );
+                self.teddy_status =
+                    format!("Tes suara jalan: hanya Ardi id-ID-ArdiNeural +10%.{warning}");
                 *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone();
             }
             Err(e) => {
@@ -5629,18 +5520,37 @@ impl AdiLive {
     fn teddy_dir(&self) -> Option<PathBuf> {
         let exe = std::env::current_exe().unwrap_or_default();
         let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        [base.join("teddy"), PathBuf::from("packaging/teddy")].into_iter().find(|d| d.join("src/index.js").exists())
+        [base.join("teddy"), PathBuf::from("packaging/teddy")]
+            .into_iter()
+            .find(|d| d.join("src/index.js").exists())
     }
 
     fn prepare_teddy_live(&mut self) {
         if self.teddy_username.trim().is_empty() {
-            if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
+            if let Some(sess) = &self.session {
+                if !sess.username.is_empty() {
+                    self.teddy_username = sess.username.clone();
+                }
+            }
         }
-        if self.teddy_username.trim().is_empty() { self.show_teddy_prompt = true; return; }
-        let Some(dir) = self.teddy_dir() else { self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into(); self.notice = Some(self.teddy_status.clone()); return; };
+        if self.teddy_username.trim().is_empty() {
+            self.show_teddy_prompt = true;
+            return;
+        }
+        let Some(dir) = self.teddy_dir() else {
+            self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into();
+            self.notice = Some(self.teddy_status.clone());
+            return;
+        };
         let scene = model::ai_host_scene(&mut self.profile.next_id);
-        if let Some(i) = self.profile.scenes.iter().position(|s| s.name == "AI Host" || s.name == "Teddy LIVE") {
-            self.profile.scenes[i] = scene; self.profile.active_scene = i;
+        if let Some(i) = self
+            .profile
+            .scenes
+            .iter()
+            .position(|s| s.name == "AI Host" || s.name == "Teddy LIVE")
+        {
+            self.profile.scenes[i] = scene;
+            self.profile.active_scene = i;
         } else {
             self.profile.scenes.push(scene);
             self.profile.active_scene = self.profile.scenes.len() - 1;
@@ -5656,7 +5566,13 @@ impl AdiLive {
         self.sync_providers();
         save_profile(&self.profile);
         self.teddy_start(false);
-        self.notice = Some(self.tr2("AI Host scene ready. Press Start Streaming to go LIVE.", "Scene AI Host siap. Tekan Start Streaming buat LIVE.").into());
+        self.notice = Some(
+            self.tr2(
+                "AI Host scene ready. Press Start Streaming to go LIVE.",
+                "Scene AI Host siap. Tekan Start Streaming buat LIVE.",
+            )
+            .into(),
+        );
     }
 
     fn teddy_prompt_dialog(&mut self, ctx: &egui::Context) {
@@ -5672,19 +5588,44 @@ impl AdiLive {
                 self.prepare_teddy_live();
             }
         });
-        if !open { self.show_teddy_prompt = false; }
+        if !open {
+            self.show_teddy_prompt = false;
+        }
     }
 
     fn teddy_start(&mut self, simulator: bool) {
-        if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
+        if let Some(mut c) = self.teddy_child.take() {
+            let _ = c.kill();
+        }
         let exe = std::env::current_exe().unwrap_or_default();
         let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let dir = [base.join("teddy"), std::path::PathBuf::from("packaging/teddy")].into_iter().find(|d| d.join("src/index.js").exists());
-        let Some(dir) = dir else { self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into(); return; };
-        let node = if dir.join("node.exe").exists() { dir.join("node.exe") } else { std::path::PathBuf::from("node") };
-        let user = self.teddy_username.trim().trim_start_matches('@').to_string();
-        if !simulator && user.is_empty() { self.teddy_status = "Isi username TikTok akun tes dulu.".into(); return; }
-        match std::process::Command::new(node).arg("src/index.js").current_dir(&dir)
+        let dir = [
+            base.join("teddy"),
+            std::path::PathBuf::from("packaging/teddy"),
+        ]
+        .into_iter()
+        .find(|d| d.join("src/index.js").exists());
+        let Some(dir) = dir else {
+            self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into();
+            return;
+        };
+        let node = if dir.join("node.exe").exists() {
+            dir.join("node.exe")
+        } else {
+            std::path::PathBuf::from("node")
+        };
+        let user = self
+            .teddy_username
+            .trim()
+            .trim_start_matches('@')
+            .to_string();
+        if !simulator && user.is_empty() {
+            self.teddy_status = "Isi username TikTok akun tes dulu.".into();
+            return;
+        }
+        match std::process::Command::new(node)
+            .arg("src/index.js")
+            .current_dir(&dir)
             .env("SIMULATOR", if simulator { "true" } else { "false" })
             .env("TIKTOK_USERNAME", &user)
             .env("TIKTOK_WAIT_FOR_LIVE", "true")
@@ -5699,9 +5640,17 @@ impl AdiLive {
             .env("ADILIVE_FEED", "1")
             .env("GEMINI_API_KEY", self.gemini_key.trim())
             .env("AI_PERSONA", &self.ai_persona)
-            .env("LLM_ENABLED", if self.gemini_key.trim().is_empty() { "false" } else { "true" })
+            .env(
+                "LLM_ENABLED",
+                if self.gemini_key.trim().is_empty() {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
             .stdout(std::process::Stdio::piped())
-            .spawn() {
+            .spawn()
+        {
             Ok(mut c) => {
                 if let Some(out) = c.stdout.take() {
                     let live = self.live.clone();
@@ -5714,9 +5663,23 @@ impl AdiLive {
                         }
                     });
                 }
-                self.live.push("system", "", if simulator { "AI Host simulator jalan." } else { "AI Host LIVE jalan, menunggu siaran mulai." });
-                self.teddy_child = Some(c); self.teddy_status = if simulator { "AI Host simulator jalan.".into() } else { format!("AI Host menunggu @{user} siaran.") };
-                *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone(); }
+                self.live.push(
+                    "system",
+                    "",
+                    if simulator {
+                        "AI Host simulator jalan."
+                    } else {
+                        "AI Host LIVE jalan, menunggu siaran mulai."
+                    },
+                );
+                self.teddy_child = Some(c);
+                self.teddy_status = if simulator {
+                    "AI Host simulator jalan.".into()
+                } else {
+                    format!("AI Host menunggu @{user} siaran.")
+                };
+                *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone();
+            }
             Err(e) => self.teddy_status = format!("AI Host gagal jalan: {e}"),
         }
     }
@@ -7199,7 +7162,7 @@ impl AdiLive {
                         });
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
-                        let lbl = self.tr2("Read chat/gift/follow aloud (Windows SAPI voice, into mix)", "Bacakan chat/gift/follow dengan suara (suara Windows SAPI, ke mix)");
+                        let lbl = self.tr2("Read chat/gift/follow aloud (Ardi voice, into mix)", "Bacakan chat/gift/follow dengan suara Ardi (ke mix)");
                         ui.checkbox(&mut self.profile.tts_enabled, lbl);
                         if ui.button(self.tr2("Test TTS", "Tes TTS")).clicked() {
                             if self.tts.is_none() {
@@ -7451,124 +7414,6 @@ impl AdiLive {
             self.show_settings = false;
         }
     }
-}
-
-/// Load a system font by family name from the OS font folder and use
-/// it as the proportional UI font. Returns false (keeping the default
-/// theme) when no matching font file exists; never fakes success.
-fn apply_named_font(ctx: &egui::Context, family: &str) -> bool {
-    let family = family.trim();
-    if family.is_empty() {
-        apply_theme(ctx);
-        return true;
-    }
-    let dirs: Vec<PathBuf> = if cfg!(windows) {
-        vec![
-            PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
-                .join("Fonts"),
-        ]
-    } else {
-        vec![
-            PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts"),
-        ]
-    };
-    let needle = family.to_lowercase().replace(' ', "");
-    for dir in dirs {
-        let mut stack = vec![dir];
-        while let Some(d) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&d) else {
-                continue;
-            };
-            for e in entries.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let name = path
-                    .file_stem()
-                    .map(|n| {
-                        n.to_string_lossy()
-                            .to_lowercase()
-                            .replace([' ', '-', '_'], "")
-                    })
-                    .unwrap_or_default();
-                let ext_ok = path
-                    .extension()
-                    .map(|x| ["ttf", "otf"].contains(&x.to_string_lossy().to_lowercase().as_str()))
-                    .unwrap_or(false);
-                if ext_ok && name.starts_with(&needle) {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        let mut fonts = egui::FontDefinitions::default();
-                        fonts
-                            .font_data
-                            .insert("user-ui".into(), egui::FontData::from_owned(bytes).into());
-                        fonts
-                            .families
-                            .get_mut(&egui::FontFamily::Proportional)
-                            .unwrap()
-                            .insert(0, "user-ui".into());
-                        ctx.set_fonts(fonts);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Ease-out cubic for short UI transitions (notice slide/fade).
-/// t in 0..1 -> 0..1, fast start, gentle settle; no overshoot.
-fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn apply_theme(ctx: &egui::Context) {
-    // DejaVu Sans as fallback so symbols/accents in user-entered names
-    // never render as tofu boxes with the default egui font.
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "dejavu".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")).into(),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("dejavu".to_owned());
-    }
-    ctx.set_fonts(fonts);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals.dark_mode = true;
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = PANEL;
-    style.visuals.extreme_bg_color = egui::Color32::from_rgb(10, 13, 20);
-    style.visuals.widgets.noninteractive.bg_fill = PANEL;
-    style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
-    style.visuals.widgets.inactive.bg_fill = PANEL2;
-    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 47, 66);
-    style.visuals.widgets.active.bg_fill = BLUE;
-    style.visuals.selection.bg_fill = BLUE;
-    style.visuals.slider_trailing_fill = true;
-    // Compact density (reference-like): tight but readable on low-spec
-    // 1366x768 laptops; control height stays >= 20px for click targets.
-    style.spacing.item_spacing = egui::vec2(5.0, 4.0);
-    style.spacing.button_padding = egui::vec2(6.0, 2.0);
-    style.spacing.window_margin = egui::Margin::same(5);
-    style.spacing.menu_margin = egui::Margin::same(4);
-    style.spacing.indent = 16.0;
-    style.spacing.icon_spacing = 3.0;
-    // Subtle modern motion: egui hover/press/selection transitions.
-    // Short and purposeful; no continuous repaint (adaptive repaint
-    // in update() stays in charge on low-spec laptops).
-    style.animation_time = 0.12;
-    ctx.set_style_of(egui::Theme::Dark, style);
-    ctx.set_theme(egui::Theme::Dark);
 }
 
 /// Headless integration modes used by the audit tests (same engine as UI).
@@ -8036,7 +7881,9 @@ fn main() -> eframe::Result {
             }
             app.show_live_feed_settings = demo_livefeed;
             app.detached_preview = demo_detached;
-            if demo_detached { app.notice = Some("Profile saved.".into()); }
+            if demo_detached {
+                app.notice = Some("Profile saved.".into());
+            }
             Ok(Box::new(app))
         }),
     )
@@ -8069,17 +7916,38 @@ mod teddy_feed_tests {
     #[test]
     fn teddy_lines_fill_live_feed() {
         let live = platform::LiveFeed::new();
-        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"connected","mode":"live","roomId":"123"}"#));
-        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"comment","user":"Adi","text":"halo"}"#));
-        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"gift","user":"Adi","giftName":"Rose","repeatCount":3,"coins":3}"#));
-        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"follow","user":"Budi"}"#));
-        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"likes","user":"Budi","count":50}"#));
+        assert!(apply_teddy_feed_line(
+            &live,
+            r#"ADILIVE_FEED {"kind":"connected","mode":"live","roomId":"123"}"#
+        ));
+        assert!(apply_teddy_feed_line(
+            &live,
+            r#"ADILIVE_FEED {"kind":"comment","user":"Adi","text":"halo"}"#
+        ));
+        assert!(apply_teddy_feed_line(
+            &live,
+            r#"ADILIVE_FEED {"kind":"gift","user":"Adi","giftName":"Rose","repeatCount":3,"coins":3}"#
+        ));
+        assert!(apply_teddy_feed_line(
+            &live,
+            r#"ADILIVE_FEED {"kind":"follow","user":"Budi"}"#
+        ));
+        assert!(apply_teddy_feed_line(
+            &live,
+            r#"ADILIVE_FEED {"kind":"likes","user":"Budi","count":50}"#
+        ));
         assert!(!apply_teddy_feed_line(&live, "log biasa"));
         let st = live.state.lock().unwrap();
         assert!(st.connected);
         assert_eq!(st.likes, 50);
-        assert!(st.events.iter().any(|e| e.kind == "chat" && e.text == "halo"));
-        assert!(st.events.iter().any(|e| e.kind == "gift" && e.text.contains("Rose")));
+        assert!(st
+            .events
+            .iter()
+            .any(|e| e.kind == "chat" && e.text == "halo"));
+        assert!(st
+            .events
+            .iter()
+            .any(|e| e.kind == "gift" && e.text.contains("Rose")));
         assert!(st.events.iter().any(|e| e.kind == "follow"));
     }
 
@@ -8087,10 +7955,20 @@ mod teddy_feed_tests {
     fn tts_status_reaches_ui_status_and_live_feed() {
         let live = platform::LiveFeed::new();
         let status = Arc::new(std::sync::Mutex::new(String::new()));
-        let line = r#"ADILIVE_FEED {"kind":"tts_status","state":"fallback","engine":"sapi","message":"Edge TTS gagal (403); memakai TTS lokal Windows SAPI. Suara tetap masuk mixer/stream lewat output desktop + WASAPI loopback.","error":"403"}"#;
-        assert!(apply_teddy_feed_line_with_status(&live, line, Some(&status)));
-        assert!(status.lock().unwrap().contains("TTS lokal Windows SAPI"));
+        let line = r#"ADILIVE_FEED {"kind":"tts_status","state":"error","engine":"edge","message":"Edge TTS Ardi gagal (403); tidak ada fallback suara lain, cek internet lalu coba lagi.","error":"403"}"#;
+        assert!(apply_teddy_feed_line_with_status(
+            &live,
+            line,
+            Some(&status)
+        ));
+        assert!(status
+            .lock()
+            .unwrap()
+            .contains("tidak ada fallback suara lain"));
         let st = live.state.lock().unwrap();
-        assert!(st.events.iter().any(|e| e.kind == "system" && e.text.contains("WASAPI loopback")));
+        assert!(st
+            .events
+            .iter()
+            .any(|e| e.kind == "system" && e.text.contains("tidak ada fallback")));
     }
 }

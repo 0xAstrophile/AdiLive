@@ -1,6 +1,7 @@
 // Tes Suara AI Host (tombol di Manage Broadcast AdiLive):
-// sintesis satu frase (Edge TTS dulu, SAPI lokal Windows bila
-// gagal) lalu putar ke output desktop default. AdiLive menangkap
+// sintesis satu frase (Edge TTS Ardi +10% saja, tanpa fallback
+// voice lain; gagal = status error + retry) lalu putar ke output
+// desktop default. AdiLive menangkap
 // output itu lewat WASAPI loopback ke channel Desktop Audio di
 // mixer, jadi meter Desktop Audio harus bergerak dan suara masuk
 // stream selama channel tidak mute dan capture = semua desktop.
@@ -44,13 +45,12 @@ export async function runTtsTest(opcoes = {}) {
     log('cek-suara', `putar gagal (${r.via}: ${r.motivo})`);
     return { ok: false, file, via: r.via, motivo: r.motivo };
   }
-  const engine = /\.wav$/i.test(file) ? 'sapi' : 'edge';
   emit({
     state: 'ok',
-    engine,
-    message: `Tes suara berhasil via ${engine === 'sapi' ? 'TTS lokal Windows SAPI' : 'Edge TTS'} (player: ${r.via}). Suara diputar ke output desktop dan ditangkap WASAPI loopback ke mixer/stream; pastikan Desktop Audio tidak mute.`,
+    engine: 'edge',
+    message: `Tes suara berhasil via Edge TTS id-ID-ArdiNeural rate +10% (player: ${r.via}). Suara diputar ke output desktop dan ditangkap WASAPI loopback ke mixer/stream; pastikan Desktop Audio tidak mute.`,
   });
-  log('cek-suara', `OK (${engine}, player ${r.via}) -> ${file}`);
+  log('cek-suara', `OK (edge Ardi +10%, player ${r.via}) -> ${file}`);
   return { ok: true, file, via: r.via };
 }
 

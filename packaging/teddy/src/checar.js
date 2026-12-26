@@ -31,10 +31,10 @@ function checarAmbiente() {
     const p = spawnSync(programa, ['-version'], { stdio: 'ignore', timeout: 5000 });
     // ffplay/ffprobe tidak dibundel AdiLive dan tidak wajib lagi:
     // player jatuh ke PowerShell/SoundPlayer, durasi WAV dibaca
-    // dari header, dan Edge yang gagal jatuh ke SAPI lokal.
+    // dari header. TTS hanya Edge Ardi +10% (tanpa fallback).
     r.push(p.status === 0
       ? ok(`${programa} instalado`)
-      : aviso(`${programa} tidak ditemukan (tidak wajib: player PowerShell + SAPI lokal dipakai; opsional: winget install Gyan.FFmpeg.Essentials)`));
+      : aviso(`${programa} tidak ditemukan (tidak wajib: player PowerShell dipakai; opsional: winget install Gyan.FFmpeg.Essentials)`));
   }
   if (config.jingleFile) {
     r.push(fs.existsSync(config.jingleFile) ? ok('vinheta dos presentes grandes encontrada') : aviso('JINGLE_FILE não existe: presente grande sai sem a vinheta'));
@@ -46,10 +46,10 @@ async function checarVoz() {
   let arquivo;
   try {
     arquivo = await sintetizarTemporario('Boa noite, pista!');
-    const via = /\.wav$/i.test(arquivo) ? 'SAPI lokal Windows (Edge gagal, fallback jalan)' : `Edge TTS (${config.ttsVoice})`;
+    const via = `Edge TTS (${config.ttsVoice} rate ${config.ttsRate})`;
     return [fs.statSync(arquivo).size > 1000 ? ok(`voz funcionando via ${via}`) : erro('a voz devolveu um áudio vazio')];
   } catch (e) {
-    return [erro(`voz fora do ar (${e.message}); Edge dan SAPI lokal sama-sama gagal — cek internet, TTS_VOICE, dan voice Windows di Settings > Time & language > Speech`)];
+    return [erro(`voz fora do ar (${e.message}); TTS hanya Edge ${config.ttsVoice} rate ${config.ttsRate} tanpa fallback suara lain — cek internet lalu coba lagi`)];
   } finally {
     if (arquivo) await apagarVozTemporaria(arquivo);
   }

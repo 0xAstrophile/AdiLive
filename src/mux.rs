@@ -200,7 +200,7 @@ impl MkvWriter {
         info.extend(ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000)); // TimestampScale: 1 ms
         info.extend(ebml_str(&[0x4D, 0x80], "AdiLive")); // MuxingApp
         info.extend(ebml_str(&[0x57, 0x41], "AdiLive")); // WritingApp
-                                                           // Duration element: 2-byte ID + 1-byte size (0x88) + f64 payload.
+                                                         // Duration element: 2-byte ID + 1-byte size (0x88) + f64 payload.
         let duration_rel_in_info = info.len() + 2 + 1;
         info.extend(ebml_float64(&[0x44, 0x89], 0.0)); // Duration
         let info_elem = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info);

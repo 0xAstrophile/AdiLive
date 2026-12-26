@@ -319,24 +319,37 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
     // canvas) with default filters. The per-pixel float path was the
     // main compose cost behind encoder drops on LIVE.
     let plain = opacity >= 0.999
-        && !src.flip_h && !src.flip_v
-        && crop_l == 0.0 && crop_r == 0.0 && crop_t == 0.0 && crop_b == 0.0
-        && src.brightness == 0.0 && src.contrast == 1.0 && src.saturation == 1.0
-        && src.lut_path.is_empty() && src.sharpen == 0.0
-        && src.rounded_corners == 0.0 && src.border_width == 0.0
+        && !src.flip_h
+        && !src.flip_v
+        && crop_l == 0.0
+        && crop_r == 0.0
+        && crop_t == 0.0
+        && crop_b == 0.0
+        && src.brightness == 0.0
+        && src.contrast == 1.0
+        && src.saturation == 1.0
+        && src.lut_path.is_empty()
+        && src.sharpen == 0.0
+        && src.rounded_corners == 0.0
+        && src.border_width == 0.0
         && !src.chroma_enabled
-        && src.beauty_brighten == 0.0 && src.beauty_warmth == 0.0 && src.beauty_smooth == 0.0;
+        && src.beauty_brighten == 0.0
+        && src.beauty_warmth == 0.0
+        && src.beauty_smooth == 0.0;
     if plain && (dw.round() as u32) == img.width && (dh.round() as u32) == img.height {
         let ox = dx.round() as i32;
         let oy = dy.round() as i32;
         for row in 0..img.height as i32 {
             let yy = oy + row;
-            if yy < 0 || yy >= dst.height as i32 { continue; }
+            if yy < 0 || yy >= dst.height as i32 {
+                continue;
+            }
             let sx_start = (-ox).max(0) as usize;
             let dx_start = ox.max(0) as usize;
-            let copy_w = (img.width as usize - sx_start)
-                .min(dst.width as usize - dx_start);
-            if copy_w == 0 { continue; }
+            let copy_w = (img.width as usize - sx_start).min(dst.width as usize - dx_start);
+            if copy_w == 0 {
+                continue;
+            }
             let si = ((row as usize * img.width as usize) + sx_start) * 4;
             let di = ((yy as usize * dst.width as usize) + dx_start) * 4;
             // Alpha-blend only where source is translucent; opaque rows memcpy.
@@ -346,7 +359,9 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
             } else {
                 for i in 0..copy_w {
                     let a = src_row[i * 4 + 3] as u32;
-                    if a == 0 { continue; }
+                    if a == 0 {
+                        continue;
+                    }
                     if a == 255 {
                         dst.rgba[di + i * 4..di + i * 4 + 4]
                             .copy_from_slice(&src_row[i * 4..i * 4 + 4]);
@@ -354,8 +369,7 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                         for c in 0..3 {
                             let sv = src_row[i * 4 + c] as u32;
                             let dv = dst.rgba[di + i * 4 + c] as u32;
-                            dst.rgba[di + i * 4 + c] =
-                                ((sv * a + dv * (255 - a)) / 255) as u8;
+                            dst.rgba[di + i * 4 + c] = ((sv * a + dv * (255 - a)) / 255) as u8;
                         }
                         dst.rgba[di + i * 4 + 3] = 255;
                     }
