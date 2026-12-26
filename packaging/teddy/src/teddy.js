@@ -70,6 +70,17 @@ export async function iniciarTeddy({ criarConexao, semObs = false, aquecer = tru
   const orq = criarOrquestracao({ sessao, overlay, obs, opcoesFila });
   const tiktok = new TikTokSource({ criarConexao });
   orq.ligarTikTok(tiktok);
+  // AdiLive Live Feed bridge: normalized Teddy connector events as
+  // JSON lines on stdout (ADILIVE_FEED {...}). AdiLive reads these
+  // into its Live Feed panel instead of the signing-blocked
+  // im/fetch path. Opt-in via ADILIVE_FEED=1 so standalone Teddy
+  // output is unchanged.
+  if (process.env.ADILIVE_FEED === '1') {
+    const emitFeed = (obj) => { try { process.stdout.write(`ADILIVE_FEED ${JSON.stringify(obj)}\n`); } catch {} };
+    orq.eventos.on('evento', ({ tipo, dados }) => emitFeed({ kind: tipo, ...dados }));
+    orq.eventos.on('live', ({ noAr, info }) => emitFeed({ kind: noAr ? 'connected' : 'disconnected', mode: info?.mode || '', roomId: info?.roomId || '' }));
+    setInterval(() => emitFeed({ kind: 'viewers', count: tiktok.currentViewers || 0 }), 5000).unref?.();
+  }
 
   const intervalos = [setInterval(() => orq.tickOverlay(), 20000)]; // o encerramento limpa todos
   intervalos.push(setInterval(criarRecargaDoOverlay({ overlay, obs }), 5000));

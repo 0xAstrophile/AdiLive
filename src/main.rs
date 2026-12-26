@@ -213,6 +213,8 @@ struct AdiLive {
     show_signin: bool,
     show_manage_broadcast: bool,
     teddy_username: String,
+    gemini_key: String,
+    ai_persona: String,
     teddy_child: Option<std::process::Child>,
     teddy_status: String,
     show_teddy_prompt: bool,
@@ -367,6 +369,8 @@ impl AdiLive {
             show_signin: false,
             show_manage_broadcast: false,
             teddy_username: String::new(),
+            gemini_key: platform::load_gemini_key(),
+            ai_persona: "penyayang".into(),
             teddy_child: None,
             teddy_status: String::new(),
             show_teddy_prompt: false,
@@ -619,12 +623,11 @@ impl AdiLive {
             });
             // Chat should just come along: connect Live Feed
             // automatically for the signed-in account/room.
-            if let Some(sess) = self.session.clone() {
-                if sess.is_logged_in()
-                    && !self.live.state.lock().unwrap().connected
-                {
-                    self.live.connect(sess.clone(), sess.username.clone());
+            if self.teddy_child.is_none() {
+                if self.teddy_username.trim().is_empty() {
+                    if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
                 }
+                if !self.teddy_username.trim().is_empty() { self.teddy_start(false); }
             }
         }
     }
@@ -637,6 +640,59 @@ impl AdiLive {
             self.start_recording();
         }
     }
+}
+
+/// Apply one Teddy connector feed line (ADILIVE_FEED {json}) to the
+/// Live Feed panel state. Teddy (tiktok-live-connector) is the feed
+/// source now; the signing-blocked im/fetch path is not used.
+fn apply_teddy_feed_line(live: &platform::LiveFeed, line: &str) -> bool {
+    let Some(json) = line.trim().strip_prefix("ADILIVE_FEED ") else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return false };
+    let kind = v["kind"].as_str().unwrap_or("");
+    let user = v["user"].as_str().unwrap_or("").to_string();
+    match kind {
+        "connected" => {
+            let mut st = live.state.lock().unwrap();
+            st.connected = true;
+            if let Some(r) = v["roomId"].as_str() { if !r.is_empty() { st.room_id = r.into(); } }
+            st.status = "Live Feed tersambung lewat Teddy.".into();
+            drop(st);
+            live.push("system", "", "Live Feed tersambung lewat Teddy.");
+        }
+        "disconnected" => {
+            let mut st = live.state.lock().unwrap();
+            st.connected = false;
+            st.status = "Teddy terputus, menunggu LIVE lagi.".into();
+            drop(st);
+            live.push("system", "", "Teddy terputus, menunggu LIVE lagi.");
+        }
+        "viewers" => {
+            let n = v["count"].as_u64().unwrap_or(0);
+            if n > 0 { live.state.lock().unwrap().viewers = n; }
+        }
+        "comment" => live.push("chat", &user, v["text"].as_str().unwrap_or("")),
+        "gift" => {
+            let name = v["giftName"].as_str().unwrap_or("gift");
+            let repeat = v["repeatCount"].as_u64().unwrap_or(1).max(1);
+            let coins = v["coins"].as_u64().unwrap_or(0);
+            live.push("gift", &user, &format!("kirim {name} x{repeat} ({coins} koin)"));
+        }
+        "follow" => live.push("follow", &user, "mulai mengikuti"),
+        "join" => live.push("join", &user, "masuk LIVE"),
+        "share" => live.push("follow", &user, "membagikan LIVE"),
+        "likes" => {
+            let n = v["count"].as_u64().unwrap_or(0);
+            live.state.lock().unwrap().likes += n;
+            live.push("like", &user, &format!("kirim {n} like"));
+        }
+        "milestone" => {
+            let n = v["count"].as_u64().unwrap_or(0);
+            live.state.lock().unwrap().viewers = n;
+            live.push("system", "", &format!("{n} penonton"));
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn fmt_duration(secs: u64) -> String {
@@ -2549,19 +2605,19 @@ impl AdiLive {
             ui.horizontal(|ui| {
                 if connected {
                     if ui.button(self.tr2("Disconnect Live Feed", "Putuskan Live Feed")).clicked() {
+                        if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
                         self.live.disconnect();
                     }
                 } else if ui.button(self.tr2("Connect Live Feed", "Sambungkan Live Feed")).clicked() {
-                    match &self.session {
-                        Some(sess) if sess.is_logged_in() => {
-                            self.live.connect(sess.clone(), sess.username.clone());
-                        }
-                        _ => {
-                            self.show_signin = true;
-                            self.notice = Some(
-                                "Sign in with your own account first to connect Live Feed.".into(),
-                            );
-                        }
+                    // Live Feed comes from the Teddy connector, not
+                    // the signing-blocked im/fetch path.
+                    if self.teddy_username.trim().is_empty() {
+                        if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
+                    }
+                    if self.teddy_username.trim().is_empty() {
+                        self.show_teddy_prompt = true;
+                    } else {
+                        self.teddy_start(false);
                     }
                 }
             });
@@ -2594,7 +2650,7 @@ impl AdiLive {
                 .show(ui, |ui| {
                     if events.is_empty() && stats.events.is_empty() {
                         ui.label(
-                            egui::RichText::new("No live events yet. Sign in, go LIVE, then Connect Live Feed.")
+                            egui::RichText::new("Belum ada event. Klik Sambungkan Live Feed (lewat Teddy), lalu mulai LIVE.")
                                 .size(11.5)
                                 .color(DIM),
                         );
@@ -5420,6 +5476,9 @@ impl AdiLive {
                 ui.label(egui::RichText::new(self.tr2("AI character reacts to gifts/chat/follows with voice + overlay. Default character videos + disco music are bundled (teddy/assets) - ready to use. Overlay: http://localhost:3000 as Browser source.", "Karakter AI bereaksi gift/chat/follow dengan suara + overlay. Video karakter + musik disco default sudah dibundel (teddy/assets), langsung pakai. Overlay http://localhost:3000 jadi Browser source.")).size(11.5).color(DIM));
                 ui.label(egui::RichText::new("Username TikTok (tanpa @)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.teddy_username);
+                ui.label(egui::RichText::new("Gemini API key (gratis di Google AI Studio, tersimpan aman lokal)").size(11.5).color(DIM));
+                if ui.add(egui::TextEdit::singleline(&mut self.gemini_key).password(true)).changed() { let _ = platform::save_gemini_key(&self.gemini_key); }
+                ui.horizontal(|ui| { ui.label("Persona AI Host:"); for (id,label) in [("penyayang","Penyayang"),("sarjana","Sarjana"),("peramal","Peramal"),("komedian","Komedian"),("motivator","Motivator"),("teddy","Teddy Disco")] { if ui.selectable_label(self.ai_persona==id,label).clicked() { self.ai_persona=id.into(); } } });
                 ui.horizontal(|ui| {
                     if ui.button("Teddy: Simulator").clicked() { self.teddy_start(true); }
                     if ui.add(egui::Button::new(egui::RichText::new("Teddy: LIVE").color(egui::Color32::WHITE)).fill(RED)).clicked() { self.teddy_start(false); }
@@ -5505,8 +5564,25 @@ impl AdiLive {
             .env("OBS_SCENE_MOONWALK", "moonwalk")
             .env("JINGLE_FILE", "assets/musica/jingle.mp3")
             .env("TTS_VOICE", "id-ID-ArdiNeural")
+            .env("ADILIVE_FEED", "1")
+            .env("GEMINI_API_KEY", self.gemini_key.trim())
+            .env("AI_PERSONA", &self.ai_persona)
+            .env("LLM_ENABLED", if self.gemini_key.trim().is_empty() { "false" } else { "true" })
+            .stdout(std::process::Stdio::piped())
             .spawn() {
-            Ok(c) => { self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
+            Ok(mut c) => {
+                if let Some(out) = c.stdout.take() {
+                    let live = self.live.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(out).lines() {
+                            let Ok(line) = line else { break };
+                            apply_teddy_feed_line(&live, &line);
+                        }
+                    });
+                }
+                self.live.push("system", "", if simulator { "Teddy simulator jalan, Live Feed dari Teddy." } else { "Teddy LIVE jalan, Live Feed dari Teddy, menunggu siaran mulai." });
+                self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
             Err(e) => self.teddy_status = format!("Teddy gagal jalan: {e}"),
         }
     }
@@ -7850,5 +7926,26 @@ mod animation_tests {
         }
         // Fast start: halfway through time is most of the way there.
         assert!(ease_out(0.5) > 0.8);
+    }
+}
+
+#[cfg(test)]
+mod teddy_feed_tests {
+    use super::*;
+    #[test]
+    fn teddy_lines_fill_live_feed() {
+        let live = platform::LiveFeed::new();
+        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"connected","mode":"live","roomId":"123"}"#));
+        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"comment","user":"Adi","text":"halo"}"#));
+        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"gift","user":"Adi","giftName":"Rose","repeatCount":3,"coins":3}"#));
+        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"follow","user":"Budi"}"#));
+        assert!(apply_teddy_feed_line(&live, r#"ADILIVE_FEED {"kind":"likes","user":"Budi","count":50}"#));
+        assert!(!apply_teddy_feed_line(&live, "log biasa"));
+        let st = live.state.lock().unwrap();
+        assert!(st.connected);
+        assert_eq!(st.likes, 50);
+        assert!(st.events.iter().any(|e| e.kind == "chat" && e.text == "halo"));
+        assert!(st.events.iter().any(|e| e.kind == "gift" && e.text.contains("Rose")));
+        assert!(st.events.iter().any(|e| e.kind == "follow"));
     }
 }

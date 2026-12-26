@@ -155,6 +155,14 @@ pub fn load_session() -> Option<Session> {
     serde_json::from_slice(&unprotect(&data)).ok()
 }
 
+pub fn save_gemini_key(key: &str) -> Result<(), String> {
+    let path = session_path().with_file_name("gemini.bin");
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    std::fs::write(&path, protect(key.trim().as_bytes())).map_err(|e| e.to_string())
+}
+pub fn load_gemini_key() -> String {
+    std::fs::read(session_path().with_file_name("gemini.bin")).map(|d| String::from_utf8_lossy(&unprotect(&d)).trim().to_string()).unwrap_or_default()
+}
 pub fn delete_session() {
     let _ = std::fs::remove_file(session_path());
 }

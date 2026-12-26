@@ -188,7 +188,10 @@ export const config = {
 
   // ===== IA local (Ollama) =====
   llm: {
-    enabled: bool(process.env.LLM_ENABLED, false),
+    enabled: bool(process.env.LLM_ENABLED, false) || !!process.env.GEMINI_API_KEY,
+    geminiKey: process.env.GEMINI_API_KEY || '',
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+    persona: process.env.AI_PERSONA || 'teddy',
     host: process.env.LLM_HOST || 'http://localhost:11434',
     model: process.env.LLM_MODEL || 'qwen2.5:7b-instruct',
     timeoutMs: inteiro(process.env.LLM_TIMEOUT_MS, 8000, { min: 500, max: 120000 }),

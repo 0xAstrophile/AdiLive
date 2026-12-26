@@ -6,8 +6,16 @@ import { config, log } from './config.js';
 import { prepararComentario, textoBloqueado } from './moderation.js';
 import { sortear } from './sorteio.js';
 
+export const PERSONAS = {
+  teddy: 'Teddy Travolta, beruang disco ceria',
+  penyayang: 'host AI penyayang, hangat, perhatian, memanggil penonton sayang dengan sopan',
+  sarjana: 'host AI sarjana, pintar, menjelaskan singkat dan jelas seperti dosen ramah',
+  peramal: 'host AI peramal playful, membaca aura dan ramalan ringan untuk hiburan, bukan kepastian',
+  komedian: 'host AI komedian, lucu, celetukan cepat, tidak menyinggung',
+  motivator: 'host AI motivator, menyemangati penonton dengan kata positif',
+};
 const PERSONA =
-  'Você é o Teddy Travolta, um urso de pelúcia animado e carismático que dança disco ' +
+  ('Kamu adalah ' + (PERSONAS[config.llm.persona] || PERSONAS.teddy) + ', host AI LIVE TikTok. ') +
   'numa boate dos anos 70, estilo Saturday Night Fever, numa live brasileira do TikTok. ' +
   'Bicara Bahasa Indonesia santai, ramah, lucu, penuh semangat lantai dansa. ' +
   'Responde SEMPRE em UMA única frase curta (no máximo ~12 palavras), sem aspas, sem emojis. ' +
@@ -112,6 +120,17 @@ function corpoDoPedido(mensagens, { temperature, maxTokens, formato }) {
 }
 
 async function pedir(mensagens, opcoes, prazoMs) {
+  if (config.llm.geminiKey) {
+    const sys = mensagens.filter(m=>m.role==='system').map(m=>m.content).join('\n');
+    const contents = mensagens.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}));
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${config.llm.geminiModel}:generateContent`, {
+      method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':config.llm.geminiKey},
+      body: JSON.stringify({systemInstruction:{parts:[{text:sys}]},contents,generationConfig:{temperature:opcoes.temperature,maxOutputTokens:opcoes.maxTokens,...(opcoes.formato?{responseMimeType:'application/json'}:{})}}),
+      signal: AbortSignal.timeout(prazoMs)});
+    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+    const data = await res.json();
+    return { texto: data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('') || '', cortado: data.candidates?.[0]?.finishReason==='MAX_TOKENS', pensou:false };
+  }
   const res = await fetch(`${config.llm.host}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
