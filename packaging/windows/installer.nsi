@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiLive"
-!define APP_VERSION "1.2.0"
+!define APP_VERSION "1.3.0"
 !define APP_EXE "AdiLive.exe"
 !define APP_ICON "adilive.ico"
 !ifndef APP_SOURCE_EXE
@@ -48,7 +48,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.2.0.0"
+VIProductVersion "1.3.0.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiLive"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
@@ -104,6 +104,8 @@ Section "AdiLive" SecMain
   File "${APP_VCAM_DLL}"
   SetOutPath "$INSTDIR\scrcpy"
   File /r "..\scrcpy\*.*"
+  SetOutPath "$INSTDIR\teddy"
+  File /r "..\teddy\*.*"
   SetOutPath "$INSTDIR"
   File "${APP_ICON}"
   File "LICENSE.txt"

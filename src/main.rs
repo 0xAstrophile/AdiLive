@@ -211,6 +211,9 @@ struct AdiLive {
     live: platform::LiveFeed,
     show_signin: bool,
     show_manage_broadcast: bool,
+    teddy_username: String,
+    teddy_child: Option<std::process::Child>,
+    teddy_status: String,
     show_boost: bool,
     show_account: bool,
     chat_input: String,
@@ -361,6 +364,9 @@ impl AdiLive {
             live: platform::LiveFeed::new(),
             show_signin: false,
             show_manage_broadcast: false,
+            teddy_username: String::new(),
+            teddy_child: None,
+            teddy_status: String::new(),
             show_boost: false,
             show_account: false,
             chat_input: String::new(),
@@ -5403,9 +5409,43 @@ impl AdiLive {
                 {
                     self.toggle_stream();
                 }
+                ui.separator();
+                ui.label(egui::RichText::new("Teddy Travolta Live (open source, MIT)").strong().color(TEXT));
+                ui.label(egui::RichText::new(self.tr2("AI character reacts to gifts/chat/follows with voice + overlay. Media videos/music are yours to add in teddy/assets. Overlay: http://localhost:3000 as Browser source.", "Karakter AI bereaksi gift/chat/follow dengan suara + overlay. Video/musik karakter tambahkan sendiri di teddy/assets. Overlay http://localhost:3000 jadi Browser source.")).size(11.5).color(DIM));
+                ui.label(egui::RichText::new("Username TikTok (tanpa @)").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.teddy_username);
+                ui.horizontal(|ui| {
+                    if ui.button("Teddy: Simulator").clicked() { self.teddy_start(true); }
+                    if ui.add(egui::Button::new(egui::RichText::new("Teddy: LIVE").color(egui::Color32::WHITE)).fill(RED)).clicked() { self.teddy_start(false); }
+                    if ui.button("Teddy: Stop").clicked() {
+                        if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
+                        self.teddy_status = "Teddy berhenti.".into();
+                    }
+                });
+                if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(11.5).color(TEXT)); }
             });
         if !open {
             self.show_manage_broadcast = false;
+        }
+    }
+
+
+    fn teddy_start(&mut self, simulator: bool) {
+        if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
+        let exe = std::env::current_exe().unwrap_or_default();
+        let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let dir = [base.join("teddy"), std::path::PathBuf::from("packaging/teddy")].into_iter().find(|d| d.join("src/index.js").exists());
+        let Some(dir) = dir else { self.teddy_status = "Folder teddy tidak ditemukan di paket AdiLive.".into(); return; };
+        let node = if dir.join("node.exe").exists() { dir.join("node.exe") } else { std::path::PathBuf::from("node") };
+        let user = self.teddy_username.trim().trim_start_matches('@').to_string();
+        if !simulator && user.is_empty() { self.teddy_status = "Isi username TikTok akun tes dulu.".into(); return; }
+        match std::process::Command::new(node).arg("src/index.js").current_dir(&dir)
+            .env("SIMULATOR", if simulator { "true" } else { "false" })
+            .env("TIKTOK_USERNAME", &user)
+            .env("TIKTOK_WAIT_FOR_LIVE", "true")
+            .spawn() {
+            Ok(c) => { self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
+            Err(e) => self.teddy_status = format!("Teddy gagal jalan: {e}"),
         }
     }
 

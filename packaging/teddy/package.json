@@ -1,0 +1,43 @@
+{
+  "name": "teddy-travolta-live",
+  "version": "1.4.0",
+  "description": "Live interativa para TikTok com o urso Teddy estilo Saturday Night Fever",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "simulador": "node src/index.js --simulator",
+    "ensaio": "node src/ensaio.js",
+    "test": "node --test",
+    "lint": "eslint .",
+    "check:tipos": "tsc -p jsconfig.json",
+    "verificar": "npm run lint && npm run check:tipos && npm test",
+    "test:tiktok": "node src/tiktok.js",
+    "test:tts": "node src/tts.js",
+    "test:queue": "node src/queue.js",
+    "test:obs": "node src/obs.js",
+    "memoria": "node src/memoria-cli.js",
+    "cortes": "node src/cortes-cli.js",
+    "obs:montar": "node src/obs-montar.js",
+    "checar": "node src/checar.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "msedge-tts": "^2.1.1",
+    "obs-websocket-js": "^5.0.6",
+    "tiktok-live-connector": "2.4.2",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "26.6.12",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "tiktok-live-proto": "0.2.3",
+    "typescript": "7.1.2"
+  }
+}

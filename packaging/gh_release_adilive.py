@@ -3,7 +3,7 @@ import base64,json,mimetypes,os,subprocess,sys,urllib.request,urllib.error,urlli
 sys.path.insert(0,"/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request,read_response_body
 OWNER,REPO="0xAstrophile","AdiLive"; API=f"https://api.github.com/repos/{OWNER}/{REPO}"; HOSTS=["api.github.com","uploads.github.com"]
-LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.2.0"
+LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.3.0"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*a): raise RuntimeError("redirect refused")
 OPENER=urllib.request.build_opener(NoRedirect())
@@ -48,7 +48,7 @@ desc="Native Rust LIVE studio for Windows with dual-canvas scenes, bundled FFmpe
 s,upd=call("PATCH",API,{"description":desc,"homepage":f"https://github.com/{OWNER}/{REPO}/releases"});print("description",s,upd.get("description"))
 topics=["rust","egui","eframe","windows","desktop-app","live-streaming","studio","broadcast","ffmpeg","chromium","browser-source","capture","audio-mixer","recording","portable","nsis"]
 s,upd=call("PUT",f"{API}/topics",{"names":topics});print("topics",s,upd.get("names"))
-notes=open(os.path.join(LOCAL,"RELEASE-NOTES-v1.2.0.md")).read()
+notes=open(os.path.join(LOCAL,"RELEASE-NOTES-v1.3.0.md")).read()
 s,rel=call("GET",f"{API}/releases/tags/{TAG}")
 if s==200:
  rid=rel["id"];s,rel=call("PATCH",f"{API}/releases/{rid}",{"tag_name":TAG,"name":f"AdiLive {TAG}","body":notes,"draft":False,"prerelease":False,"make_latest":"true"})

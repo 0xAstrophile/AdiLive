@@ -7,3 +7,6 @@ packaging/scrcpy/*.exe
 packaging/scrcpy/*.dll
 packaging/scrcpy/scrcpy-server
 packaging/scrcpy/*.png
+packaging/teddy/node_modules/
+packaging/teddy/node.exe
+packaging/teddy/.env
