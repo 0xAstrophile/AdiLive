@@ -4,6 +4,26 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.13]
+
+Adi AI overlay no longer stays black.
+
+- Root cause: the Adi AI Browser Source could navigate to the
+  overlay page before the Adi AI engine's overlay server was
+  listening (fresh start, account switch, engine restart). The
+  navigation failed with connection refused and was never
+  retried, so the canvas stayed completely black — no hologram,
+  no gift menu, no text.
+- Browser Sources now watch for failed document loads and
+  automatically re-navigate every few seconds until the real
+  page loads, so the overlay appears by itself once the engine
+  is up.
+- Preparing Adi AI now starts the engine before creating the
+  Browser Source that loads its overlay.
+- Engine errors are no longer swallowed: stderr from the Adi AI
+  engine is shown in the status line and Live Feed instead of
+  failing silently behind a black canvas.
+
 ## [1.4.12]
 
 Smooth, flowing speech with no gaps between sentences.

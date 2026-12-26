@@ -524,6 +524,12 @@ fn session_inner(
     }
     let mut cdp = Cdp::connect(&ws_url)?;
     cdp.call("Page.enable", serde_json::json!({}))?;
+    // Network events tell us when the main document failed to load
+    // (e.g. the Adi AI overlay server was not listening yet when the
+    // Browser Source first navigated). Without this the source sat
+    // on a black error page forever (Adi, 27/12/2026: Adi AI tidak
+    // muncul sama sekali, canvas hitam).
+    let _ = cdp.call("Network.enable", serde_json::json!({}));
     let _ = cdp.call("Runtime.enable", serde_json::json!({}));
     let _ = cdp.call(
         "Runtime.addBinding",
@@ -554,7 +560,21 @@ fn session_inner(
             }
         }
     }
-    cdp.call("Page.navigate", serde_json::json!({ "url": current_url }))?;
+    // Page load health: a failed navigation (server not up yet,
+    // connection refused) is retried until the page really loads,
+    // instead of leaving a black canvas. `page_ok` flips true on a
+    // load event for a non-error URL; failures schedule a retry.
+    let mut page_ok = false;
+    let mut page_failed = false;
+    let mut next_retry = Instant::now() + Duration::from_secs(3);
+    match cdp.call("Page.navigate", serde_json::json!({ "url": current_url })) {
+        Ok(v) => {
+            if v.get("errorText").and_then(|e| e.as_str()).is_some_and(|e| !e.is_empty()) {
+                page_failed = true;
+            }
+        }
+        Err(_) => page_failed = true,
+    }
     // Wait for the navigation to commit/load before starting the
     // screencast; starting it mid-navigation fails with
     // "Not attached to an active page" on headless Chromium.
@@ -567,7 +587,23 @@ fn session_inner(
             match cdp.next_message(Duration::from_millis(100))? {
                 Some(msg) => {
                     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "Network.loadingFailed"
+                        && msg.pointer("/params/type").and_then(|v| v.as_str()) == Some("Document")
+                    {
+                        page_failed = true;
+                    }
+                    if method == "Page.frameNavigated"
+                        && msg
+                            .pointer("/params/frame/url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|u| u.starts_with("chrome-error://"))
+                    {
+                        page_failed = true;
+                    }
                     if method == "Page.loadEventFired" {
+                        if !page_failed {
+                            page_ok = true;
+                        }
                         cdp.queued_events.push(msg);
                         break;
                     }
@@ -634,7 +670,10 @@ fn session_inner(
             if let Some(u) = navigate {
                 if url_ok(u.trim()) {
                     *current_url = u.trim().to_owned();
-                    cdp.call("Page.navigate", serde_json::json!({ "url": current_url }))?;
+                    page_ok = false;
+                    page_failed = false;
+                    next_retry = Instant::now() + Duration::from_secs(3);
+                    let _ = cdp.call("Page.navigate", serde_json::json!({ "url": current_url }));
                 } else {
                     state.lock().unwrap().error = Some(
                         "Browser Source URL must start with http://, https:// or file://".into(),
@@ -642,6 +681,26 @@ fn session_inner(
                 }
             } else if reload {
                 cdp.call("Page.reload", serde_json::json!({ "ignoreCache": false }))?;
+            }
+        }
+
+        // Auto-retry a failed page load (overlay server still
+        // starting, engine restarting): re-navigate every ~2.5 s
+        // until the real page loads. This is what un-blacks the
+        // Adi AI canvas without the user touching anything.
+        if !page_ok && Instant::now() >= next_retry {
+            page_failed = false;
+            next_retry = Instant::now() + Duration::from_millis(2500);
+            match cdp.call("Page.navigate", serde_json::json!({ "url": current_url })) {
+                Ok(v) => {
+                    if v.get("errorText")
+                        .and_then(|e| e.as_str())
+                        .is_some_and(|e| !e.is_empty())
+                    {
+                        page_failed = true;
+                    }
+                }
+                Err(_) => page_failed = true,
             }
         }
 
@@ -704,7 +763,30 @@ fn session_inner(
                     )?;
                 }
             }
+            "Network.loadingFailed" => {
+                if msg.pointer("/params/type").and_then(|v| v.as_str()) == Some("Document") {
+                    page_ok = false;
+                    page_failed = true;
+                    next_retry = Instant::now() + Duration::from_millis(1200);
+                }
+            }
+            "Page.frameNavigated" => {
+                let url = msg
+                    .pointer("/params/frame/url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if url.starts_with("chrome-error://") {
+                    page_ok = false;
+                    page_failed = true;
+                    next_retry = Instant::now() + Duration::from_millis(1200);
+                } else if !url.is_empty() && url != "about:blank" {
+                    page_failed = false;
+                }
+            }
             "Page.loadEventFired" => {
+                if !page_failed {
+                    page_ok = true;
+                }
                 let port = ensure_audio_listener();
                 if port != 0 {
                     let _ = cdp.send(

@@ -5744,9 +5744,13 @@ impl AdiLive {
         self.profile.set_output_preset(model::OutputPreset::P720_60);
         self.profile.auto_adapt_enabled = true;
         self.selected_source = self.active_scene().sources.first().map(|s| s.id);
-        self.sync_providers();
         save_profile(&self.profile);
+        // Start the Adi AI engine (overlay server on :3000) BEFORE
+        // creating the Browser Source that loads it; navigating to
+        // a not-yet-listening server left a black canvas. The
+        // Browser Source also auto-retries failed loads now.
         self.teddy_start(false);
+        self.sync_providers();
         self.notice = Some(
             self.tr2(
                 "Adi AI scene ready. Press Start Streaming to go LIVE.",
@@ -5831,6 +5835,7 @@ impl AdiLive {
             )
             .env("LLM_LOCAL_ENABLED", if self.local_ai { "true" } else { "false" })
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
         {
             Ok(mut c) => {
@@ -5842,6 +5847,25 @@ impl AdiLive {
                         for line in std::io::BufReader::new(out).lines() {
                             let Ok(line) = line else { break };
                             apply_teddy_feed_line_with_status(&live, &line, Some(&status));
+                        }
+                    });
+                }
+                // Engine stderr must be visible, not swallowed: a
+                // crashed engine (e.g. overlay port already in use)
+                // otherwise looks like a silent black canvas.
+                if let Some(err) = c.stderr.take() {
+                    let live = self.live.clone();
+                    let status = self.teddy_status_shared.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(err).lines() {
+                            let Ok(line) = line else { break };
+                            let line = line.trim().to_string();
+                            if !line.is_empty() {
+                                *status.lock().unwrap() =
+                                    format!("Adi AI engine error: {line}");
+                                live.push("system", "", &format!("Adi AI engine: {line}"));
+                            }
                         }
                     });
                 }
