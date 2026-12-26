@@ -1,0 +1,259 @@
+# AdiLive release build for github.com/0xAstrophile/AdiLive
+#
+# Pushing a version tag (for example v1.0.0) builds the Windows MSVC
+# executable on a Windows runner, packages the NSIS installer and the
+# portable ZIP, writes SHA-256 and MD5 checksum files, and publishes
+# everything as a GitHub Release. Release notes come from the matching
+# CHANGELOG.md section when one exists, otherwise from the tag message.
+#
+# The workflow can also be started manually (Actions > Release > Run
+# workflow) as a dry run: it builds and verifies every package and
+# keeps them as workflow artifacts, but publishes nothing.
+#
+# NOTE: the TikTok MediaSDK is never built, bundled, or uploaded here.
+# It is proprietary TikTok/ByteDance software; AdiLive v1.0.0 does not
+# bundle, download, or connect to it (see README / THIRD_PARTY_NOTICES.md).
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (dry run, publishes nothing). Leave empty to build the version in Cargo.toml."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Static CRT: one EXE, no Visual C++ redistributable DLLs next to it.
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  release:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag and publish mode
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+            $publish = 'true'
+          }
+          elseif ($env:INPUT_TAG) {
+            $tag = $env:INPUT_TAG
+            $publish = 'false'
+          }
+          else {
+            $cargoToml = Get-Content Cargo.toml -Raw
+            if ($cargoToml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+              throw 'Could not read the package version from Cargo.toml.'
+            }
+            $tag = "v$($Matches[1])"
+            $publish = 'false'
+          }
+          Write-Host "Building AdiLive $tag (publish=$publish, event=$env:EVENT_NAME)."
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
+
+      - name: Verify the tag matches Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read the package version from Cargo.toml."
+          }
+          if ($Matches[1] -ne $version) {
+            throw "Tag $env:TAG does not match Cargo.toml version $($Matches[1]). Bump Cargo.toml, assets/icon.rc, installer.nsi, and CHANGELOG.md, or retag."
+          }
+          Write-Host "Tag $env:TAG matches Cargo.toml $version."
+
+      - name: Install Rust stable (MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: adilive-release-windows-msvc-crt-static
+
+      - name: Build AdiLive.exe (release, MSVC, static CRT)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+          $exe = "target\x86_64-pc-windows-msvc\release\AdiLive.exe"
+          if (-not (Test-Path $exe)) { throw "Expected executable not found: $exe" }
+          Get-Item $exe | Format-List Name, Length, LastWriteTime
+
+      - name: Verify the AdiLive icon is embedded in the final EXE
+        shell: pwsh
+        run: |
+          python packaging/verify-icon.py target/x86_64-pc-windows-msvc/release/AdiLive.exe
+          if ($LASTEXITCODE -ne 0) { throw "Icon/metadata verification failed - do not ship a generic icon." }
+
+      - name: Install NSIS via Chocolatey
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          # 3010 means "installed, reboot suggested" and is not a failure.
+          if ($LASTEXITCODE -notin 0, 3010) {
+            throw "choco install nsis failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Build AdiLive-Setup.exe (NSIS, per-user)
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          & .\packaging\build-installer.ps1 -Version $version
+          if (-not (Test-Path "dist\AdiLive-Setup.exe")) {
+            throw "NSIS did not produce dist\AdiLive-Setup.exe."
+          }
+
+      - name: Build the portable ZIP
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          & .\packaging\make-portable.ps1 -Version $version
+          if (-not (Test-Path "dist\AdiLive-Portable-v$version.zip")) {
+            throw "Portable ZIP was not produced."
+          }
+
+      - name: Package release assets and checksums
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\AdiLive.exe" "dist\AdiLive.exe"
+          $portable = "AdiLive-Portable-$env:TAG.zip"
+          foreach ($name in @("AdiLive.exe", "AdiLive-Setup.exe", $portable)) {
+            $path = Join-Path "dist" $name
+            foreach ($algorithm in @("SHA256", "MD5")) {
+              $hash = (Get-FileHash $path -Algorithm $algorithm).Hash.ToLowerInvariant()
+              $extension = $algorithm.ToLowerInvariant()
+              Set-Content "$path.$extension" "$hash  $name" -Encoding ascii
+              Write-Host "$algorithm  $name  $hash"
+            }
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Prepare release notes (CHANGELOG.md or tag message)
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $notes = ""
+          if (Test-Path "CHANGELOG.md") {
+            $capture = $false
+            $buffer = @()
+            $headingPattern = "(?<![0-9.])" + [regex]::Escape($version) + "(?![0-9.])"
+            foreach ($line in (Get-Content "CHANGELOG.md")) {
+              if ($line -match '^##\s+') {
+                if ($capture) { break }
+                if ($line -match $headingPattern) { $capture = $true }
+                continue
+              }
+              if ($capture) { $buffer += $line }
+            }
+            $notes = ($buffer -join "`n").Trim()
+            if ($notes) { Write-Host "Using the $version section from CHANGELOG.md." }
+          }
+          if (-not $notes) {
+            $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
+          }
+          if (-not $notes) {
+            $notes = "AdiLive $env:TAG - native LIVE studio for Windows (Rust/egui)."
+          }
+          $portable = "AdiLive-Portable-$env:TAG.zip"
+          $sha256 = (Get-ChildItem dist -Filter "*.sha256" | Sort-Object Name |
+            ForEach-Object { Get-Content $_.FullName }) -join "`n"
+          $md5 = (Get-ChildItem dist -Filter "*.md5" | Sort-Object Name |
+            ForEach-Object { Get-Content $_.FullName }) -join "`n"
+          $body = @"
+          $notes
+
+          ## Downloads
+
+          - **AdiLive-Setup.exe** - installer (per-user, no admin rights needed).
+          - **$portable** - portable build, just unzip and run.
+          - **AdiLive.exe** - the standalone executable.
+
+          Honest status: the TikTok MediaSDK is not connected or
+          bundled in this release, so LIVE sessions run locally and do
+          not stream to TikTok yet. AdiLive is unofficial and not
+          affiliated with TikTok or ByteDance.
+
+          ## Checksums
+
+          SHA-256:
+
+          ``````
+          $sha256
+          ``````
+
+          MD5:
+
+          ``````
+          $md5
+          ``````
+          "@
+          Set-Content release-notes.md $body -Encoding utf8
+          Get-Content release-notes.md
+
+      - name: Upload build artifacts (backup copy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdiLive-${{ steps.meta.outputs.tag }}-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish the GitHub Release
+        # Manual runs are dry runs: artifacts only, nothing published.
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AdiLive ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-alpha') || contains(steps.meta.outputs.tag, '-beta') || contains(steps.meta.outputs.tag, '-rc') || contains(steps.meta.outputs.tag, '-pre') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/AdiLive.exe
+            dist/AdiLive-Setup.exe
+            dist/AdiLive-Portable-*.zip
+            dist/*.sha256
+            dist/*.md5
