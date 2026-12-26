@@ -4,6 +4,33 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.8]
+
+Gemini model fix and dependency refresh (checked 2026-12-26).
+
+- Gemini: `gemini-2.0-flash` was shut down and returned HTTP 404
+  ("This model ... is no longer available"). Adi AI now uses the
+  Interactions API (`POST /v1beta/interactions`, stateless
+  `store: false`) with `gemini-3.8-flash` by default. Before calling,
+  it asks the API key which models it can use
+  (`GET /v1beta/models`) and falls back in order
+  `gemini-3.8-flash` -> `gemini-3.5-flash-lite` ->
+  `gemini-3.1-flash-lite` if a model is unavailable; the status line
+  and "Tes Gemini" report the model that actually answered. A bad
+  key or quota error is reported exactly, without retrying every
+  model. Gemini stays the top priority and local AI stays off by
+  default, exactly as in 1.4.7.
+- Dependency audit, checked 2026-12-26 against upstream changelogs:
+  bundled Node.js 22.14.0 -> 24.24.0 (December 2026 security floor
+  for the 24 line; official binary SHA-256 verified against
+  nodejs.org SHASUMS256.txt), tiktok-live-connector 2.4.2 -> 2.6.0,
+  obs-websocket-js -> 5.0.9, express -> 4.22.3 (stays on the 4.x
+  line), dotenv -> 16.6.1, three.js 0.186.1 -> 0.188.0 (avatar
+  bundle rebuilt, worklet URL patch re-applied). Already current:
+  scrcpy v5.2, egui/eframe 0.38.1, msedge-tts 2.1.1, ws 8.23.4,
+  TalkingHead 1.8.2. Express 5 and dotenv 18 are major-version
+  jumps and were deliberately not taken in a patch release.
+
 ## [1.4.7]
 
 Copy-paste fixed everywhere.

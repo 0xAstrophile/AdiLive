@@ -23,7 +23,7 @@
 // instead of the standalone's uncompressed 3.6 MB embed — same model/morphs.
 //
 // Build (head.bundle.js is what ai-host.html loads):
-//   npm i three@0.186.1 @met4citizen/talkinghead@1.8.2 esbuild
+//   npm i three@0.188.0 @met4citizen/talkinghead@1.8.2 esbuild
 //   npx esbuild head.src.js --bundle --minify --format=iife --outfile=head.bundle.js \
 //     --alias:three/addons/loaders/FBXLoader.js=./three-stubs.mjs \
 //     --alias:three/addons/loaders/DRACOLoader.js=./three-stubs.mjs

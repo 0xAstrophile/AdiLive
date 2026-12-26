@@ -3,7 +3,7 @@ import base64,json,mimetypes,os,subprocess,sys,urllib.request,urllib.error,urlli
 sys.path.insert(0,"/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request,read_response_body
 OWNER,REPO="0xAstrophile","AdiLive"; API=f"https://api.github.com/repos/{OWNER}/{REPO}"; HOSTS=["api.github.com","uploads.github.com"]
-LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.4.7"
+LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.4.8"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*a): raise RuntimeError("redirect refused")
 OPENER=urllib.request.build_opener(NoRedirect())

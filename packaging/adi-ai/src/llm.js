@@ -6,6 +6,7 @@ import { config, log } from './config.js';
 import { prepararComentario, textoBloqueado } from './moderation.js';
 import { sortear } from './sorteio.js';
 import { tampunganSave, tampunganFind, tampunganCount } from './tampungan.js';
+import { geminiChat } from './gemini.js';
 
 export const PERSONAS = {
   teddy: 'Adi AI, host hologram disco ceria',
@@ -122,15 +123,9 @@ function corpoDoPedido(mensagens, { temperature, maxTokens, formato }) {
 
 async function pedir(mensagens, opcoes, prazoMs) {
   if (config.llm.geminiKey) {
-    const sys = mensagens.filter(m=>m.role==='system').map(m=>m.content).join('\n');
-    const contents = mensagens.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}));
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${config.llm.geminiModel}:generateContent`, {
-      method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':config.llm.geminiKey},
-      body: JSON.stringify({systemInstruction:{parts:[{text:sys}]},contents,generationConfig:{temperature:opcoes.temperature,maxOutputTokens:opcoes.maxTokens,...(opcoes.formato?{responseMimeType:'application/json'}:{})}}),
-      signal: AbortSignal.timeout(prazoMs)});
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-    const data = await res.json();
-    return { texto: data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('') || '', cortado: data.candidates?.[0]?.finishReason==='MAX_TOKENS', pensou:false };
+    const r = await geminiChat({ key: config.llm.geminiKey, model: config.llm.geminiModel, messages: mensagens, temperature: opcoes.temperature, maxTokens: opcoes.maxTokens, formato: opcoes.formato, timeoutMs: prazoMs });
+    config.llm.geminiModel = r.model; // remember the model that actually answered
+    return r;
   }
   if (!config.llm.localEnabled) {
     throw new Error('Gemini API key belum diisi dan AI lokal mati (default). Isi Gemini API key di Manage Broadcast.');

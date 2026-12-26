@@ -201,7 +201,7 @@ export const config = {
     // Lokal (Ollama) mati secara default; hanya bila Adi menyalakan manual.
     localEnabled: bool(process.env.LLM_LOCAL_ENABLED, false),
     geminiKey: process.env.GEMINI_API_KEY || '',
-    geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
     persona: process.env.AI_PERSONA || 'teddy',
     host: process.env.LLM_HOST || 'http://localhost:11434',
     model: process.env.LLM_MODEL || 'qwen2.5:7b-instruct',
