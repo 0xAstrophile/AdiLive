@@ -164,7 +164,7 @@ fn enumerate_windows() -> DeviceLists {
             }
         }
         None => errors.push(
-            "ffmpeg tidak ditemukan di PATH — perangkat DirectShow tidak bisa dienumerasi"
+            "ffmpeg bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap"
                 .to_string(),
         ),
     }
@@ -200,7 +200,7 @@ fn enumerate_linux() -> DeviceLists {
     // ke desktop x11grab (lihat build_capture_args).
     if find_ffmpeg().is_none() {
         lists.error = Some(
-            "ffmpeg tidak ditemukan di PATH — capture tidak bisa berjalan".to_string(),
+            "ffmpeg bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap".to_string(),
         );
     }
     lists
@@ -247,7 +247,7 @@ pub fn parse_dshow_devices(stderr: &str) -> (Vec<String>, Vec<String>) {
             section = Section::Audio;
             continue;
         }
-        if section == Section::None || line.contains("Alternative name") {
+        if line.contains("Alternative name") {
             continue;
         }
         // Baris perangkat: [dshow @ 0x...]  "Nama Perangkat"
@@ -257,15 +257,21 @@ pub fn parse_dshow_devices(stderr: &str) -> (Vec<String>, Vec<String>) {
         if !rest.starts_with('"') {
             continue;
         }
-        let Some(end) = rest.rfind('"') else { continue };
-        if end == 0 {
-            continue;
-        }
+        let Some(end_rel) = rest[1..].find('"') else { continue };
+        let end = end_rel + 1;
         let name = rest[1..end].trim().to_string();
         if name.is_empty() {
             continue;
         }
-        let list = if section == Section::Video {
+        let suffix = &rest[end + 1..];
+        if section == Section::None && !suffix.contains("(video)") && !suffix.contains("(audio)") {
+            continue;
+        }
+        let list = if suffix.contains("(video)") {
+            &mut video
+        } else if suffix.contains("(audio)") {
+            &mut audio
+        } else if section == Section::Video {
             &mut video
         } else {
             &mut audio
@@ -428,8 +434,9 @@ fn resolve_target(
         SourceKind::WindowCapture => match platform {
             Platform::Windows => {
                 if is_placeholder_device(device) {
-                    Err("Judul jendela belum dipilih — pilih jendela dari daftar perangkat"
-                        .to_string())
+                    lists.windows.iter().find(|t| !t.to_lowercase().contains("adilive")).cloned().ok_or_else(|| {
+                        "Tidak ada jendela aplikasi lain terdeteksi — buka aplikasi target lalu Refresh devices".to_string()
+                    })
                 } else {
                     Ok(device.trim().to_string())
                 }
@@ -634,7 +641,7 @@ impl Session {
         };
         let Some(ffmpeg) = find_ffmpeg() else {
             self.set_status(CaptureStatus::Error(
-                "ffmpeg tidak ditemukan di PATH — capture tidak bisa berjalan".to_string(),
+                "ffmpeg bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap".to_string(),
             ));
             return;
         };
@@ -865,7 +872,7 @@ impl CaptureManager {
                 continue;
             }
             let needs_lists = *visible
-                && matches!(kind, SourceKind::Camera | SourceKind::CaptureCard)
+                && matches!(kind, SourceKind::Camera | SourceKind::CaptureCard | SourceKind::WindowCapture)
                 && is_placeholder_device(device);
             let lists = if needs_lists {
                 self.cached_devices()
@@ -999,6 +1006,15 @@ dummy: Immediate exit requested\n";
         let (video, audio) = parse_dshow_devices(text);
         assert_eq!(video, ["USB2.0 HD UVC WebCam"]);
         assert_eq!(audio, ["Microphone (USB2.0 HD UVC WebCam)"]);
+    }
+
+    #[test]
+    fn parse_dshow_suffix_format() {
+        let (video, audio) = parse_dshow_devices(
+            "[dshow @ 0x1] \"Integrated Camera\" (video)\n[dshow @ 0x1] \"Microphone (Realtek(R) Audio)\" (audio)\n",
+        );
+        assert_eq!(video, vec!["Integrated Camera"]);
+        assert_eq!(audio, vec!["Microphone (Realtek(R) Audio)"]);
     }
 
     #[test]

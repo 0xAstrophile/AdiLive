@@ -634,7 +634,7 @@ pub fn list_devices() -> Result<Vec<AudioDevice>, String> {
     #[cfg(windows)]
     {
         let ffmpeg = crate::recording::find_ffmpeg()
-            .ok_or_else(|| "ffmpeg tidak ditemukan di PATH — enumerasi dshow tidak bisa jalan.".to_string())?;
+            .ok_or_else(|| "ffmpeg bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap.".to_string())?;
         let text = run_capture(
             &ffmpeg,
             &["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
@@ -913,17 +913,8 @@ pub fn monitor_args() -> Vec<String> {
     ]
 }
 
-fn find_ffplay(ffmpeg: Option<&PathBuf>) -> Option<PathBuf> {
-    if let Some(ff) = ffmpeg {
-        if let Some(dir) = ff.parent() {
-            let exe = if cfg!(windows) { "ffplay.exe" } else { "ffplay" };
-            let cand = dir.join(exe);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    find_program("ffplay")
+fn find_ffplay(_ffmpeg: Option<&PathBuf>) -> Option<PathBuf> {
+    crate::recording::find_ffplay()
 }
 
 // ----------------------------------------------------------------- engine
@@ -1480,7 +1471,7 @@ impl AudioEngine {
                 s.active.remove(&ch.id);
                 s.errors.insert(
                     ch.id,
-                    "ffmpeg tidak ditemukan di PATH — capture audio tidak bisa jalan.".into(),
+                    "ffmpeg bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap.".into(),
                 );
             }
             return;
@@ -1599,7 +1590,7 @@ impl AudioEngine {
         self.stop_monitor();
         let ffmpeg = self.shared.lock().ok().and_then(|s| s.ffmpeg.clone());
         let Some(ffplay) = find_ffplay(ffmpeg.as_ref()) else {
-            let msg = "ffplay tidak ditemukan — monitor audio tidak bisa jalan.".to_string();
+            let msg = "ffplay bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap.".to_string();
             if let Ok(mut s) = self.shared.lock() {
                 s.monitor_error = Some(msg.clone());
             }
@@ -1771,7 +1762,7 @@ fn build_status_message(
         ));
     }
     if s.ffmpeg.is_none() {
-        parts.push("ffmpeg tidak ditemukan di PATH — semua channel senyap, clock PCM tetap jalan".into());
+        parts.push("ffmpeg bawaan tidak ditemukan — semua channel senyap, clock PCM tetap jalan".into());
     }
     if let Some(e) = &s.enum_error {
         parts.push(format!("enumerasi perangkat gagal: {e}"));

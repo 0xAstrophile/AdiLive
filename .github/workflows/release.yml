@@ -118,6 +118,10 @@ jobs:
           python packaging/verify-icon.py target/x86_64-pc-windows-msvc/release/AdiLive.exe
           if ($LASTEXITCODE -ne 0) { throw "Icon/metadata verification failed - do not ship a generic icon." }
 
+      - name: Fetch bundled FFmpeg runtime
+        shell: pwsh
+        run: .\packaging\fetch-ffmpeg.ps1
+
       - name: Install NSIS via Chocolatey
         shell: pwsh
         run: |
@@ -155,9 +159,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target\x86_64-pc-windows-msvc\release\AdiLive.exe" "dist\AdiLive.exe"
           $portable = "AdiLive-Portable-$env:TAG.zip"
-          foreach ($name in @("AdiLive.exe", "AdiLive-Setup.exe", $portable)) {
+          foreach ($name in @("AdiLive-Setup.exe", $portable)) {
             $path = Join-Path "dist" $name
             foreach ($algorithm in @("SHA256", "MD5")) {
               $hash = (Get-FileHash $path -Algorithm $algorithm).Hash.ToLowerInvariant()
@@ -208,7 +211,7 @@ jobs:
 
           - **AdiLive-Setup.exe** - installer (per-user, no admin rights needed).
           - **$portable** - portable build, just unzip and run.
-          - **AdiLive.exe** - the standalone executable.
+          - Both packages bundle FFmpeg/ffplay in `runtime/`; no separate FFmpeg install or PATH setup is needed.
 
           Honest status: the TikTok MediaSDK is not connected or
           bundled in this release, so LIVE sessions run locally and do
@@ -252,7 +255,6 @@ jobs:
           prerelease: ${{ contains(steps.meta.outputs.tag, '-alpha') || contains(steps.meta.outputs.tag, '-beta') || contains(steps.meta.outputs.tag, '-rc') || contains(steps.meta.outputs.tag, '-pre') }}
           fail_on_unmatched_files: true
           files: |
-            dist/AdiLive.exe
             dist/AdiLive-Setup.exe
             dist/AdiLive-Portable-*.zip
             dist/*.sha256

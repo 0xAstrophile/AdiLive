@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! AdiLive v1.1.0 — studio LIVE desktop Rust egui/eframe (glow).
+//! AdiLive v1.1.1 — studio LIVE desktop Rust egui/eframe (glow).
 //!
 //! Layout mengikuti struktur aplikasi studio OBS-like: menu bar, bar Dual
 //! Canvas (16:9 + 9:16) + Live Feed kanan, dock Scenes/Sources/Audio
@@ -150,6 +150,7 @@ struct AdiLiveApp {
 
     capture: capture::CaptureManager,
     capture_textures: HashMap<u64, (u64, egui::TextureHandle)>,
+    capture_statuses: HashMap<u64, capture::CaptureStatus>,
     capture_frames: Arc<Mutex<HashMap<u64, (Arc<Vec<u8>>, u32, u32)>>>,
     audio_engine: audio::AudioEngine,
     device_lists: capture::DeviceLists,
@@ -263,6 +264,7 @@ impl AdiLiveApp {
             pad_flash: vec![None; 6],
             capture: capture::CaptureManager::new(),
             capture_textures: HashMap::new(),
+            capture_statuses: HashMap::new(),
             capture_frames: Arc::new(Mutex::new(HashMap::new())),
             audio_engine: audio::AudioEngine::new(),
             device_lists: capture::DeviceLists::default(),
@@ -295,6 +297,7 @@ impl AdiLiveApp {
         if app.state.settings.auto_check_update && app.screenshot_cli.is_none() {
             app.check_update();
         }
+        app.refresh_devices();
         if !app.config_path.exists() {
             app.dirty = true;
             app.save_now();
@@ -510,11 +513,14 @@ impl AdiLiveApp {
             }
         }
         self.capture.sync(&wanted);
+        self.capture_statuses = wanted.iter().filter_map(|(id, _, _, _)| self.capture.status(*id).map(|st| (*id, st))).collect();
         // Perbarui texture + snapshot frame untuk recorder.
         let mut snapshot: HashMap<u64, (Arc<Vec<u8>>, u32, u32)> = HashMap::new();
         for (id, _, _, visible) in &wanted {
             if !visible { continue; }
-            if let Some((generation, frame, w, h, _status)) = self.capture.frame(*id) {
+            if self.capture_statuses.get(id).is_some_and(|st| st.is_error()) {
+                self.capture_textures.remove(id);
+            } else if let Some((generation, frame, w, h, _status)) = self.capture.frame(*id) {
                 snapshot.insert(*id, (Arc::clone(&frame), w, h));
                 let stale = self.capture_textures.get(id).map(|(g, _)| *g != generation).unwrap_or(true);
                 if stale {
@@ -972,12 +978,13 @@ fn play_tone(freq: f32, data_dir: &std::path::Path) -> Result<String, String> {
     let path = data_dir.join("soundboard-tone.wav");
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     std::fs::write(&path, wav).map_err(|e| format!("gagal menulis WAV: {e}"))?;
-    for (player, args) in [
-        ("paplay", vec![]),
-        ("aplay", vec!["-q"]),
-        ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-    ] {
-        let mut cmd = std::process::Command::new(player);
+    let bundled = crate::recording::find_ffplay();
+    let mut players: Vec<(String, Vec<&str>)> = Vec::new();
+    if let Some(path) = bundled { players.push((path.display().to_string(), vec!["-nodisp", "-autoexit", "-loglevel", "quiet"])); }
+    players.push(("paplay".into(), vec![]));
+    players.push(("aplay".into(), vec!["-q"]));
+    for (player, args) in players {
+        let mut cmd = std::process::Command::new(&player);
         cmd.args(&args).arg(&path);
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -985,7 +992,7 @@ fn play_tone(freq: f32, data_dir: &std::path::Path) -> Result<String, String> {
             return Ok(player.to_string());
         }
     }
-    Err("tidak ada player audio sistem (paplay/aplay/ffplay) — nada tidak bunyi".into())
+    Err("ffplay bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap".into())
 }
 
 fn fmt_duration(secs: u64) -> String {
@@ -1586,6 +1593,7 @@ impl AdiLiveApp {
             interactive,
             self.state.selected_source_id,
             &self.capture_textures,
+            &self.capture_statuses,
             CanvasOverlay {
                 live: self.live,
                 viewers: self.viewers,
@@ -1718,6 +1726,7 @@ fn draw_canvas(
     interactive: bool,
     selected: Option<u64>,
     textures: &HashMap<u64, (u64, egui::TextureHandle)>,
+    statuses: &HashMap<u64, capture::CaptureStatus>,
     ov: CanvasOverlay,
 ) -> Option<(u64, Vec2, bool)> {
     let painter = ui.painter_at(canvas);
@@ -1782,7 +1791,11 @@ fn draw_canvas(
             (src.color[2] as f32 * bright).min(255.0) as u8,
             alpha,
         );
-        painter.rect_filled(rect, egui::CornerRadius::same(4), base);
+        let capture_status = statuses.get(&src.id);
+        let fill = if capture::is_capture_kind(src.kind) && !textures.contains_key(&src.id) {
+            Color32::from_rgba_unmultiplied(18, 22, 30, alpha)
+        } else { base };
+        painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
         if let Some((_, tex)) = textures.get(&src.id) {
             painter.image(
                 tex.id(),
@@ -1795,6 +1808,24 @@ fn draw_canvas(
                     alpha,
                 ),
             );
+        } else if capture::is_capture_kind(src.kind) {
+            let msg = capture_status.map(|st| st.label()).unwrap_or_else(|| "Memulai capture…".into());
+            let max_chars = ((rect.width() / 7.0) as usize).clamp(18, 72);
+            let mut lines: Vec<String> = Vec::new();
+            let mut line = String::new();
+            for word in msg.split_whitespace() {
+                if line.chars().count() + word.chars().count() + 1 > max_chars && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    if lines.len() >= 5 { break; }
+                }
+                if !line.is_empty() { line.push(' '); }
+                line.push_str(word);
+            }
+            if lines.len() < 6 && !line.is_empty() { lines.push(line); }
+            let start_y = rect.center().y - (lines.len() as f32 * 16.0) / 2.0;
+            for (i, text) in lines.iter().enumerate() {
+                painter.text(Pos2::new(rect.center().x, start_y + i as f32 * 16.0), Align2::CENTER_CENTER, text, FontId::proportional(12.5), if capture_status.is_some_and(|st| st.is_error()) { AMBER } else { MUTED });
+            }
         } else {
             draw_source_glyph(&painter, rect, src, &ov);
         }
@@ -4082,7 +4113,7 @@ impl AdiLiveApp {
                                 }
                             });
                         }
-                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Capture ffmpeg: kamera DirectShow, layar/game gdigrab, window menurut judul.".into())).size(11.0).color(MUTED));
+                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Capture ffmpeg bawaan: kamera DirectShow, layar/game gdigrab, window menurut judul.".into())).size(11.0).color(MUTED));
                     }
                     _ => {}
                 }
@@ -4541,7 +4572,7 @@ impl AdiLiveApp {
             .default_width(560.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Capture asli via ffmpeg: kamera/capture card DirectShow, layar/game gdigrab desktop, window menurut judul. Klik perangkat untuk menambah source ke scene Preview.").size(12.0).color(MUTED));
+                ui.label(RichText::new("Capture asli via ffmpeg bawaan AdiLive: kamera/capture card DirectShow, layar/game gdigrab desktop, window menurut judul. Klik perangkat untuk menambah source ke scene Preview.").size(12.0).color(MUTED));
                 let scene_id = self.state.preview_scene_id;
                 let mut add: Option<(SourceKind, String, String)> = None;
                 section_title(ui, "Kamera / capture card");
@@ -4586,7 +4617,7 @@ impl AdiLiveApp {
                             }
                         }
                         self.mark_dirty();
-                        self.log(format!("Source {} ditambahkan, capture ffmpeg dimulai.", kind.label()));
+                        self.log(format!("Source {} ditambahkan, capture ffmpeg bawaan dimulai.", kind.label()));
                     }
                 }
                 ui.separator();

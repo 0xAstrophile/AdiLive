@@ -28,12 +28,20 @@ change.
 Transitive dependencies of the crates above keep their own licenses
 (mostly MIT OR Apache-2.0); see `Cargo.lock` for the exact set.
 
-## External tools (not bundled)
+## Bundled runtime tools
 
 | Component | Used for | License |
 | --- | --- | --- |
-| FFmpeg | Canvas recording, if installed by the user | LGPL / GPL (depends on the user's build) |
+| FFmpeg 9.1 essentials (`ffmpeg.exe`, `ffplay.exe`) | DirectShow/gdigrab capture, microphone/audio capture, monitor playback, recording | GPL v3 |
 | curl | GitHub update check (system curl / curl.exe) | curl license (MIT/X11-style) |
 
-AdiLive calls these as separate processes only when present; neither
-is redistributed in the installer or the portable ZIP.
+The Windows Setup and Portable packages bundle FFmpeg and ffplay in
+`runtime/`; users do not need to install FFmpeg or add it to PATH.
+Build: `9.1-essentials_build-www.gyan.dev` from
+https://www.gyan.dev/ffmpeg/builds/ (archive SHA-256
+`b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`).
+Corresponding FFmpeg source:
+https://github.com/FFmpeg/FFmpeg/commit/74e4393595
+The bundled `runtime/FFMPEG-LICENSE.txt` and
+`runtime/FFMPEG-README.txt` are copied from that build. FFmpeg runs as
+a separate process; AdiLive's own code remains MIT-licensed.

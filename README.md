@@ -32,9 +32,9 @@ executable with a statically linked CRT and an embedded icon.
 
 ![AdiLive UI](docs/screenshot-ui.png)
 
-## Honest status — what v1.1.0 does not do yet
+## Honest status — what v1.1.1 does not do yet
 
-Read this before downloading; AdiLive v1.1.0 is a working local studio,
+Read this before downloading; AdiLive v1.1.1 is a working local studio,
 not yet a TikTok streaming client:
 
 - **The TikTok MediaSDK is not connected and is not bundled.** There is
@@ -42,7 +42,9 @@ not yet a TikTok streaming client:
   a *local* LIVE session: Preview/Program, a local simulated Live Feed,
   a local Pause LIVE overlay, a local Goody Bag draw, and a session
   summary. AdiLive does not download the MediaSDK in this version.
-- **Real capture needs ffmpeg on PATH.** Camera/capture-card use
+- **FFmpeg is bundled.** Setup and Portable include `ffmpeg.exe` and
+  `ffplay.exe` in `runtime/`; no separate install or PATH setup is
+  needed. Camera/capture-card use
   DirectShow on Windows (Video4Linux2 on Linux); display/game capture
   uses gdigrab desktop (x11grab on Linux); window capture targets a
   window title. Phone cast is still a layout placeholder, and the
@@ -148,7 +150,7 @@ Download the latest build from
 | File | What it is |
 | --- | --- |
 | `AdiLive-Setup.exe` | Installer (per-user, no admin). Installs to `%LOCALAPPDATA%\Programs\AdiLive`, adds Desktop + Start Menu shortcuts, registers an uninstaller in Settings > Apps. |
-| `AdiLive-Portable-v1.1.0.zip` | Portable build. Unzip anywhere and run `AdiLive\AdiLive.exe`; settings and recordings live in the `data\` folder next to the EXE (the `portable.txt` marker enables this). |
+| `AdiLive-Portable-v1.1.1.zip` | Portable build. Unzip anywhere and run `AdiLive\AdiLive.exe`; settings and recordings live in the `data\` folder next to the EXE (the `portable.txt` marker enables this). |
 | `AdiLive.exe` | The standalone executable (data in `%APPDATA%\AdiLive`). |
 | `*.sha256` / `*.md5` | Checksums for every download above. |
 
@@ -165,7 +167,7 @@ completely clean removal.
 **First run:** pick your UI language and scale in the Welcome modal,
 create a scene, add sources, arrange the dual canvas, check the mixer,
 and try a local LIVE session or an ffmpeg recording. There is no login
-in v1.1.0.
+in v1.1.1.
 
 ## System requirements
 
@@ -173,8 +175,8 @@ in v1.1.0.
   (build from source).
 - A GPU/driver with OpenGL support (any reasonably recent integrated
   GPU is fine for the UI).
-- Optional: [ffmpeg](https://ffmpeg.org/) on your `PATH` for recording
-  (`ffmpeg.exe` next to AdiLive.exe also works on Windows).
+- FFmpeg/ffplay are bundled in `runtime/` for capture, microphone,
+  monitor playback, and recording.
 - Internet only for the optional GitHub update check and the LAN remote
   control; the studio itself works offline.
 
@@ -255,7 +257,7 @@ nothing published). See [docs/RELEASING.md](docs/RELEASING.md).
 ## Privacy and security
 
 - No AdiLive account, no ads, no telemetry, no analytics.
-- No TikTok login and no MediaSDK in v1.1.0; nothing is downloaded at
+- No TikTok login and no MediaSDK in v1.1.1; nothing is downloaded at
   runtime except the optional update check against GitHub Releases.
 - The LAN remote control is token-protected; only use it on networks
   you trust.
@@ -267,12 +269,12 @@ nothing published). See [docs/RELEASING.md](docs/RELEASING.md).
 - **Generic icon / no icon in Explorer** — you are running an old or
   hand-built EXE whose resource section was dropped. Rebuild with
   llvm-rc available and check with `packaging\verify-icon.py`.
-- **Recording fails** — install ffmpeg and make sure it is on your
-  `PATH` (or place `ffmpeg.exe` next to AdiLive.exe); the recording
+- **Recording fails** — reinstall the complete AdiLive Setup/Portable
+  package so `runtime/ffmpeg.exe` is present; the recording
   `.log` file next to the output says what ffmpeg reported.
 - **SmartScreen blocks the installer** — expected for unsigned builds;
   verify the checksum, then More info → Run anyway.
-- **"Start LIVE" does not stream to TikTok** — correct for v1.1.0: LIVE
+- **"Start LIVE" does not stream to TikTok** — correct for v1.1.1: LIVE
   is local only until the MediaSDK integration lands (see
   [Honest status](#honest-status--what-v110-does-not-do-yet)).
 

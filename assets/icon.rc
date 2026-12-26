@@ -25,12 +25,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Adi Abdilah"
             VALUE "FileDescription", "AdiLive - native LIVE studio for Windows"
-            VALUE "FileVersion", "1.1.0"
+            VALUE "FileVersion", "1.1.1"
             VALUE "InternalName", "AdiLive"
             VALUE "LegalCopyright", "Copyright (c) 2026 Adi Abdilah. MIT License."
             VALUE "OriginalFilename", "AdiLive.exe"
             VALUE "ProductName", "AdiLive"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.1.1"
         END
     END
     BLOCK "VarFileInfo"

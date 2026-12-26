@@ -12,6 +12,7 @@ if [ -z "$VERSION" ]; then
   VERSION="$(sed -n '/^\[package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
 fi
 [ -n "$VERSION" ] || { echo "Could not read version from Cargo.toml" >&2; exit 1; }
+[ -f runtime/ffmpeg.exe ] && [ -f runtime/ffplay.exe ] || { echo "Bundled runtime missing. Run packaging/fetch-ffmpeg.sh first." >&2; exit 1; }
 [ -f "$EXE" ] || { echo "AdiLive.exe not found: $EXE" >&2; exit 1; }
 
 STAGE="$(mktemp -d)"

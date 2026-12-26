@@ -6,6 +6,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-26
+
+### Fixed
+- Bundle FFmpeg 9.1 `ffmpeg.exe` and `ffplay.exe` in `runtime/` for
+  both Setup and Portable; users no longer install FFmpeg or edit PATH.
+- Find bundled tools next to AdiLive before PATH, enumerate cameras,
+  microphones, and windows at startup, and parse current DirectShow
+  `(video)` / `(audio)` device listings.
+- Window Capture defaults to the first real non-AdiLive window and
+  capture errors are shown on the canvas instead of a green placeholder.
+
 ## [1.1.0] - 2026-12-26
 
 ### Added
@@ -23,7 +34,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   track, at the configured audio bitrate.
 
 ### Honest limits
-- Capture and audio require ffmpeg on PATH; without it the app still
+- Capture and audio required ffmpeg on PATH in v1.1.0; without it the app still
   runs and reports the missing tool.
 - Windows desktop audio needs a DirectShow source such as Stereo Mix
   or a virtual cable; WASAPI loopback is not claimed.

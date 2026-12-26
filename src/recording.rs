@@ -65,8 +65,7 @@ pub struct Recorder {
 impl Recorder {
     pub fn start(cfg: RecConfig) -> Result<Recorder, String> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
-            "ffmpeg tidak ditemukan di PATH — rekaman video tidak bisa jalan. \
-             Pasang ffmpeg lalu coba lagi."
+            "ffmpeg bawaan AdiLive tidak ditemukan (folder runtime) — pasang ulang AdiLive Setup/Portable lengkap, tidak perlu install ffmpeg sendiri."
                 .to_string()
         })?;
         std::fs::create_dir_all(&cfg.output_dir).map_err(|e| {
@@ -234,31 +233,52 @@ impl Recorder {
     }
 }
 
-pub fn find_ffmpeg() -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(exe);
-            if cand.is_file() {
-                return Some(cand);
-            }
+/// Cari tool FFmpeg yang dibundel bersama AdiLive lebih dulu, baru PATH.
+/// Setup/Portable menaruhnya di `runtime/`; salinan di samping EXE juga sah.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("ADILIVE_FFMPEG_DIR") {
+        if !dir.trim().is_empty() { roots.push(PathBuf::from(dir)); }
+    }
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            roots.push(dir.join("runtime"));
+            roots.push(dir.to_path_buf());
+            roots.push(dir.join("tools").join("ffmpeg").join("bin"));
+            roots.push(dir.join("ffmpeg").join("bin"));
         }
     }
-    // Lokasi umum Windows bila PATH belum segar.
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("runtime"));
+        roots.push(cwd);
+    }
+    for root in roots {
+        let cand = root.join(&exe);
+        if cand.is_file() { return Some(cand); }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&exe);
+            if cand.is_file() { return Some(cand); }
+        }
+    }
     #[cfg(windows)]
     {
-        for cand in [
-            r"C:\ffmpeg\bin\ffmpeg.exe",
-            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
-        ] {
-            let p = PathBuf::from(cand);
-            if p.is_file() {
-                return Some(p);
-            }
+        for cand in [r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"] {
+            let p = PathBuf::from(cand).join(&exe);
+            if p.is_file() { return Some(p); }
         }
     }
     None
 }
+
+pub fn find_ffmpeg() -> Option<PathBuf> { find_tool("ffmpeg") }
+pub fn find_ffplay() -> Option<PathBuf> { find_tool("ffplay") }
 
 fn find_font() -> Option<PathBuf> {
     let candidates: &[&str] = if cfg!(windows) {
