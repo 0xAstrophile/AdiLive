@@ -5411,7 +5411,7 @@ impl AdiLive {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new("Teddy Travolta Live (open source, MIT)").strong().color(TEXT));
-                ui.label(egui::RichText::new(self.tr2("AI character reacts to gifts/chat/follows with voice + overlay. Media videos/music are yours to add in teddy/assets. Overlay: http://localhost:3000 as Browser source.", "Karakter AI bereaksi gift/chat/follow dengan suara + overlay. Video/musik karakter tambahkan sendiri di teddy/assets. Overlay http://localhost:3000 jadi Browser source.")).size(11.5).color(DIM));
+                ui.label(egui::RichText::new(self.tr2("AI character reacts to gifts/chat/follows with voice + overlay. Default character videos + disco music are bundled (teddy/assets) - ready to use. Overlay: http://localhost:3000 as Browser source.", "Karakter AI bereaksi gift/chat/follow dengan suara + overlay. Video karakter + musik disco default sudah dibundel (teddy/assets), langsung pakai. Overlay http://localhost:3000 jadi Browser source.")).size(11.5).color(DIM));
                 ui.label(egui::RichText::new("Username TikTok (tanpa @)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.teddy_username);
                 ui.horizontal(|ui| {
@@ -5443,6 +5443,13 @@ impl AdiLive {
             .env("SIMULATOR", if simulator { "true" } else { "false" })
             .env("TIKTOK_USERNAME", &user)
             .env("TIKTOK_WAIT_FOR_LIVE", "true")
+            .env("OBS_SCENE_DANCE", "danca_loop")
+            .env("OBS_SCENE_CELEBRATION", "comemoracao")
+            .env("OBS_SCENE_TALK", "fala")
+            .env("OBS_SCENE_SHARE", "bar")
+            .env("OBS_SCENE_WELCOME", "boasvindas")
+            .env("OBS_SCENE_MOONWALK", "moonwalk")
+            .env("JINGLE_FILE", "assets/musica/jingle.mp3")
             .spawn() {
             Ok(c) => { self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
             Err(e) => self.teddy_status = format!("Teddy gagal jalan: {e}"),
