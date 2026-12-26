@@ -5738,10 +5738,15 @@ impl AdiLive {
         }
         self.program_scene = self.profile.active_scene;
         self.profile.orientation = Orientation::Portrait;
-        // Adi AI LIVE: native 720x1280@60, auto-adapt on so encoder
-        // drops step the preset down instead of piling up (2823 drops
-        // seen on a real LIVE at heavier settings).
-        self.profile.set_output_preset(model::OutputPreset::P720_60);
+        // Adi AI LIVE: native 720x1280@30 (TikTok portrait). 60 FPS
+        // doubled compose+encode and dropped frames on Adi's PC.
+        self.profile.set_output_preset(model::OutputPreset::P720_30);
+        // Voice reaches the stream via Desktop Audio loopback: never
+        // leave it muted/quiet when Adi AI is prepared (no-sound LIVE).
+        self.profile.desktop_muted = false;
+        if self.profile.desktop_volume < 1.0 {
+            self.profile.desktop_volume = 1.0;
+        }
         self.profile.auto_adapt_enabled = true;
         self.selected_source = self.active_scene().sources.first().map(|s| s.id);
         save_profile(&self.profile);

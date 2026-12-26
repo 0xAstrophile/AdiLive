@@ -26,21 +26,30 @@ export function tampunganSave(prompt, answer) {
   const p = String(prompt || '').trim(), a = String(answer || '').trim();
   if (!p || !a || tampunganPortugues(a) || tampunganPortugues(p)) return tampunganCount();
   const list = load();
-  const i = list.findIndex(x => x.p === p);
-  if (i >= 0) list[i].a = a; else list.push({ p, a, t: Date.now() });
+  // Simpan banyak varian per prompt, jangan timpa: rotasi biar fresh.
+  if (!list.some(x => x.p === p && x.a === a)) list.push({ p, a, t: Date.now() });
   if (list.length > 5000) list.splice(0, list.length - 5000);
   try { fs.mkdirSync(DADOS_DIR, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(list)); } catch {}
   return list.length;
 }
+const terakhirDipakai = new Set();
 export function tampunganFind(prompt) {
   const want = kata(prompt);
   if (!want.size) return null;
-  let best = null, score = 0;
+  const kandidat = [];
   for (const x of load()) {
     const have = kata(x.p);
     let hit = 0; for (const w of want) if (have.has(w)) hit++;
     const s = hit / want.size;
-    if (s > score) { score = s; best = x; }
+    if (s >= 0.5) kandidat.push({ x, s });
   }
-  return score >= 0.5 ? best.a : null;
+  if (!kandidat.length) return null;
+  kandidat.sort((a, b) => b.s - a.s);
+  const top = kandidat.filter(k => k.s >= kandidat[0].s - 0.01).map(k => k.x);
+  // Rotasi: jangan pakai jawaban yang baru dipakai; acak dari varian segar.
+  let segar = top.filter(x => !terakhirDipakai.has(x.a));
+  if (!segar.length) { terakhirDipakai.clear(); segar = top; }
+  const pilih = segar[Math.floor(Math.random() * segar.length)];
+  terakhirDipakai.add(pilih.a);
+  return pilih.a;
 }

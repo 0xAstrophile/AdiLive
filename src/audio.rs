@@ -136,17 +136,16 @@ pub fn drain_mixed(
         (false, desktop_gain, desktop_muted),
     ] {
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+        let max = frames * 2 + (SAMPLE_RATE as usize) * 3 / 10;
+        while ch.ring.len() > max {
+            ch.ring.pop_front();
+        }
         let avail = (ch.ring.len() / 2).min(frames);
         for i in 0..avail * 2 {
             let s = ch.ring.pop_front().unwrap_or(0.0);
             if !muted {
                 out[i] += s * gain;
             }
-        }
-        // drop stale backlog beyond 0.5s to stay in sync
-        let max = (SAMPLE_RATE as usize) / 2 * 2;
-        while ch.ring.len() > max {
-            ch.ring.pop_front();
         }
     }
     for which in 0..5 {
@@ -222,6 +221,14 @@ pub fn drain_tracks(
 ) -> Vec<Vec<f32>> {
     let mut st = state.lock().unwrap();
     let take = |ch: &mut Channel, gain: f32, muted: bool, trim_backlog: bool| -> Vec<f32> {
+        // Live capture: drop stale backlog BEFORE taking so latency
+        // stays <= ~150 ms instead of playing half a second behind.
+        if trim_backlog {
+            let max = frames * 2 + (SAMPLE_RATE as usize) * 3 / 10;
+            while ch.ring.len() > max {
+                ch.ring.pop_front();
+            }
+        }
         let mut out = vec![0f32; frames * 2];
         let avail = (ch.ring.len() / 2).min(frames);
         for i in 0..avail * 2 {
@@ -233,12 +240,6 @@ pub fn drain_tracks(
         // Only live capture channels trim stale backlog to stay in
         // sync. Soundboard/media/TTS are queued content: trimming them
         // chopped pads longer than 0.5s to their last fragment.
-        if trim_backlog {
-            let max = (SAMPLE_RATE as usize) / 2 * 2;
-            while ch.ring.len() > max {
-                ch.ring.pop_front();
-            }
-        }
         out
     };
     let mut mic = take(&mut st.mic, mic_gain, mic_muted, true);
@@ -753,6 +754,24 @@ mod tests {
             heard[1600]
         );
         assert!(heard[frames - 1] > 0.99);
+    }
+
+    #[test]
+    fn live_desktop_backlog_trimmed_to_low_latency() {
+        // 1 s of stale desktop audio queued: drain must skip to the
+        // newest ~150 ms, not play half a second behind.
+        let state = new_shared();
+        let frames = 48000usize;
+        let ramp: Vec<f32> = (0..frames)
+            .flat_map(|i| [i as f32 / frames as f32, 0.0])
+            .collect();
+        {
+            let mut st = state.lock().unwrap();
+            push_samples(&mut st.desktop, &ramp);
+        }
+        let mut pro = crate::extras::ProChain::new(crate::extras::ProAudio::default());
+        let tracks = drain_tracks(&state, 1600, 1.0, false, 1.0, false, &mut pro);
+        assert!(tracks[2][0] > 0.8, "stale audio played: {}", tracks[2][0]);
     }
 
     #[test]

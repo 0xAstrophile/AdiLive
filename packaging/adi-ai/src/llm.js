@@ -101,6 +101,18 @@ const turnos = (pares) => pares.flatMap(([pedido, fala]) => [
   { role: 'assistant', content: fala },
 ]);
 
+// Anti-template (Adi: ngomong fresh terus, jangan terlalu template):
+// riwayat ucapan terakhir dilarang diulang Gemini.
+export const ucapanRecente = [];
+const SUDUT = ['pembuka spontan','reaksi kaget ringan','candaan pendek','sapaan akrab','komentar suasana LIVE','ajakan interaktif','pujian spesifik','celetukan santai'];
+let sudutIdx = Math.floor(Math.random()*SUDUT.length);
+export function catatUcapan(teks){ const s=String(teks||'').trim(); if(!s) return; ucapanRecente.push(s); while(ucapanRecente.length>20) ucapanRecente.shift(); }
+export function konteksFresh(){
+  const sudut = SUDUT[sudutIdx++ % SUDUT.length];
+  const lama = ucapanRecente.slice(-8);
+  return `\nVARIASI WAJIB: pakai sudut ${sudut}, pembuka dan struktur kalimat beda dari sebelumnya, jangan template.` +
+    (lama.length ? ` DILARANG mengulang/mirip kalimat ini: ${lama.map(x=>JSON.stringify(x)).join(' | ')}` : '');
+}
 let llmOk = null; // cache do "está vivo?" para não logar a cada chamada
 
 /**
@@ -159,6 +171,7 @@ export function reiniciarIA() {
   aquecendo = false;
   ultimoDaFila = Promise.resolve();
   papoRecente.length = 0;
+  ucapanRecente.length = 0;
 }
 
 // O corpo do pedido é o MESMO no aquecimento e na live: o Ollama recarrega o modelo quando o
@@ -290,7 +303,8 @@ export function parecePortugues(texto) {
 /**
  * Uma frase no personagem. Retorna o texto (1 linha) ou null em qualquer falha.
  */
-async function ask(instruction, { temperature = 0.8, maxTokens = 60, exemplos = [], ate = undefined } = {}) {
+async function ask(instruction, { temperature = 0.95, maxTokens = 60, exemplos = [], ate = undefined } = {}) {
+  instruction = instruction + konteksFresh();
   const r = await conversar(
     [{ role: 'system', content: PERSONA }, ...turnos(exemplos), { role: 'user', content: instruction }],
     { temperature, maxTokens, ate }
@@ -328,8 +342,23 @@ async function ask(instruction, { temperature = 0.8, maxTokens = 60, exemplos = 
     );
     const text2 = r2 ? cleanLine(r2.texto) : '';
     if (!text2 || validasiPersona(text2) || textoBloqueado(text2)) return null;
+    catatUcapan(text2);
     return text2;
   }
+  if (ucapanRecente.some((lama) => parecidas(lama, text))) {
+    log('llm', 'ucapan mirip riwayat terakhir; minta variasi baru');
+    const r2 = await conversar(
+      [{ role: 'system', content: PERSONA }, { role: 'user', content: instruction },
+       { role: 'assistant', content: text },
+       { role: 'user', content: 'Kalimat itu terlalu mirip ucapan sebelumnya. Buat versi benar-benar beda pembuka, kata, dan sudutnya, tetap jawab isi yang sama, satu kalimat Bahasa Indonesia.' }],
+      { temperature: 1.0, maxTokens, ate }
+    );
+    const text2 = r2 ? cleanLine(r2.texto) : '';
+    if (!text2 || validasiPersona(text2) || textoBloqueado(text2) || ucapanRecente.some((lama) => parecidas(lama, text2))) return null;
+    catatUcapan(text2);
+    return text2;
+  }
+  catatUcapan(text);
   return text;
 }
 

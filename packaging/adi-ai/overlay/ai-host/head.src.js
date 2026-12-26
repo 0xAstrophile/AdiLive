@@ -101,7 +101,7 @@ async function initHologram() {
   const scene = new THREE.Scene();
   const cam = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
   cam.position.set(0, 0, 5.5); // centred on the head, no vertical offset
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'low-power' });
   renderer.setPixelRatio(1); // overlay capture is 720x1280; keep it light
   node.appendChild(renderer.domElement);
   const resize = () => {
@@ -274,8 +274,11 @@ async function initHologram() {
   ready = true;
   document.title = 'loaded';
   let frames = 0, at = performance.now(), last = at;
+  let lastRender = 0;
   const loop = now => {
     requestAnimationFrame(loop);
+    if (now - lastRender < 33) return; // 30 FPS cap: stream is 30, lighter
+    lastRender = now;
     const t = now / 1000, dt = Math.min(0.05, (now - last) / 1000); last = now;
     holoColor.lerp(holoTarget, 1 - Math.exp(-dt * 3.2));
     paint();

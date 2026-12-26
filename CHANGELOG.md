@@ -4,6 +4,28 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.14]
+
+No more laggy, delayed, silent LIVE.
+
+- Prepare Adi AI now sets 720x1280 at 30 FPS (TikTok portrait)
+  instead of 60, halving compose and encode load that dropped
+  frames on the live PC.
+- The Adi AI overlay Browser Source now uses JPEG screencast at
+  30 FPS instead of a full PNG frame every paint; the overlay
+  stage is opaque, so transparency was pure overhead.
+- Hologram rendering is capped at 30 FPS with antialiasing off,
+  matching the stream rate.
+- Prepare Adi AI automatically unmutes Desktop Audio and raises
+  it to full level, so the Adi AI voice actually reaches the
+  stream through the loopback channel.
+- Speech stays fresh, not templated: Gemini gets the last spoken
+  lines as a do-not-repeat list with rotating angles, near-duplicate
+  replies are regenerated, and the local answer store keeps and
+  rotates multiple variants instead of repeating one template.
+- Live audio backlog is trimmed before mixing, keeping mic and
+  desktop latency at roughly 150 ms instead of half a second.
+
 ## [1.4.13]
 
 Adi AI overlay no longer stays black.

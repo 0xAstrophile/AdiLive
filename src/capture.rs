@@ -263,9 +263,11 @@ pub fn start_provider_cfg(
                     url,
                     width: if ai_host { 720 } else { 1280 },
                     height: if ai_host { 1280 } else { 720 },
-                    fps_cap: if ai_host { 60 } else { 30 },
-                    jpeg_quality: if ai_host { 88 } else { 80 },
-                    transparent: true,
+                    fps_cap: 30,
+                    jpeg_quality: 80,
+                    // Adi AI overlay is opaque (black stage): JPEG
+                    // screencast, not PNG-per-frame (that lagged LIVE).
+                    transparent: !ai_host,
                     ..Default::default()
                 };
                 crate::browser::set_browser_audio_sink(audio_state.clone());
