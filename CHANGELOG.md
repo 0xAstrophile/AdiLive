@@ -4,6 +4,29 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.6]
+
+AI Host voice fix and Micin-style stage.
+
+- Fixed the silent AI Host: SSML `<break>` elements inserted after
+  commas and periods made the Edge TTS service close the stream
+  with zero audio bytes and no `turn.end`, so Ardi
+  (id-ID-ArdiNeural, rate +10%) never sounded for punctuated
+  phrases. Synthesis now sends plain text, accepts a complete MP3
+  buffer even if `turn.end` is missing, retries up to five times,
+  and honours `HTTPS_PROXY` via a CONNECT tunnel. No fallback
+  voice: Ardi only, exactly as before. Verified with a real
+  synthesis of a punctuated Indonesian phrase (5.6 s MP3).
+- AI Host stage restyled like the reference: big hologram head in
+  the centre with orbit ring and collar, gift goal bar on top,
+  gift effect menu on the right (Neon Pink & Pulse, Cyber Blue,
+  Solar Flare + dance, Void Plasma + lightning, 3D Crown), host
+  name with SPEAKING indicator and waveform.
+- Comment box flow: the viewer's comment or gift appears in the
+  bottom box first, the host reads it, then the same box becomes
+  the host narration with word-by-word highlighting. Gift effects
+  trigger by gift name and coin tier.
+
 ## [1.4.5]
 
 Security and repository hardening release.

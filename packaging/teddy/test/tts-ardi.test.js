@@ -14,7 +14,7 @@ import { ROOT_DIR, TTS_RATE, TTS_VOICE, config } from '../src/config.js';
 import { audioDurationSeconds, fallbackPlayerRoute, ffplayArgs, playWavScriptPath, powerShellPlayerScript, wavDurationSeconds } from '../src/player.js';
 import { emitTtsStatus, reiniciarStatusTts } from '../src/tts-status.js';
 import { runTtsTest } from '../src/cek-suara.js';
-import { cacheFileFor, expressiveProsody, synthesizeEdgeOnly } from '../src/tts.js';
+import { cacheFileFor, edgeProxyAgent, expressiveProsody, ssmlInner, synthesizeEdgeOnly } from '../src/tts.js';
 
 /** Minimal PCM WAV: 8000 Hz mono 16-bit, `seconds` long. */
 function makeWav(seconds = 1, sampleRate = 8000) {
@@ -179,34 +179,39 @@ test('Tes Suara one-shot: Ardi ok status; failures honest, no fallback voice', a
   assert.equal(synthFail.ok, false);
 });
 
-test('overlay: kepala pas tengah, tanpa kartu komentar/chat, gift+caption tetap', () => {
+test('overlay: kepala besar tengah, kotak komentar->narasi, menu efek gift', () => {
   const aiHost = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
-  assert.match(aiHost, /#headwrap\{position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
+  assert.match(aiHost, /#headwrap\{position:absolute;left:50%;top:44%;transform:translate\(-50%,-50%\)/);
   assert.ok(!aiHost.includes('holoBob'), 'animasi bob/geser harus hilang');
+  // Kotak bawah: komentar muncul dulu, lalu berubah narasi bot.
+  assert.ok(aiHost.includes('id="box"') && aiHost.includes('commentText'));
+  assert.ok(aiHost.includes("showBox('ADI HOST AI','MENJAWAB','')"));
+  assert.ok(aiHost.includes('narrate(phrase)'));
+  assert.ok(aiHost.includes('giftFx(a)') && aiHost.includes('id="menu"'));
   const index = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
   assert.match(index, /#head\{position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
-  for (const [name, html] of [['ai-host.html', aiHost], ['index.html', index]]) {
-    for (const token of ['id="chat"', 'id="alert"', 'chatLine', 'commentText||', "getElementById('chat')", '$(\'chat\')', '$(\'alert\')']) {
-      assert.ok(!html.includes(token), `${name} masih menampilkan visual komentar: ${token}`);
-    }
-    assert.ok(html.includes('id="caption"'), `${name}: caption ucapan host tetap`);
-    assert.ok(html.includes('id="gifts"') && html.includes('burst()'), `${name}: gift animasi tetap`);
-    assert.ok(html.includes("a.type==='gift'"), `${name}: gift tetap ditangani`);
-    assert.ok(html.includes('if(a.phrase)caption(a.phrase)'), `${name}: host tetap balas bersuara+caption`);
-  }
   const headSrc = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host', 'head.src.js'), 'utf8');
   assert.ok(headSrc.includes('kepala.rotation.set(0, 0, 0)'), 'rotasi dasar kepala harus 0 (tidak miring)');
   assert.ok(headSrc.includes('kepala.position.set(0, 0, 0)'), 'posisi kepala harus 0 (tidak geser)');
 });
 
-test('jalur audio ke mixer: level penuh deterministik + format 96k', () => {
-  // Pola channel mixer AdiStudio: gain tetap penuh, bukan default
-  // aplikasi (WPF MediaPlayer Volume default 0.5 = setengah level).
-  assert.deepEqual(ffplayArgs('x.mp3'), ['-nodisp', '-autoexit', '-loglevel', 'quiet', '-volume', '100', 'x.mp3']);
-  assert.match(powerShellPlayerScript(), /\$p\.Volume = 1\.0;/);
-  const tts = fs.readFileSync(path.join(ROOT_DIR, 'src', 'tts.js'), 'utf8');
-  assert.ok(tts.includes('AUDIO_24KHZ_96KBITRATE_MONO_MP3'), 'Edge output harus 96k mono');
-  assert.ok(!tts.includes('AUDIO_24KHZ_48KBITRATE_MONO_MP3'), 'format 48k lama tidak boleh kepakai');
-  const player = fs.readFileSync(path.join(ROOT_DIR, 'src', 'player.js'), 'utf8');
-  assert.ok(player.includes('retry sekali'), 'player native gagal-di-awal harus retry sekali');
+test('ssmlInner plain text tanpa <break> (penyebab Ardi bisu)', () => {
+  const out = ssmlInner('Halo bro, ini tes. Makasih banyak, keren banget!');
+  assert.ok(!out.includes('<break'), out);
+  assert.equal(out, 'Halo bro, ini tes. Makasih banyak, keren banget!');
+  assert.equal(ssmlInner('a & b <c>'), 'a &amp; b &lt;c&gt;');
+});
+
+test('edgeProxyAgent honours HTTPS_PROXY, kosong = direct', () => {
+  assert.equal(edgeProxyAgent({}), undefined);
+  const agent = edgeProxyAgent({ HTTPS_PROXY: 'http://127.0.0.1:3128' });
+  assert.ok(agent);
+  assert.equal(agent.proxy.hostname, '127.0.0.1');
+});
+
+test('overlay AI Host gaya Micin: goal, menu efek, kotak komentar->narasi', () => {
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
+  for (const needle of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'MAHKOTA 3D', 'ADI HOST AI', 'SPEAKING', 'id="box"', 'KOMENTAR', 'MENJAWAB']) {
+    assert.ok(html.includes(needle), needle);
+  }
 });

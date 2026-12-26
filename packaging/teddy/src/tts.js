@@ -10,6 +10,9 @@
 // dengan voice lain. Frase generik cadangan yang sudah ter-cache
 // tetap Ardi +10% (kunci cache di bawah), jadi boleh dipakai.
 import { spawn } from 'node:child_process';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -139,18 +142,22 @@ function escapeXml(text) {
 export function expressiveProsody(_text) {
   return { rate: TTS_RATE };
 }
-// SSML inner text with natural pauses: commas breathe, sentence ends rest.
+// SSML inner text: PLAIN escaped text only. Do NOT insert <break>
+// elements: proven 26/12/2026 against the live Edge service that a
+// single <break time="220ms"/> makes the server close the stream
+// after turn.start/response with 0 audio bytes and no turn.end
+// ("Stream closed before the synthesis completed"), while the same
+// phrase as plain text synthesizes fine every time. That was why
+// Ardi was silent on Adi's PC for any phrase with a comma/period.
+// Natural pauses come from the punctuation itself.
 export function ssmlInner(text) {
-  return escapeXml(text)
-    .replace(/,\s*/g, ',<break time="220ms"/> ')
-    .replace(/\.\.\.\s*/g, '...<break time="420ms"/> ')
-    .replace(/([.!?])\s+/g, '$1<break time="340ms"/> ');
+  return escapeXml(String(text).replace(/\s+/g, ' ').trim());
 }
 
 export function cacheFileFor(text) {
   // Prefix versi + voice/rate di hash: cache lama (voice lain,
   // prosodi persona, WAV SAPI) tidak pernah kepakai lagi.
-  const hash = createHash('sha1').update(`ardi10-v3|${TTS_VOICE}|${TTS_RATE}|${text}`).digest('hex');
+  const hash = createHash('sha1').update(`ardi10-v4|${TTS_VOICE}|${TTS_RATE}|${text}`).digest('hex');
   return path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
 }
 
@@ -358,8 +365,8 @@ async function synthBuffer(text) {
 // horas de lentidão (medido em 24/12/2026: 4 de cada 5 pedidos com o Antonio). Insistir costuma
 // resolver; sem isso, o agradecimento saía com a fala de reserva, sem o nome da pessoa. O
 // limite de tempo existe para a fila não esperar demais por uma fala só.
-const TENTATIVAS_VOZ = 3;
-const LIMITE_PARA_INSISTIR_MS = 7000;
+const TENTATIVAS_VOZ = 5;
+const LIMITE_PARA_INSISTIR_MS = 20000;
 
 async function synthBufferComRepeticao(text) {
   const inicio = Date.now();
@@ -370,12 +377,60 @@ async function synthBufferComRepeticao(text) {
     } catch (e) {
       if (tentativa >= TENTATIVAS_VOZ || Date.now() - inicio > LIMITE_PARA_INSISTIR_MS) throw e;
       log('tts', `o serviço de voz falhou (${e.message.split(' (')[0]}); tentativa ${tentativa + 1} de ${TENTATIVAS_VOZ}`);
+      await new Promise((r) => setTimeout(r, 400 * tentativa));
     }
   }
 }
 
+// HTTPS CONNECT proxy agent: honours HTTPS_PROXY/http_proxy env so
+// the voice also works behind a proxy (and is testable on the build
+// server, whose egress proxy otherwise breaks the wss TLS handshake).
+export class ConnectProxyAgent extends https.Agent {
+  constructor(proxyUrl) {
+    super({ keepAlive: false });
+    this.proxy = new URL(proxyUrl);
+  }
+  createConnection(options, cb) {
+    const host = options.host || options.hostname;
+    const port = options.port || 443;
+    const socket = net.connect(Number(this.proxy.port || 80), this.proxy.hostname, () => {
+      const auth = this.proxy.username
+        ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(this.proxy.username)}:${decodeURIComponent(this.proxy.password)}`).toString('base64')}\r\n`
+        : '';
+      socket.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}Proxy-Connection: keep-alive\r\n\r\n`);
+    });
+    let buf = Buffer.alloc(0);
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      socket.removeListener('data', onData);
+      const head = buf.subarray(0, idx).toString();
+      if (!/^HTTP\/1\.[01] 200/.test(head)) {
+        cb(new Error(`proxy CONNECT gagal: ${head.split('\r\n')[0]}`));
+        socket.destroy();
+        return;
+      }
+      const rest = buf.subarray(idx + 4);
+      const secure = tls.connect({ socket, servername: host }, () => {
+        if (rest.length) secure.unshift(rest);
+        cb(null, secure);
+      });
+      secure.on('error', cb);
+    };
+    socket.on('data', onData);
+    socket.on('error', cb);
+  }
+}
+
+export function edgeProxyAgent(env = process.env) {
+  const url = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
+  if (!url) return undefined;
+  try { return new ConnectProxyAgent(url); } catch { return undefined; }
+}
+
 async function synthBufferRede(text, prazoMs) {
-  const tts = new MsEdgeTTS();
+  const tts = new MsEdgeTTS({ agent: edgeProxyAgent() });
   let timer;
   try {
     const trabalho = (async () => {
@@ -386,7 +441,19 @@ async function synthBufferRede(text, prazoMs) {
       // (chant/persona) tidak bisa menggeser voice/rate Ardi +10%.
       const { audioStream } = tts.toStream(ssmlInner(text), { rate: TTS_RATE });
       const chunks = [];
-      for await (const chunk of audioStream) chunks.push(chunk);
+      try {
+        for await (const chunk of audioStream) chunks.push(chunk);
+      } catch (e) {
+        // Server sometimes closes after sending the full audio but
+        // without turn.end; a substantial MP3 buffer is playable and
+        // must not be thrown away (that silenced the host).
+        const partial = Buffer.concat(chunks);
+        if (/no turn\.end/.test(e.message) && partial.length >= 6000) {
+          log('tts', `turn.end hilang tapi audio utuh ${partial.length} byte diterima`);
+          return partial;
+        }
+        throw e;
+      }
       return Buffer.concat(chunks);
     })();
     trabalho.catch(() => {}); // se o timeout vencer, o erro tardio não vira rejeição solta
@@ -446,7 +513,7 @@ const CHANT_NOTES = [{ text: 'á!' }, { text: 'á!' }, { text: 'á!' }];
  * Gera cada trecho separada no Edge TTS e emenda com ffmpeg. Cache por nome.
  */
 export function synthesizeChant(nome) {
-  const hash = createHash('sha1').update(`chant-ardi10-v3|${TTS_VOICE}|${TTS_RATE}|${nome}`).digest('hex');
+  const hash = createHash('sha1').update(`chant-ardi10-v4|${TTS_VOICE}|${TTS_RATE}|${nome}`).digest('hex');
   const file = path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
   return umaPorVez(file, () => synthesizeChantAgora(nome, hash, file));
 }
