@@ -4,6 +4,29 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.10]
+
+Indonesian narration and Micin-style overlay polish.
+
+- Fixed Portuguese narration ("Bem-vindo...", "Um brinde..."): the
+  Gemini persona, few-shot examples, event prompts, idle topics,
+  and moderation prompt were still Portuguese templates, so Gemini
+  answered in Portuguese. All prompts and examples are now
+  Indonesian with an explicit Indonesian-only rule.
+- Portuguese output is detected and discarded before it can be
+  spoken or shown; the Indonesian fixed phrase is used instead.
+- The local answer store purges old Portuguese entries on load and
+  refuses to save new ones.
+- Reserve TTS phrases, flash challenges, and simulator comments
+  are Indonesian; challenge triggers are now ADI and JOGET.
+- Overlay matched closer to the reference: gift goal bar, right
+  gift-effect menu with short two-line labels, orbit
+  rings, collar with center panel, host name, speaking label, and
+  orange waveform, and a LISTENING/SPEAKING status that changes
+  text and color like the reference. Narration stays Indonesian.
+  The hologram head is unchanged. Fixed the
+  duplicated goal label ("Target pengikut baru: 1/5 1/5").
+
 ## [1.4.9]
 
 Gemini high-demand fallback.

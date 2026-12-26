@@ -45,7 +45,7 @@ function checarAmbiente() {
 async function checarVoz() {
   let arquivo;
   try {
-    arquivo = await sintetizarTemporario('Boa noite, pista!');
+    arquivo = await sintetizarTemporario('Selamat malam, teman-teman!');
     const via = `Edge TTS (${config.ttsVoice} rate ${config.ttsRate})`;
     return [fs.statSync(arquivo).size > 1000 ? ok(`voz funcionando via ${via}`) : erro('a voz devolveu um áudio vazio')];
   } catch (e) {
@@ -67,7 +67,7 @@ export async function checarIA() {
   // Duas tentativas, porque uma resposta isolada pode ser descartada (sem fim, com lacuna).
   for (let tentativa = 1; tentativa <= 2; tentativa++) {
     const t0 = Date.now();
-    const resposta = await respondToComment({ user: 'Ana', text: 'manda um salve pra galera!' });
+    const resposta = await respondToComment({ user: 'Ana', text: 'salam buat teman-teman semua!' });
     const tempoMs = Date.now() - t0;
     if (!resposta) continue;
     const texto = `IA respondendo ao chat em ${(tempoMs / 1000).toFixed(1)}s (${config.llm.model}, ${carga}s para carregar)`;

@@ -1,10 +1,10 @@
 // Desafio-relâmpago: o primeiro comentário que for o gatilho vence.
 
 export const DESAFIOS = [
-  { trigger: '🌹', anuncio: 'Desafio-relâmpago! O primeiro que mandar só o emoji de rosa no chat ganha um salve especial do Teddy!' },
-  { trigger: 'TRAVOLTA', anuncio: 'Desafio-relâmpago! O primeiro que escrever só a palavra TRAVOLTA no chat ganha um salve especial!' },
-  { trigger: '🕺', anuncio: 'Desafio! Manda só o emoji do dançarino no chat. O primeiro leva um salve do Teddy!' },
-  { trigger: 'TEDDY', anuncio: 'Desafio! O primeiro que mandar só a palavra TEDDY no chat ganha um salve especial!' },
+  { trigger: '🌹', anuncio: 'Tantangan kilat! Yang pertama kirim emoji mawar saja di chat dapat salam spesial dari Adi AI!' },
+  { trigger: 'ADI', anuncio: 'Tantangan kilat! Yang pertama tulis kata ADI saja di chat dapat salam spesial!' },
+  { trigger: '🕺', anuncio: 'Tantangan! Kirim emoji orang joget saja di chat. Yang pertama dapat salam dari Adi AI!' },
+  { trigger: 'JOGET', anuncio: 'Tantangan! Yang pertama kirim kata JOGET saja di chat dapat salam spesial!' },
 ];
 
 /**

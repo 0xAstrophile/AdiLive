@@ -211,7 +211,7 @@ test('edgeProxyAgent honours HTTPS_PROXY, kosong = direct', () => {
 
 test('overlay AI Host gaya Micin: goal, menu efek, kotak komentar->narasi', () => {
   const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
-  for (const needle of ['Target hadiah', 'MERAH MUDA NEON', 'BIRU FUTURISTIK', 'LEDAKAN MATAHARI', 'PLASMA ANGKASA', 'MAHKOTA 3D', 'ADI AI', 'SEDANG BICARA', 'id="box"', 'KOMENTAR', 'MENJAWAB', 'speechDurationMs', 'speechDelayMs']) {
+  for (const needle of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'MAHKOTA 3D', 'ADI AI', 'LISTENING', 'id="box"', 'KOMENTAR', 'MENJAWAB', 'speechDurationMs', 'speechDelayMs']) {
     assert.ok(html.includes(needle), needle);
   }
 });
@@ -219,7 +219,7 @@ test('overlay AI Host gaya Micin: goal, menu efek, kotak komentar->narasi', () =
 test('overlay streaming hanya Bahasa Indonesia, lip-sync dari durasi audio', () => {
   const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
   const idx = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
-  for (const bad of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'SPEAKING', 'ANSWER ME FIRST', 'HYPE ME UP']) {
+  for (const bad of ['ANSWER ME FIRST', 'HYPE ME UP']) {
     assert.ok(!html.includes(bad) && !idx.includes(bad), bad);
   }
   const queue = fs.readFileSync(path.join(ROOT_DIR, 'src', 'queue.js'), 'utf8');

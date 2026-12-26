@@ -83,18 +83,18 @@ export const disjuntorTts = {
 // Falas genéricas (sem nome) geradas quando a voz está funcionando e guardadas no cache.
 // Se o Edge TTS cair no meio da live, o anúncio usa uma delas em vez de sair mudo.
 export const FRASES_RESERVA = {
-  gift: ['Valeu pelo presente, você é demais!', 'Obrigado pelo presente, a pista agradece!'],
-  follow: ['Valeu por seguir o canal!'],
-  share: ['Valeu por compartilhar a live! Esse brinde é seu!'],
-  likes: ['Chuva de likes! Bora de moonwalk!'],
-  join: ['Bem-vindo à pista!'],
-  meta: ['Batemos a meta! Valeu, pista!'],
-  milestone: ['A pista tá cheia! Valeu, galera!'],
-  challenge_win: ['Temos um campeão! Parabéns!'],
-  idle: ['Comenta aí, a pista tá esperando!'],
-  retorno: ['Olha quem voltou pra pista! Que bom te ver de novo!'],
-  coletiva: ['Sejam bem-vindos à pista!'],
-  memoria: ['Combinado!'],
+  gift: ['Makasih hadiahnya, kamu luar biasa!', 'Makasih banyak hadiahnya, LIVE ini makin meriah!'],
+  follow: ['Makasih sudah follow!'],
+  share: ['Makasih sudah membagikan LIVE ini!'],
+  likes: ['Hujan like! Ayo moonwalk!'],
+  join: ['Selamat datang di LIVE Adi AI!'],
+  meta: ['Target tercapai! Makasih semuanya!'],
+  milestone: ['LIVE makin ramai! Makasih teman-teman!'],
+  challenge_win: ['Kita punya juara! Selamat ya!'],
+  idle: ['Komentar dong, Adi AI lagi menunggu!'],
+  retorno: ['Lihat siapa yang kembali! Senang ketemu lagi!'],
+  coletiva: ['Selamat datang semuanya di LIVE Adi AI!'],
+  memoria: ['Siap, dicatat!'],
 };
 
 /**

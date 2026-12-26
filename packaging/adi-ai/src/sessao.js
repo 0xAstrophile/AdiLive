@@ -91,8 +91,8 @@ export class SessaoLive {
     if (!this.metaAtiva) return null;
     const label =
       this.cfg.meta.type === 'coins'
-        ? `Target koin LIVE: ${this.metaAtual}/${this.metaAlvo}`
-        : `Target pengikut baru: ${this.metaAtual}/${this.metaAlvo}`;
+        ? 'Gift goal'
+        : 'New followers goal';
     return { type: 'meta_progress', current: this.metaAtual, target: this.metaAlvo, label };
   }
 

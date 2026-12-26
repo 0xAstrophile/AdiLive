@@ -26,41 +26,41 @@ const SIM_GIFTS_SMALL = [
 
 const SIM_GIFTS_BIG = [
   { name: 'Disco Ball', coins: 100 },
-  { name: 'Coroa', coins: 199 },
-  { name: 'Galáxia', coins: 1000 },
-  { name: 'Leão', coins: 500 },
-  { name: 'Foguete', coins: 1500 },
-  { name: 'Carro Esportivo', coins: 2000 },
+  { name: 'Mahkota', coins: 199 },
+  { name: 'Galaksi', coins: 1000 },
+  { name: 'Singa', coins: 500 },
+  { name: 'Roket', coins: 1500 },
+  { name: 'Mobil Sport', coins: 2000 },
 ];
 
 export const SIM_COMMENTS = [
-  'manda um salve pra zona leste!',
-  'esse urso dança demais kkkk',
-  'boa noite Teddy!',
-  'qual a música que tá tocando?',
-  'o Teddy é brabo no disco',
-  'manda um oi pra minha mãe!',
-  'tô viciado nessa live',
-  'faz o moonwalk de novo!',
-  'de onde você é Teddy?',
-  'esse terno branco é icônico 🤍',
-  'primeira vez aqui, amei!',
-  'bom dia do interior de SP',
-  'manda um alô pro pessoal de Portugal',
-  'qual seu filme favorito?',
-  'esse bar tem caipirinha? 😂',
-  'já virei fã desse urso',
-  'toca um funknejo aí',
-  'que horas acaba a live?',
+  'salam buat teman-teman di Jakarta!',
+  'host ini jogetnya keren banget',
+  'selamat malam Adi AI!',
+  'lagu apa yang lagi diputar?',
+  'Adi AI memang juara joget',
+  'salam buat ibuku dong',
+  'aku betah nonton LIVE ini',
+  'joget moonwalk lagi dong!',
+  'Adi AI asalnya dari mana?',
+  'hologramnya keren banget',
+  'baru pertama kali ke sini, seru!',
+  'selamat pagi dari Jawa Barat',
+  'salam buat penonton di Indonesia',
+  'film favoritmu apa?',
+  'di sini bisa pesan kopi nggak?',
+  'aku sudah jadi penggemar Adi AI',
+  'putar lagu dangdut dong',
+  'LIVE-nya selesai jam berapa?',
   '🌹',
-  'TRAVOLTA',
-  'TEDDY é o melhor!!! 🕺',
+  'ADI',
+  'JOGET',
 ];
 
-// Seguidores novos: na live real quem já seguiu não segue de novo, então cada follow do
+// Pengikut baru: novos: na live real quem já seguiu não segue de novo, então cada follow do
 // simulador é de uma pessoa diferente. Prefixo + sufixo = 144 nomes, todos fictícios.
-const NOME_INICIO = ['Disco', 'Groove', 'Neon', 'Funky', 'Vinil', 'Globo', 'Baile', 'Passinho', 'Brilho', 'Swing', 'Pista', 'Boogie'];
-const NOME_FIM = ['Dourado', 'Prateado', 'Retro', 'Estelar', 'Noturno', 'Espelhado', 'Giratorio', 'Cintilante', 'Veloz', 'Elegante', 'Radiante', 'Animado'];
+const NOME_INICIO = ['Disco', 'Neon', 'Bintang', 'Bulan', 'Senja', 'Pelangi', 'Kilau', 'Ritme', 'Joget', 'Cahaya', 'Langit', 'Sinar'];
+const NOME_FIM = ['Emas', 'Perak', 'Retro', 'Malam', 'Pagi', 'Keren', 'Cepat', 'Elegan', 'Ceria', 'Hebat', 'Manis', 'Gembira'];
 
 /** Nome do n-ésimo seguidor novo (0, 1, 2...): nunca repete; depois de 144 ganha um número. */
 export function nomeDeSeguidor(n) {
@@ -232,7 +232,7 @@ export function iniciarSimulador({ emitir, atualizarEspectadores, espectadoresAt
         const chegando = embaralhar(SIM_NAMES).slice(0, rand(5, 8));
         log('tiktok', `(simulador) rajada — ${chegando.length} entradas + um presentão`);
         for (const nome of chegando) emitir('join', pessoa(nome));
-        presente(pick(SIM_NAMES), { name: 'Coroa', coins: 199 });
+        presente(pick(SIM_NAMES), { name: 'Mahkota', coins: 199 });
         return rand(10, 16) * 1000;
       }
       case 'calmo': {
