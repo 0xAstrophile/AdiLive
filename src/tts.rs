@@ -48,8 +48,8 @@ fn teddy_engine_dir() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().unwrap_or_default();
     let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     [
-        base.join("teddy"),
-        std::path::PathBuf::from("packaging/teddy"),
+        base.join("adi-ai"),
+        std::path::PathBuf::from("packaging/adi-ai"),
     ]
     .into_iter()
     .find(|d| d.join("src/cek-suara.js").exists())

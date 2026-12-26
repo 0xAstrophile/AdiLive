@@ -5,9 +5,10 @@
 import { config, log } from './config.js';
 import { prepararComentario, textoBloqueado } from './moderation.js';
 import { sortear } from './sorteio.js';
+import { tampunganSave, tampunganFind, tampunganCount } from './tampungan.js';
 
 export const PERSONAS = {
-  teddy: 'Teddy Travolta, beruang disco ceria',
+  teddy: 'Adi AI, host hologram disco ceria',
   penyayang: 'host AI penyayang, hangat, perhatian, memanggil penonton sayang dengan sopan',
   sarjana: 'host AI sarjana, pintar, menjelaskan singkat dan jelas seperti dosen ramah',
   peramal: 'host AI peramal playful, membaca aura dan ramalan ringan untuk hiburan, bukan kepastian',
@@ -131,6 +132,9 @@ async function pedir(mensagens, opcoes, prazoMs) {
     const data = await res.json();
     return { texto: data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('') || '', cortado: data.candidates?.[0]?.finishReason==='MAX_TOKENS', pensou:false };
   }
+  if (!config.llm.localEnabled) {
+    throw new Error('Gemini API key belum diisi dan AI lokal mati (default). Isi Gemini API key di Manage Broadcast.');
+  }
   const res = await fetch(`${config.llm.host}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -153,7 +157,8 @@ function iaRespondeu() {
   iaPausadaAte = 0; // respondeu: a pausa de uma falha anterior não vale mais
   if (llmOk === true) return;
   llmOk = true;
-  log('llm', `IA ativa (${config.llm.model})`);
+  log('llm', config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel})` : `AI lokal aktif (${config.llm.model})`);
+  if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: !!config.llm.geminiKey, model: config.llm.geminiKey ? config.llm.geminiModel : config.llm.model, message: config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel}) - prioritas utama, tampungan lokal ${tampunganCount()} jawaban.` : `AI lokal aktif (${config.llm.model}) - dinyalakan manual.` }));
 }
 
 function iaFalhou(motivo) {
@@ -193,9 +198,17 @@ async function conversar(mensagens, opcoes) {
     }
     if (tipo === 'fala') inuteisSeguidas.fala = 0; // a moderação só zera depois de conferir o formato
     iaRespondeu();
+    const lastUser = [...mensagens].reverse().find(m => m.role === 'user')?.content || '';
+    if (config.llm.geminiKey) tampunganSave(lastUser, cleanLine(r.texto));
     return r;
   } catch (e) {
     iaFalhou(e.message);
+    const lastUser = [...mensagens].reverse().find(m => m.role === 'user')?.content || '';
+    const cached = tampunganFind(lastUser);
+    if (cached) {
+      log('llm', `pakai tampungan lokal (${tampunganCount()} jawaban tersimpan)`);
+      return { texto: cached, cortado: false, pensou: false };
+    }
     return null;
   }
 }
@@ -243,7 +256,7 @@ function ateOFimDaFrase(texto) {
  */
 export async function warmup() {
   if (!config.llm.enabled) return false;
-  log('llm', `aquecendo o modelo ${config.llm.model}...`);
+  log('llm', config.llm.geminiKey ? `mengecek Gemini ${config.llm.geminiModel}...` : `aquecendo o modelo ${config.llm.model}...`);
   aquecendo = true;
   try {
     const r = await pedir(

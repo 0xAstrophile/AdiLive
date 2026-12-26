@@ -1,4 +1,4 @@
-// Frases do Teddy e montagem do anúncio de cada evento (texto, card e durações-base).
+// Frases do Adi AI e montagem do anúncio de cada evento (texto, card e durações-base).
 // Puro: não toca áudio, não chama a IA. A fila (queue.js) troca a frase pela da IA quando houver.
 import { config, log } from './config.js';
 import { controleIA, iaDisponivel } from './llm.js';
@@ -17,7 +17,7 @@ const SHORT_PHRASES = [
 
 const BIG_PHRASES = [
   'Wah! {nome} kirim {presente}! Kamu legenda lantai dansa!',
-  'Gila, {nome}! Dapat {presente}! Teddy sampai heboh!',
+  'Gila, {nome}! Dapat {presente}! Adi AI sampai heboh!',
   'Tahan lantai dansanya! {nome} kirim {presente}! Kamu raksasa!',
   'Apa ini, {nome}! {presente}! Bersinar lebih dari bola disko!',
 ];
@@ -25,13 +25,13 @@ const BIG_PHRASES = [
 const FOLLOW_PHRASES = [
   'Selamat datang di lantai dansa, {nome}!',
   'Makasih sudah follow, {nome}!',
-  '{nome} masuk tim Teddy!',
+  '{nome} masuk tim Adi AI!',
 ];
 
 const LIKES_PHRASES = [
   'Hujan like dari {nome}! Ayo moonwalk!',
   'Hujan hati nih, {nome}! Lihat moonwalk ini!',
-  '{nome} kirim like! Tahan langkah Teddy!',
+  '{nome} kirim like! Tahan langkah Adi AI!',
 ];
 
 const SHARE_PHRASES = [
@@ -49,18 +49,18 @@ const WELCOME_PHRASES = [
 
 // Frases de engajamento no ocioso (fallback da IA): puxam interação do chat.
 // `se`: a frase promete algo, então só vale com o recurso ligado. Elas saem justamente quando
-// a IA está fora, e o Teddy dizia "eu respondo na hora" para depois ignorar o chat.
+// a IA está fora, e o Adi AI dizia "eu respondo na hora" para depois ignorar o chat.
 const IDLE_PHRASES = [
   { texto: 'Kalian nonton dari mana? Komentar dong!' },
   { texto: 'Siapa yang menikmati pestanya? Kasih like dong!' },
-  { texto: 'Ayo ramaikan lantai dansa! Kirim mawar buat Teddy!' },
+  { texto: 'Ayo ramaikan lantai dansa! Kirim mawar buat Adi AI!' },
   { texto: 'Ajak teman-teman ke sini! Share live-nya, malam ini pesta!' },
   { texto: 'Kirim halo di chat, langsung aku balas!', se: respondeChat },
   { texto: 'Komentar sesuatu, nanti aku ngobrol sama kamu!', se: respondeChat },
   { texto: 'Mau lihat moonwalk? Rajin-rajin kasih like!', se: () => config.thankLikes },
 ];
 
-/** O Teddy está respondendo comentários agora? (a fala e o banner do overlay só prometem se sim) */
+/** O Adi AI está respondendo comentários agora? (a fala e o banner do overlay só prometem se sim) */
 export function respondeChat() {
   return config.llm.comments && iaDisponivel() && !controleIA.chatSuspenso;
 }
@@ -68,14 +68,14 @@ export function respondeChat() {
 const MILESTONE_PHRASES = [
   'Hore! Kita sudah {total} orang! Ayo ramaikan!',
   '{total} orang di pesta! Bola diskonya makin bersinar!',
-  'Lihat ini: {total} orang! Teddy terharu!',
+  'Lihat ini: {total} orang! Adi AI terharu!',
   'Lantai dansanya makin penuh! Sudah {total} orang!',
   '{total} orang di pesta! Malam ini nggak ada yang diam!',
 ];
 
 // Boas-vindas coletivas (diretor automático): para quem chegou em rajada, sem nomes.
 const COLETIVA_PHRASES = [
-  'Banyak teman baru datang! Selamat datang di pesta Teddy! Komentar kalian nonton dari mana!',
+  'Banyak teman baru datang! Selamat datang di pesta Adi AI! Komentar kalian nonton dari mana!',
   'Lantai dansanya penuh! Selamat datang buat yang baru datang! Kirim halo di chat!',
   'Lihat banyak yang datang! Selamat datang di pesta! Siapa yang baru di sini? Komentar dong!',
 ];
@@ -83,12 +83,12 @@ const COLETIVA_PHRASES = [
 // Memória de espectadores. Nomes e títulos neutros de gênero ("noite" é que concorda).
 const RETORNO_PHRASES = [
   'Lihat siapa yang kembali: {nome}! Ini malam ke-{noite} di sini!',
-  '{nome} kembali ke pesta! Ini malam ke-{noite} bareng Teddy!',
+  '{nome} kembali ke pesta! Ini malam ke-{noite} bareng Adi AI!',
   'Hei, {nome}, kamu kembali! Ini sudah malam ke-{noite}!',
 ];
 const MEMORIA_PHRASES = {
   aderiu: 'Dicatat, {nome}! Live berikutnya aku ingat kamu. Berubah pikiran? Kirim !lupa.',
-  ja_aderido: 'Sudah dicatat, {nome}! Teddy nggak lupa yang dansa bareng dia.',
+  ja_aderido: 'Sudah dicatat, {nome}! Adi AI nggak lupa yang dansa bareng dia.',
   esqueceu: 'Beres, {nome}! Semua kuhapus, bersih lagi.',
 };
 const ORDINAIS = ['', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'];
@@ -133,6 +133,11 @@ export function nomeDoPresente(raw) {
  * Monta o anúncio (frase + metadados de exibição) para um evento.
  */
 export function buildAnnouncement(event) {
+  const a = buildAnnouncementInner(event);
+  if (a && event.avatar) a.avatar = event.avatar;
+  return a;
+}
+function buildAnnouncementInner(event) {
   const nome = sanitizeName(event.user);
 
   if (event.type === 'gift') {
@@ -220,7 +225,7 @@ export function buildAnnouncement(event) {
       trigger: event.trigger,
       phrase: event.anuncio,
       celebrationSeconds: 0,
-      talkSeconds: 4, // cena "fala": Teddy anunciando o desafio
+      talkSeconds: 4, // cena "fala": Adi AI anunciando o desafio
       overlaySeconds: event.windowSec || 60, // card fica na tela enquanto o desafio vale
     };
   }
@@ -254,7 +259,7 @@ export function buildAnnouncement(event) {
       phrase: pick(IDLE_PHRASES, (f) => !f.se || f.se()).texto, // pode ser trocada pela IA em #process
       celebrationSeconds: 0,
       talkSeconds: 3, // cena "fala" (urso puxando papo)
-      overlaySeconds: 0, // sem card; é só o Teddy falando
+      overlaySeconds: 0, // sem card; é só o Adi AI falando
     };
   }
 

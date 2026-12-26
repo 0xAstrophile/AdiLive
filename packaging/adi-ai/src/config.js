@@ -198,6 +198,8 @@ export const config = {
   // ===== IA local (Ollama) =====
   llm: {
     enabled: bool(process.env.LLM_ENABLED, false) || !!process.env.GEMINI_API_KEY,
+    // Lokal (Ollama) mati secara default; hanya bila Adi menyalakan manual.
+    localEnabled: bool(process.env.LLM_LOCAL_ENABLED, false),
     geminiKey: process.env.GEMINI_API_KEY || '',
     geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
     persona: process.env.AI_PERSONA || 'teddy',

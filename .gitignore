@@ -7,8 +7,8 @@ packaging/scrcpy/*.exe
 packaging/scrcpy/*.dll
 packaging/scrcpy/scrcpy-server
 packaging/scrcpy/*.png
-packaging/teddy/node_modules/
-packaging/teddy/node.exe
-packaging/teddy/.env
+packaging/adi-ai/node_modules/
+packaging/adi-ai/node.exe
+packaging/adi-ai/.env
 __pycache__/
-packaging/teddy/test/bukti/
+packaging/adi-ai/test/bukti/

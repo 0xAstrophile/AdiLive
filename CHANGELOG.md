@@ -4,6 +4,38 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.7]
+
+Copy-paste fixed everywhere.
+
+- Root cause: eframe was built with default features off and the
+  "clipboard" feature missing, so Ctrl+V / Ctrl+C / Ctrl+X and the
+  right-click Paste menu did nothing in every text field, including
+  the Gemini API key field in Manage Broadcast. The clipboard
+  feature (arboard) is now enabled.
+- Explicit "Tempel" (Paste) buttons next to the Gemini API key,
+  stream key, and YouTube key fields.
+- App hotkeys no longer fire while typing in a text field, so
+  Ctrl+V/C/X/A always reach the field.
+- Gift menu icons are bundled inline SVG (rose, headset heart,
+  doughnut, galaxy bolt, crown) instead of emoji, so no tofu boxes
+  on systems without a color emoji font. Crown, gift burst, and
+  sparks are SVG/CSS shapes too; the overlay contains no emoji.
+- Viewer comment/gift/follow box shows the viewer's real TikTok
+  profile photo (avatar URL from the live event), with a clean
+  no-photo fallback when the URL is missing or fails to load.
+- The host is now named Adi AI everywhere visible: overlay brand,
+  spoken phrases, UI buttons, scene name, and the bundled engine
+  folder (packaging/adi-ai, installed as adi-ai). Upstream
+  attribution stays in LICENSE and THIRD_PARTY_NOTICES.
+- Gemini is the top priority with a clear indicator in Manage
+  Broadcast (green "Gemini AKTIF" when a key is set), a "Tes Gemini"
+  button that reports the model and a real response or the exact
+  error, and local AI (Ollama) off by default, only when Adi turns
+  it on manually. Gemini answers are saved to a local reservoir
+  (tampungan, count shown in the status); the more it holds, the
+  more Adi AI can answer from it when Gemini fails.
+
 ## [1.4.6]
 
 AI Host voice fix and Micin-style stage.

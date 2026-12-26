@@ -14,6 +14,20 @@ import { config } from './config.js';
 const faixa = (n, min, max) => (Number.isFinite(n) && n >= min ? Math.min(Math.floor(n), max) : min);
 
 /** Nome de exibição de quem gerou o evento. */
+/** Foto profil asli penonton dari event TikTok (atau null). */
+export function avatarDe(user) {
+  const cands = [
+    user?.avatarThumb?.urlList, user?.avatarMedium?.urlList, user?.avatarLarge?.urlList,
+    user?.avatar_thumb?.url_list, user?.profilePictureUrls, user?.profile_picture_urls,
+    user?.avatarUrl, user?.avatar_url, user?.profilePictureUrl,
+  ];
+  for (const c of cands) {
+    const v = Array.isArray(c) ? c[0] : c;
+    if (typeof v === 'string' && /^https?:\/\//.test(v)) return v;
+  }
+  return null;
+}
+
 export function nomeDe(user) {
   return user?.nickname || user?.displayId || user?.uniqueId || 'amigo';
 }
@@ -124,6 +138,7 @@ export function normalizarPresente(data) {
   const valor = valorConhecido ? faixa(bruto, 1, 1000000) : 0;
   return {
     user: nomeDe(data.user),
+    avatar: avatarDe(data.user),
     id: idDe(data.user),
     idNum: idNumericoDe(data.user),
     giftName: g.name || g.giftName || data.giftName || 'presente',
@@ -137,6 +152,7 @@ export function normalizarPresente(data) {
 export function normalizarComentario(data) {
   return {
     user: nomeDe(data.user),
+    avatar: avatarDe(data.user),
     id: idDe(data.user),
     idNum: idNumericoDe(data.user),
     text: String(data.content ?? data.comment ?? ''),
@@ -153,10 +169,12 @@ export function normalizarEspectadores(data) {
 
 /** Lote de likes -> { user, id, count }. */
 export function normalizarLikes(data) {
-  return { user: nomeDe(data.user), id: idDe(data.user), count: faixa(Number(data.count ?? data.likeCount), 1, 100000) };
+  return { user: nomeDe(data.user),
+    avatar: avatarDe(data.user), id: idDe(data.user), count: faixa(Number(data.count ?? data.likeCount), 1, 100000) };
 }
 
 /** Follow, share e entrada na sala -> { user, id, idNum }. */
 export function normalizarPessoa(data) {
-  return { user: nomeDe(data.user), id: idDe(data.user), idNum: idNumericoDe(data.user) };
+  return { user: nomeDe(data.user),
+    avatar: avatarDe(data.user), id: idDe(data.user), idNum: idNumericoDe(data.user) };
 }

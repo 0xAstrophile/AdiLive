@@ -10,7 +10,7 @@ Windows and Linux.
   `%APPDATA%\AdiLive`. The SDK is not bundled, downloaded, or connected
   by AdiLive and must never be redistributed from this repo.
 - **Media stays in git, no Git LFS.** The character videos/music in
-  `packaging/teddy/assets` (about 4.3 MB total, largest file about
+  `packaging/adi-ai/assets` (about 4.3 MB total, largest file about
   1.1 MB) are bundled by the installer and a source checkout must work
   offline, so they are plain repo files — not LFS pointers and not
   release-only assets. LFS would add a clone/CI dependency and a
@@ -41,7 +41,7 @@ Before pushing, run what CI runs (`.github/workflows/ci.yml`):
 cargo fmt --check
 cargo clippy --locked --all-targets
 cargo test --locked
-cd packaging/teddy && npm ci && npm test
+cd packaging/adi-ai && npm ci && npm test
 ```
 
 ## Pull requests

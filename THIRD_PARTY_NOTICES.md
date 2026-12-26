@@ -140,17 +140,17 @@ Unlicense / Unicode). No GPL code is included.
   code is MIT, but no explicit license (MIT/CC/other) for this model itself
   was found, so it must not be assumed free for commercial redistribution.
   Bundled optimized/compressed (meshopt) in
-  `teddy/overlay/ai-host/facecap.glb`; see `LICENSE-facecap.txt` there.
+  `adi-ai/overlay/ai-host/facecap.glb`; see `LICENSE-facecap.txt` there.
   Before any commercial release, get permission from the model author or
   replace it with a clearly licensed head. (The earlier Microsoft
   Rocketbox wireframe head was removed in v1.4.3 and is no longer bundled.)
 - **Three.js** — MIT. Bundled in
-  `teddy/overlay/ai-host/head.bundle.js`; license in
-  `teddy/overlay/ai-host/LICENSE-three.txt`.
+  `adi-ai/overlay/ai-host/head.bundle.js`; license in
+  `adi-ai/overlay/ai-host/LICENSE-three.txt`.
 
 - **TalkingHead** (met4citizen) — MIT. AI Host avatar runtime and
   Indonesian lip-sync module (`lipsync-id`), bundled offline in
-  `teddy/overlay/ai-host/`. License: `LICENSE-talkinghead.txt`.
+  `adi-ai/overlay/ai-host/`. License: `LICENSE-talkinghead.txt`.
 - **Visage avatar** (Ready Player Me) — MIT. AI Host avatar model
   `avatar.glb` (optimized/compressed from the Visage female avatar).
   License: `LICENSE-visage.txt`. The earlier Rocketbox wireframe head

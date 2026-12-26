@@ -72,9 +72,9 @@ verify the published SHA-256 checksum before running the installer.
   offline.
 - Camera/microphone as needed for your scenes.
 
-## The AI Host engine (`packaging/teddy`)
+## The AI Host engine (`packaging/adi-ai`)
 
-`packaging/teddy` contains the internal AI Host engine: a Node.js
+`packaging/adi-ai` contains the internal AI Host engine: a Node.js
 service (based on the MIT-licensed Teddy Travolta Live) that AdiLive
 starts and stops for you. You do not need to run it by hand.
 
@@ -127,10 +127,10 @@ cargo test --locked
 
 ### AI Host engine tests
 
-Node.js 22+ is required (`engines` in `packaging/teddy/package.json`):
+Node.js 22+ is required (`engines` in `packaging/adi-ai/package.json`):
 
 ```bash
-cd packaging/teddy
+cd packaging/adi-ai
 npm ci
 npm test
 ```
@@ -141,7 +141,7 @@ every push and pull request.
 
 ## Repository media
 
-The character videos/music in `packaging/teddy/assets` (about 4.3 MB
+The character videos/music in `packaging/adi-ai/assets` (about 4.3 MB
 total; the largest file is about 1.1 MB) are kept as plain files in
 git, deliberately **not** Git LFS and not release-only assets: the
 installer bundles them, a source checkout must build and run offline,
@@ -169,4 +169,4 @@ See `CONTRIBUTING.md`.
 
 MIT. See `LICENSE`. Bundled third-party components keep their own
 licenses — see `THIRD_PARTY_NOTICES.md` and
-`packaging/teddy/THIRD_PARTY_NOTICES.md`.
+`packaging/adi-ai/THIRD_PARTY_NOTICES.md`.

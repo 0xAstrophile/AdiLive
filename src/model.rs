@@ -484,18 +484,18 @@ pub struct Scene {
     pub sources: Vec<Source>,
 }
 
-/// One-click AI Host scene: hologram host overlay full canvas.
+/// One-click Adi AI scene: hologram host overlay full canvas.
 pub fn ai_host_scene(next_id: &mut u64) -> Scene {
     let mut overlay = Source::new(*next_id, SourceKind::Browser, *next_id as usize);
     *next_id += 1;
-    overlay.name = "AI Host".into();
+    overlay.name = "Adi AI".into();
     overlay.x = 0.0;
     overlay.y = 0.0;
     overlay.w = 1.0;
     overlay.h = 1.0;
     overlay.media_path = "http://localhost:3000/ai-host.html".into();
     Scene {
-        name: "AI Host".into(),
+        name: "Adi AI".into(),
         sources: vec![overlay],
     }
 }

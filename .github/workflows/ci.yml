@@ -2,7 +2,7 @@
 #
 # Runs on every push and pull request:
 #   - Rust: cargo fmt --check, cargo clippy, cargo test --locked
-#   - AI Host engine (packaging/teddy): npm ci + npm test
+#   - AI Host engine (packaging/adi-ai): npm ci + npm test
 #
 # Clippy intentionally does NOT use `-D warnings` yet: the existing
 # codebase has not been verified warning-free, so warnings are
@@ -72,12 +72,12 @@ jobs:
         run: cargo test --locked
 
   teddy:
-    name: AI Host engine (packaging/teddy npm test)
+    name: AI Host engine (packaging/adi-ai npm test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
-        working-directory: packaging/teddy
+        working-directory: packaging/adi-ai
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -87,7 +87,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packaging/teddy/package-lock.json
+          cache-dependency-path: packaging/adi-ai/package-lock.json
 
       - name: Install dependencies from the lockfile
         run: npm ci

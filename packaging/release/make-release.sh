@@ -20,7 +20,7 @@ cp "$EXE" "$OUT/AdiLive/"
 [ -f "$VST" ] && cp "$VST" "$OUT/AdiLive/"
 [ -f "$VCAM" ] && cp "$VCAM" "$OUT/AdiLive/"
 cp -r packaging/scrcpy "$OUT/AdiLive/scrcpy"
-cp -r packaging/teddy "$OUT/AdiLive/teddy"
+cp -r packaging/adi-ai "$OUT/AdiLive/adi-ai"
 cp LICENSE THIRD_PARTY_NOTICES.md README.md "$OUT/AdiLive/"
 cp packaging/windows/adilive.ico "$OUT/AdiLive/" 2>/dev/null || true
 cat > "$OUT/PROVENANCE.md" <<EOF

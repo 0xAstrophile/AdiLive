@@ -185,7 +185,7 @@ test('overlay: kepala besar tengah, kotak komentar->narasi, menu efek gift', () 
   assert.ok(!aiHost.includes('holoBob'), 'animasi bob/geser harus hilang');
   // Kotak bawah: komentar muncul dulu, lalu berubah narasi bot.
   assert.ok(aiHost.includes('id="box"') && aiHost.includes('commentText'));
-  assert.ok(aiHost.includes("showBox('ADI HOST AI','MENJAWAB','')"));
+  assert.ok(aiHost.includes("showBox('ADI AI','MENJAWAB','')"));
   assert.ok(aiHost.includes('narrate(phrase)'));
   assert.ok(aiHost.includes('giftFx(a)') && aiHost.includes('id="menu"'));
   const index = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
@@ -211,7 +211,7 @@ test('edgeProxyAgent honours HTTPS_PROXY, kosong = direct', () => {
 
 test('overlay AI Host gaya Micin: goal, menu efek, kotak komentar->narasi', () => {
   const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
-  for (const needle of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'MAHKOTA 3D', 'ADI HOST AI', 'SPEAKING', 'id="box"', 'KOMENTAR', 'MENJAWAB']) {
+  for (const needle of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'MAHKOTA 3D', 'ADI AI', 'SPEAKING', 'id="box"', 'KOMENTAR', 'MENJAWAB']) {
     assert.ok(html.includes(needle), needle);
   }
 });

@@ -54,7 +54,7 @@ an issue, advisory, or chat.
 - The TikTok MediaSDK is proprietary TikTok/ByteDance software. It is
   **not bundled**, downloaded, or connected by AdiLive, and is not part
   of this repository.
-- The AI Host engine in `packaging/teddy` serves its overlay on
+- The AI Host engine in `packaging/adi-ai` serves its overlay on
   `127.0.0.1` by default; keep it that way unless you understand the
   token settings documented in its README.
 - AdiLive is unofficial and not affiliated with TikTok or ByteDance.
@@ -64,4 +64,4 @@ an issue, advisory, or chat.
 
 AdiLive is MIT-licensed (see `LICENSE`). Bundled third-party
 components keep their own licenses; see `THIRD_PARTY_NOTICES.md` and
-`packaging/teddy/THIRD_PARTY_NOTICES.md`.
+`packaging/adi-ai/THIRD_PARTY_NOTICES.md`.
