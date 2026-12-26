@@ -15,14 +15,16 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #headwrap.joget{animation:joget .5s ease-in-out 6}
 @keyframes joget{0%,100%{transform:translate(-50%,-50%) rotate(0)}25%{transform:translate(-52%,-52%) rotate(-3deg)}75%{transform:translate(-48%,-52%) rotate(3deg)}}
 #orbit{position:absolute;left:50%;top:24%;width:96%;aspect-ratio:2.6;transform:translateX(-50%);border:3px solid rgba(56,189,248,.0);border-top-color:rgba(56,189,248,.75);border-radius:50%;z-index:1;filter:drop-shadow(0 0 12px rgba(56,189,248,.8))}
-#collar{position:absolute;left:50%;top:68%;transform:translateX(-50%);width:58%;height:7%;z-index:3;background:linear-gradient(180deg,#123a5c,#0a1e33);clip-path:polygon(6% 0,94% 0,100% 78%,88% 100%,12% 100%,0 78%);border-top:3px solid #f97316;display:flex;align-items:center;justify-content:center;gap:14px}
+#orbit2{position:absolute;left:50%;top:21.5%;width:104%;aspect-ratio:2.9;transform:translateX(-50%);border:2px solid transparent;border-top-color:rgba(56,189,248,.45);border-radius:50%;z-index:1}
+.tick{position:absolute;width:3px;height:16px;background:#f97316;z-index:1;box-shadow:0 0 8px #f97316}
+#collar{position:absolute;left:50%;top:66.8%;transform:translateX(-50%);width:74%;height:9%;z-index:3;background:linear-gradient(180deg,#123a5c,#0a1e33);clip-path:polygon(6% 0,94% 0,100% 78%,88% 100%,12% 100%,0 78%);border-top:3px solid #f97316;display:flex;align-items:center;justify-content:center;gap:14px}
 #collar i{width:22px;height:22px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffd9a0,#f97316 70%);box-shadow:0 0 18px #f97316}
 #crown{position:absolute;left:50%;top:13.5%;transform:translateX(-50%) scale(0);font-size:96px;z-index:6;filter:drop-shadow(0 0 24px gold);transition:transform .45s cubic-bezier(.34,1.56,.64,1)}
 #crown.on{transform:translateX(-50%) scale(1)}
 /* Menu efek gift kanan */
-#menu{position:absolute;right:3%;top:30%;width:27%;z-index:5;display:flex;flex-direction:column;gap:20px;text-align:right}
-#menu .item{display:flex;align-items:center;justify-content:flex-end;gap:10px;font-size:19px;font-weight:800;font-style:italic;letter-spacing:.02em;color:#e5e7eb;text-shadow:0 2px 10px #000;padding:8px 10px;border-radius:14px;border:1px solid transparent;transition:all .35s}
-#menu .item .ic{font-size:40px;font-style:normal;filter:drop-shadow(0 4px 10px rgba(0,0,0,.7))}
+#menu{position:absolute;right:3%;top:30%;width:27%;z-index:5;display:flex;flex-direction:column;gap:27px;text-align:left}
+#menu .item{display:flex;align-items:center;justify-content:flex-start;gap:10px;font-size:17px;font-weight:800;font-style:italic;letter-spacing:.02em;color:#e5e7eb;text-shadow:0 2px 10px #000;padding:8px 10px;border-radius:14px;border:1px solid transparent;transition:all .35s}
+#menu .item .ic{font-size:34px;font-style:normal;filter:drop-shadow(0 4px 10px rgba(0,0,0,.7))}
 #menu .item.on{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.35);transform:scale(1.07)}
 #menu .item[data-fx="pink"].on{box-shadow:0 0 26px rgba(236,72,153,.85)}
 #menu .item[data-fx="blue"].on{box-shadow:0 0 26px rgba(56,189,248,.85)}
@@ -31,7 +33,7 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #menu .item[data-fx="crown"].on{box-shadow:0 0 30px rgba(250,204,21,.95)}
 /* Nama host + speaking + waveform */
 #brand{position:absolute;left:0;right:0;top:75.5%;text-align:center;z-index:5}
-#brand .name{font-size:54px;font-weight:900;letter-spacing:.04em;text-shadow:0 4px 24px #000}
+#brand .name{font-size:48px;font-weight:900;letter-spacing:.04em;text-shadow:0 4px 24px #000}
 #brand .speaking{margin-top:4px;font-size:21px;font-weight:800;letter-spacing:.55em;color:#fb923c;opacity:.35;transition:opacity .3s}
 #brand .speaking.on{opacity:1}
 #wave{display:flex;align-items:center;justify-content:center;gap:4px;height:34px;margin-top:6px}
@@ -39,11 +41,11 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #wave.on i{animation:wv .7s ease-in-out infinite alternate}
 @keyframes wv{from{height:6px}to{height:32px}}
 /* Kotak komentar -> narasi */
-#box{position:absolute;left:4%;right:4%;bottom:2.2%;z-index:6;background:rgba(8,10,16,.82);border:1px solid rgba(249,115,22,.55);border-radius:18px;padding:18px 24px;min-height:104px;backdrop-filter:blur(6px);box-shadow:0 18px 44px rgba(0,0,0,.65);opacity:0;transform:translateY(16px);transition:all .4s cubic-bezier(.22,1,.36,1)}
+#box{position:absolute;left:4%;right:4%;bottom:2.2%;z-index:6;background:rgba(8,10,16,.82);border:1px solid rgba(249,115,22,.55);border-radius:18px;padding:14px 22px;min-height:92px;backdrop-filter:blur(6px);box-shadow:0 18px 44px rgba(0,0,0,.65);opacity:0;transform:translateY(16px);transition:all .4s cubic-bezier(.22,1,.36,1)}
 #box.on{opacity:1;transform:none}
 #box .who{font-size:21px;font-weight:900;color:#38bdf8;margin-bottom:5px}
 #box .who .tag{color:#fb923c;font-size:17px;letter-spacing:.14em;margin-left:10px}
-#box .txt{font-size:29px;font-weight:700;line-height:1.32}
+#box .txt{font-size:25px;font-weight:700;line-height:1.32}
 #box .txt .dim{opacity:.38}
 #burst{position:absolute;left:8%;top:26%;font-size:120px;opacity:0;z-index:7}
 #burst.pop{animation:pop 1.6s ease-out}
@@ -57,20 +59,21 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 @keyframes pulse{50%{filter:drop-shadow(0 0 46px rgba(236,72,153,.95))}}
 </style></head><body><div id="stage">
 <div id="goal"><div class="lbl" id="goallbl">Gift goal 0/1000</div><div class="bar"><div class="fill" id="goalfill"></div><div class="pct" id="goalpct">0%</div></div></div>
-<div id="orbit"></div><div id="crown">👑</div>
+<div id="orbit"></div><div id="orbit2"></div><div id="crown">👑</div>
 <div id="headwrap"></div><div id="collar"><i></i><i></i><i></i></div>
 <div id="menu">
- <div class="item" data-fx="pink"><span>NEON PINK &amp; PULSE</span><span class="ic">🌹</span></div>
- <div class="item" data-fx="blue"><span>CYBER BLUE + KACAMATA &amp; HEADSET</span><span class="ic">🫰</span></div>
- <div class="item" data-fx="flare"><span>SOLAR FLARE + JOGET</span><span class="ic">🍩</span></div>
- <div class="item" data-fx="void"><span>VOID PLASMA + PETIR</span><span class="ic">🌌</span></div>
- <div class="item" data-fx="crown"><span>MAHKOTA 3D + SEMUA!</span><span class="ic">🦅</span></div>
+ <div class="item" data-fx="pink"><span class="ic">🌹</span><span>NEON PINK &amp; PULSE</span></div>
+ <div class="item" data-fx="blue"><span class="ic">🫰</span><span>CYBER BLUE + KACAMATA &amp; HEADSET</span></div>
+ <div class="item" data-fx="flare"><span class="ic">🍩</span><span>SOLAR FLARE + JOGET</span></div>
+ <div class="item" data-fx="void"><span class="ic">🌌</span><span>VOID PLASMA + PETIR</span></div>
+ <div class="item" data-fx="crown"><span class="ic">🦅</span><span>MAHKOTA 3D + SEMUA!</span></div>
 </div>
 <div id="brand"><div class="name">ADI HOST AI</div><div class="speaking" id="speaking">— SPEAKING —</div><div id="wave"></div></div>
 <div id="box"><div class="who" id="boxwho"></div><div class="txt" id="boxtxt"></div></div>
 <div id="burst">🎁</div><div id="flash"></div></div>
 <script>
 const $=id=>document.getElementById(id);
+for(let i=0;i<9;i++){const t=document.createElement('div');t.className='tick';const a=Math.PI*(0.12+0.76*i/8);t.style.left=(50+47*Math.cos(a))+'%';t.style.top=(24-6.5*Math.sin(a))+'%';t.style.transform='rotate('+((a*180/Math.PI)-90)+'deg)';$('stage').appendChild(t)}
 const wave=$('wave');for(let i=0;i<36;i++){const b=document.createElement('i');b.style.animationDelay=(i*47%700)+'ms';wave.appendChild(b)}
 let boxTimer=null,capTimer=null;
 function setSpeaking(on){$('speaking').classList.toggle('on',on);wave.classList.toggle('on',on)}
@@ -139,6 +142,7 @@ const token=new URLSearchParams(location.search).get('token');
 function connect(){const ws=new WebSocket('ws://'+location.host+'/'+(token?'?token='+encodeURIComponent(token):''));
  ws.onmessage=e=>{try{show(JSON.parse(e.data))}catch(_){}};ws.onclose=()=>setTimeout(connect,2000);ws.onerror=()=>ws.close()}
 if(location.host)connect();
+setTimeout(()=>window.__hue&&window.__hue(205),800);
 if(new URLSearchParams(location.search).has('demo')){
  goal({current:175,target:1000,label:'Gift goal'});
  setTimeout(()=>show({type:'comment',nome:'favyourhero',commentText:'Bang, host-nya bisa joget nggak?',phrase:'Bisa dong, favyourhero! Kirim donat, aku langsung joget buat kamu!'}),700);
