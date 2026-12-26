@@ -120,8 +120,46 @@ function escapeXml(text) {
     .replace(/'/g, '&apos;');
 }
 
+// Expressive Indonesian prosody: per-persona pitch/rate/volume plus
+// emotion from punctuation, so the host sounds alive, not flat robot.
+const PERSONA_PROSODY = {
+  penyayang: { pitch: '+6Hz', rate: '-6%', volume: '+4%' },
+  sarjana: { pitch: '-4Hz', rate: '-8%', volume: '+0%' },
+  peramal: { pitch: '-8Hz', rate: '-14%', volume: '-2%' },
+  komedian: { pitch: '+14Hz', rate: '+10%', volume: '+8%' },
+  motivator: { pitch: '+8Hz', rate: '+4%', volume: '+12%' },
+  disco: { pitch: '+16Hz', rate: '+12%', volume: '+10%' },
+  teddy: { pitch: '+10Hz', rate: '+6%', volume: '+6%' },
+};
+export function expressiveProsody(text) {
+  const base = { ...(PERSONA_PROSODY[config.llm?.persona] || PERSONA_PROSODY.penyayang) };
+  const t = String(text || '');
+  const exclaim = (t.match(/!/g) || []).length;
+  const question = (t.match(/\?/g) || []).length;
+  if (exclaim >= 2 || /makasih|terima kasih|wow|keren|mantap|hebat/i.test(t)) {
+    base.pitch = `+${parseInt(base.pitch) + 12}Hz`;
+    base.rate = `+${Math.max(0, parseInt(base.rate) + 8)}%`;
+    base.volume = '+14%';
+  } else if (question >= 1) {
+    base.pitch = `+${parseInt(base.pitch) + 8}Hz`;
+    base.rate = `${parseInt(base.rate) - 4}%`;
+  } else if (/maaf|sedih|sayang sekali|pelan/i.test(t)) {
+    base.pitch = `${parseInt(base.pitch) - 8}Hz`;
+    base.rate = '-16%';
+    base.volume = '-4%';
+  }
+  return base;
+}
+// SSML inner text with natural pauses: commas breathe, sentence ends rest.
+export function ssmlInner(text) {
+  return escapeXml(text)
+    .replace(/,\s*/g, ',<break time="220ms"/> ')
+    .replace(/\.\.\.\s*/g, '...<break time="420ms"/> ')
+    .replace(/([.!?])\s+/g, '$1<break time="340ms"/> ');
+}
+
 export function cacheFileFor(text) {
-  const hash = createHash('sha1').update(`${config.ttsVoice}|${text}`).digest('hex');
+  const hash = createHash('sha1').update(`${config.ttsVoice}|${config.llm?.persona}|${JSON.stringify(expressiveProsody(text))}|${text}`).digest('hex');
   return path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
 }
 
@@ -169,7 +207,7 @@ async function synthesizeAgora(text) {
   }
 
   log('tts', `gerando: "${text}" (${config.ttsVoice})`);
-  const buffer = await synthBuffer(text);
+  const buffer = await synthBuffer(text, expressiveProsody(text));
   const tmp = `${file}.tmp`;
   await fs.writeFile(tmp, buffer);
   await fs.rename(tmp, file);
@@ -190,7 +228,7 @@ export function ehVozTemporaria(file) {
 export async function sintetizarTemporario(text) {
   await fs.mkdir(vozTemporariaDir(), { recursive: true });
   log('tts', 'gerando fala pessoal (sem cache; texto fora do log)');
-  const buffer = await synthBuffer(text);
+  const buffer = await synthBuffer(text, expressiveProsody(text));
   const file = path.join(vozTemporariaDir(), `${randomBytes(12).toString('hex')}.mp3`);
   await fs.writeFile(file, buffer);
   return file;
@@ -315,7 +353,7 @@ async function synthBufferRede(text, prosody, prazoMs) {
   try {
     const trabalho = (async () => {
       await tts.setMetadata(config.ttsVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-      const { audioStream } = tts.toStream(escapeXml(text), prosody);
+      const { audioStream } = tts.toStream(ssmlInner(text), prosody);
       const chunks = [];
       for await (const chunk of audioStream) chunks.push(chunk);
       return Buffer.concat(chunks);

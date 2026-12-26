@@ -254,8 +254,17 @@ pub fn start_provider_cfg(
             };
             let bctl = browser_control.clone();
             Some(std::thread::spawn(move || {
+                // AI Host overlay is authored portrait 720x1280; rendering
+                // it in the default 1280x720 landscape viewport and
+                // stretching into the portrait canvas squished the avatar
+                // and text on LIVE. Give it a native portrait viewport.
+                let ai_host = url.contains("ai-host.html");
                 let cfg = crate::browser::BrowserConfig {
                     url,
+                    width: if ai_host { 720 } else { 1280 },
+                    height: if ai_host { 1280 } else { 720 },
+                    fps_cap: if ai_host { 60 } else { 30 },
+                    jpeg_quality: if ai_host { 88 } else { 80 },
                     transparent: true,
                     ..Default::default()
                 };

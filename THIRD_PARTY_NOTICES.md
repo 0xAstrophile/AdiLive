@@ -141,3 +141,11 @@ Unlicense / Unicode). No GPL code is included.
 - **Three.js** — MIT. Bundled in
   `teddy/overlay/ai-host/head.bundle.js`; license in
   `teddy/overlay/ai-host/LICENSE-three.txt`.
+
+- **TalkingHead** (met4citizen) — MIT. AI Host avatar runtime and
+  Indonesian lip-sync module (`lipsync-id`), bundled offline in
+  `teddy/overlay/ai-host/`. License: `LICENSE-talkinghead.txt`.
+- **Visage avatar** (Ready Player Me) — MIT. AI Host avatar model
+  `avatar.glb` (optimized/compressed from the Visage female avatar).
+  License: `LICENSE-visage.txt`. The earlier Rocketbox wireframe head
+  was removed in v1.4.3.

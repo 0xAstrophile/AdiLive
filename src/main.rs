@@ -215,6 +215,7 @@ struct AdiLive {
     teddy_username: String,
     gemini_key: String,
     ai_persona: String,
+    ai_voice: String,
     teddy_child: Option<std::process::Child>,
     teddy_status: String,
     show_teddy_prompt: bool,
@@ -371,6 +372,7 @@ impl AdiLive {
             teddy_username: String::new(),
             gemini_key: platform::load_gemini_key(),
             ai_persona: "penyayang".into(),
+            ai_voice: "id-ID-GadisNeural".into(),
             teddy_child: None,
             teddy_status: String::new(),
             show_teddy_prompt: false,
@@ -5478,6 +5480,7 @@ impl AdiLive {
                 ui.text_edit_singleline(&mut self.teddy_username);
                 ui.label(egui::RichText::new("Gemini API key (gratis di Google AI Studio, tersimpan aman lokal)").size(11.5).color(DIM));
                 if ui.add(egui::TextEdit::singleline(&mut self.gemini_key).password(true)).changed() { let _ = platform::save_gemini_key(&self.gemini_key); }
+                ui.horizontal(|ui| { ui.label("Suara AI Host:"); for (id,label) in [("id-ID-GadisNeural","Wanita (Gadis)"),("id-ID-ArdiNeural","Pria (Ardi)")] { if ui.selectable_label(self.ai_voice==id,label).clicked() { self.ai_voice=id.into(); } } });
                 ui.horizontal(|ui| { ui.label("Persona AI Host:"); for (id,label) in [("penyayang","Penyayang"),("sarjana","Sarjana"),("peramal","Peramal"),("komedian","Komedian"),("motivator","Motivator"),("disco","Disco")] { if ui.selectable_label(self.ai_persona==id,label).clicked() { self.ai_persona=id.into(); } } });
                 ui.horizontal(|ui| {
                     if ui.button("AI Host: Simulator").clicked() { self.teddy_start(true); }
@@ -5516,6 +5519,11 @@ impl AdiLive {
         }
         self.program_scene = self.profile.active_scene;
         self.profile.orientation = Orientation::Portrait;
+        // AI Host LIVE: native 720x1280@60, auto-adapt on so encoder
+        // drops step the preset down instead of piling up (2823 drops
+        // seen on a real LIVE at heavier settings).
+        self.profile.set_output_preset(model::OutputPreset::P720_60);
+        self.profile.auto_adapt_enabled = true;
         self.selected_source = self.active_scene().sources.first().map(|s| s.id);
         self.sync_providers();
         save_profile(&self.profile);
@@ -5559,7 +5567,7 @@ impl AdiLive {
             .env("OBS_SCENE_WELCOME", "boasvindas")
             .env("OBS_SCENE_MOONWALK", "moonwalk")
             .env("JINGLE_FILE", "assets/musica/jingle.mp3")
-            .env("TTS_VOICE", "id-ID-ArdiNeural")
+            .env("TTS_VOICE", &self.ai_voice)
             .env("ADILIVE_FEED", "1")
             .env("GEMINI_API_KEY", self.gemini_key.trim())
             .env("AI_PERSONA", &self.ai_persona)

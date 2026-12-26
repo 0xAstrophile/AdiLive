@@ -276,7 +276,26 @@ fn apply_filters(px: &mut [f32; 4], src: &Source, lut: Option<&Lut>) {
 
 /// Draw `img` into `dst` rect (in dst pixels), honoring crop/flip/opacity/filters.
 fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) {
-    let (dx, dy, dw, dh) = rect;
+    let (mut dx, mut dy, mut dw, mut dh) = rect;
+    // Aspect-preserving fit: never stretch a source into its rect.
+    // A 1280x720 browser frame in a portrait rect used to render
+    // squished/narrow on LIVE; now it letterboxes centered instead.
+    // Solid color fills are exempt (they must cover the whole rect).
+    if src.kind != SourceKind::Color && img.width > 2 && img.height > 2 && dw > 1.0 && dh > 1.0 {
+        let img_aspect = img.width as f32 / img.height as f32;
+        let rect_aspect = dw / dh;
+        if (img_aspect - rect_aspect).abs() / rect_aspect > 0.01 {
+            if img_aspect > rect_aspect {
+                let nh = dw / img_aspect;
+                dy += (dh - nh) / 2.0;
+                dh = nh;
+            } else {
+                let nw = dh * img_aspect;
+                dx += (dw - nw) / 2.0;
+                dw = nw;
+            }
+        }
+    }
     if dw < 1.0 || dh < 1.0 || img.width == 0 || img.height == 0 {
         return;
     }
@@ -296,6 +315,55 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
     let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
     let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
     let opacity = src.opacity.clamp(0.0, 1.0);
+    // Fast path: 1:1 full-frame copy (AI Host 720x1280 into 720x1280
+    // canvas) with default filters. The per-pixel float path was the
+    // main compose cost behind encoder drops on LIVE.
+    let plain = opacity >= 0.999
+        && !src.flip_h && !src.flip_v
+        && crop_l == 0.0 && crop_r == 0.0 && crop_t == 0.0 && crop_b == 0.0
+        && src.brightness == 0.0 && src.contrast == 1.0 && src.saturation == 1.0
+        && src.lut_path.is_empty() && src.sharpen == 0.0
+        && src.rounded_corners == 0.0 && src.border_width == 0.0
+        && !src.chroma_enabled
+        && src.beauty_brighten == 0.0 && src.beauty_warmth == 0.0 && src.beauty_smooth == 0.0;
+    if plain && (dw.round() as u32) == img.width && (dh.round() as u32) == img.height {
+        let ox = dx.round() as i32;
+        let oy = dy.round() as i32;
+        for row in 0..img.height as i32 {
+            let yy = oy + row;
+            if yy < 0 || yy >= dst.height as i32 { continue; }
+            let sx_start = (-ox).max(0) as usize;
+            let dx_start = ox.max(0) as usize;
+            let copy_w = (img.width as usize - sx_start)
+                .min(dst.width as usize - dx_start);
+            if copy_w == 0 { continue; }
+            let si = ((row as usize * img.width as usize) + sx_start) * 4;
+            let di = ((yy as usize * dst.width as usize) + dx_start) * 4;
+            // Alpha-blend only where source is translucent; opaque rows memcpy.
+            let src_row = &img.rgba[si..si + copy_w * 4];
+            if src_row.iter().skip(3).step_by(4).all(|&a| a == 255) {
+                dst.rgba[di..di + copy_w * 4].copy_from_slice(src_row);
+            } else {
+                for i in 0..copy_w {
+                    let a = src_row[i * 4 + 3] as u32;
+                    if a == 0 { continue; }
+                    if a == 255 {
+                        dst.rgba[di + i * 4..di + i * 4 + 4]
+                            .copy_from_slice(&src_row[i * 4..i * 4 + 4]);
+                    } else {
+                        for c in 0..3 {
+                            let sv = src_row[i * 4 + c] as u32;
+                            let dv = dst.rgba[di + i * 4 + c] as u32;
+                            dst.rgba[di + i * 4 + c] =
+                                ((sv * a + dv * (255 - a)) / 255) as u8;
+                        }
+                        dst.rgba[di + i * 4 + 3] = 255;
+                    }
+                }
+            }
+        }
+        return;
+    }
     // Resolve LUT once per source/frame, not hash+lock per pixel.
     let lut = lut_for(&src.lut_path);
     for yy in y_start..y_end {
@@ -304,29 +372,40 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
             continue;
         }
         let v = if src.flip_v { 1.0 - v } else { v };
-        let sy = (sy0 + v * (sy1 - sy0)) as u32;
-        let sy = sy.min(img.height - 1);
+
         for xx in x_start..x_end {
             let u = (xx as f32 + 0.5 - dx) / dw;
             if !(0.0..1.0).contains(&u) {
                 continue;
             }
             let u = if src.flip_h { 1.0 - u } else { u };
-            let sx = (sx0 + u * (sx1 - sx0)) as u32;
-            let sx = sx.min(img.width - 1);
-            let si = ((sy * img.width + sx) * 4) as usize;
+            // Bilinear sample: nearest-neighbour made text/avatar edges
+            // jagged and shimmering on LIVE.
+            let fx = (sx0 + u * (sx1 - sx0) - 0.5).clamp(0.0, (img.width - 1) as f32);
+            let fy = (sy0 + v * (sy1 - sy0) - 0.5).clamp(0.0, (img.height - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let y0 = fy.floor() as u32;
+            let x1 = (x0 + 1).min(img.width - 1);
+            let y1 = (y0 + 1).min(img.height - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let sx = x0;
             let di = ((yy as u32 * dst.width + xx as u32) * 4) as usize;
-            let mut px = [
-                img.rgba[si] as f32 / 255.0,
-                img.rgba[si + 1] as f32 / 255.0,
-                img.rgba[si + 2] as f32 / 255.0,
-                img.rgba[si + 3] as f32 / 255.0,
-            ];
+            let mut px = [0.0f32; 4];
+            for c in 0..4 {
+                let p00 = img.rgba[((y0 * img.width + x0) * 4) as usize + c] as f32;
+                let p10 = img.rgba[((y0 * img.width + x1) * 4) as usize + c] as f32;
+                let p01 = img.rgba[((y1 * img.width + x0) * 4) as usize + c] as f32;
+                let p11 = img.rgba[((y1 * img.width + x1) * 4) as usize + c] as f32;
+                px[c] = ((p00 * (1.0 - tx) + p10 * tx) * (1.0 - ty)
+                    + (p01 * (1.0 - tx) + p11 * tx) * ty)
+                    / 255.0;
+            }
             apply_filters(&mut px, src, lut.as_deref());
             // Sharpen: unsharp against right neighbour sample.
             if src.sharpen > 0.0 {
                 let nx = (sx + 1).min(img.width - 1);
-                let ni = ((sy * img.width + nx) * 4) as usize;
+                let ni = ((y0 * img.width + nx) * 4) as usize;
                 let k = src.sharpen.clamp(0.0, 2.0) * 0.5;
                 for c in 0..3 {
                     let n = img.rgba[ni + c] as f32 / 255.0;
