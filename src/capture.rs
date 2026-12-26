@@ -104,7 +104,19 @@ pub fn is_capture_kind(kind: SourceKind) -> bool {
             | SourceKind::GameCapture
             | SourceKind::WindowCapture
             | SourceKind::CaptureCard
+            | SourceKind::Browser
     )
+}
+
+/// Satu source yang harus disinkronkan manager tiap frame UI.
+/// `target` = device (kamera/jendela) atau URL (browser).
+#[derive(Clone, Debug)]
+pub struct SyncSource {
+    pub id: u64,
+    pub kind: SourceKind,
+    pub target: String,
+    pub visible: bool,
+    pub browser_refresh_secs: u32,
 }
 
 /// Label `device` bawaan dari model yang berarti "belum dipilih user".
@@ -175,8 +187,25 @@ fn enumerate_windows() -> DeviceLists {
         "-NonInteractive",
         "-Command",
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-         Get-Process | Where-Object { $_.MainWindowTitle } | \
-         Select-Object -ExpandProperty MainWindowTitle | Sort-Object -Unique",
+         Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; \
+         public class AdiLiveWin { \
+           public delegate bool EnumProc(IntPtr h, IntPtr l); \
+           [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumProc cb, IntPtr l); \
+           [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h); \
+           [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n); \
+           [DllImport(\"user32.dll\")] public static extern int GetWindowTextLength(IntPtr h); \
+         }'; \
+         $titles = New-Object System.Collections.Generic.List[string]; \
+         $cb = [AdiLiveWin+EnumProc]{ param($h,$l) \
+           if ([AdiLiveWin]::IsWindowVisible($h)) { \
+             $len = [AdiLiveWin]::GetWindowTextLength($h); \
+             if ($len -gt 0) { $sb = New-Object System.Text.StringBuilder ($len+1); \
+               [void][AdiLiveWin]::GetWindowText($h, $sb, $sb.Capacity); \
+               $t = $sb.ToString().Trim(); \
+               if ($t -and $t -ne 'Program Manager' -and -not $titles.Contains($t)) { $titles.Add($t) } } } \
+           return $true }; \
+         [void][AdiLiveWin]::EnumWindows($cb, [IntPtr]::Zero); \
+         $titles | ForEach-Object { $_ }",
     ]);
     match run_capture(ps, ENUM_TIMEOUT) {
         Ok((stdout, _stderr)) => lists.windows = parse_window_titles(&stdout),
@@ -420,7 +449,14 @@ fn resolve_target(
     match kind {
         SourceKind::Camera | SourceKind::CaptureCard => {
             if is_placeholder_device(device) {
-                lists.video.first().cloned().ok_or_else(|| {
+                // Kamera = perangkat video pertama; Capture Card = perangkat
+                // kedua bila ada, supaya tidak menduplikasi kamera yang sama.
+                let pick = if kind == SourceKind::CaptureCard && lists.video.len() > 1 {
+                    lists.video.get(1)
+                } else {
+                    lists.video.first()
+                };
+                pick.cloned().ok_or_else(|| {
                     if platform == Platform::Windows {
                         "Tidak ada kamera/capture card DirectShow terdeteksi".to_string()
                     } else {
@@ -435,10 +471,21 @@ fn resolve_target(
             Platform::Windows => {
                 if is_placeholder_device(device) {
                     lists.windows.iter().find(|t| !t.to_lowercase().contains("adilive")).cloned().ok_or_else(|| {
-                        "Tidak ada jendela aplikasi lain terdeteksi — buka aplikasi target lalu Refresh devices".to_string()
+                        "Tidak ada jendela aplikasi lain terdeteksi — buka aplikasi target, capture dicoba lagi otomatis".to_string()
                     })
-                } else {
+                } else if lists.windows.is_empty() {
+                    // Enumerasi gagal/kosong: tetap coba judul tersimpan.
                     Ok(device.trim().to_string())
+                } else {
+                    // Judul jendela sering berubah (tab/dokumen berganti)
+                    // dan gdigrab title= menuntut judul persis; cocokkan
+                    // ke jendela nyata yang sedang terbuka.
+                    match_window_title(device.trim(), &lists.windows).ok_or_else(|| {
+                        format!(
+                            "Jendela '{}' tidak ditemukan (mungkin sudah ditutup / judul berubah) — pilih jendela di Properties, capture dicoba lagi otomatis",
+                            device.trim()
+                        )
+                    })
                 }
             }
             // Linux: judul tidak dipakai, fallback desktop x11grab.
@@ -450,6 +497,70 @@ fn resolve_target(
             kind.label()
         )),
     }
+}
+
+/// Cocokkan judul tersimpan ke judul jendela nyata: persis > sama tanpa
+/// huruf besar/kecil > inti judul sebelum " - " sama > saling mengandung
+/// > tumpang-tindih kata terbanyak (minimal separuh kata inti).
+pub fn match_window_title(wanted: &str, windows: &[String]) -> Option<String> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(t) = windows.iter().find(|t| t.trim() == wanted) {
+        return Some(t.clone());
+    }
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let core = |s: &str| -> String {
+        let head = s.split(" - ").next().unwrap_or(s);
+        norm(head)
+    };
+    let wn = norm(wanted);
+    let wc = core(wanted);
+    let mut best: Option<(i32, String)> = None;
+    for title in windows {
+        if title.to_lowercase().contains("adilive") && !wn.contains("adilive") {
+            continue;
+        }
+        let tn = norm(title);
+        let tc = core(title);
+        let mut score = 0i32;
+        if tn == wn {
+            score = 100;
+        } else if tc == wc && !wc.is_empty() {
+            score = 90;
+        } else if tn.contains(&wn) || wn.contains(&tn) {
+            score = 80;
+        } else if !wc.is_empty() && (tc.contains(&wc) || wc.contains(&tc)) {
+            score = 70;
+        } else if wanted.rsplit(" - ").next().map(norm).filter(|a| !a.is_empty())
+            == title.rsplit(" - ").next().map(norm).filter(|a| !a.is_empty())
+            && wanted.contains(" - ")
+        {
+            // Aplikasi sama, tab/dokumen berganti judul.
+            score = 60;
+        } else {
+            let w_words: Vec<&str> = wc.split_whitespace().collect();
+            if !w_words.is_empty() {
+                let hit = w_words.iter().filter(|w| tc.split_whitespace().any(|t| t == **w)).count();
+                if hit * 2 >= w_words.len() {
+                    score = 40 + (hit * 10 / w_words.len()) as i32;
+                }
+            }
+        }
+        if score > 0 && best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
+            best = Some((score, title.clone()));
+        }
+    }
+    best.map(|(_, t)| t)
 }
 
 /// Bangun argumen ffmpeg (tanpa nama program) untuk capture satu source
@@ -565,11 +676,15 @@ struct Shared {
 }
 
 struct Session {
+    id: u64,
     kind: SourceKind,
     device: String,
+    browser_refresh_secs: u32,
     visible: bool,
     child: Option<Child>,
     shared: Arc<Mutex<Shared>>,
+    browser_shared: Option<Arc<Mutex<crate::browser::BrowserShared>>>,
+    browser_tx: Option<std::sync::mpsc::Sender<crate::browser::BrowserCommand>>,
     stop_flag: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
@@ -577,10 +692,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(kind: SourceKind, device: String) -> Session {
+    fn new(id: u64, kind: SourceKind, device: String) -> Session {
         Session {
+            id,
             kind,
             device,
+            browser_refresh_secs: 0,
+            browser_shared: None,
+            browser_tx: None,
             // Selalu mulai berhenti: sync yang menaikkan visible akan
             // memicu start pertama lewat jalur became_visible.
             visible: false,
@@ -607,6 +726,12 @@ impl Session {
     }
 
     fn status(&self) -> CaptureStatus {
+        if let Some(browser) = &self.browser_shared {
+            return browser
+                .lock()
+                .map(|s| s.status.clone())
+                .unwrap_or(CaptureStatus::Stopped);
+        }
         self.shared
             .lock()
             .map(|s| s.status.clone())
@@ -625,6 +750,27 @@ impl Session {
             shared.status = CaptureStatus::Starting;
         }
 
+        if self.kind == SourceKind::Browser {
+            let browser_shared = crate::browser::BrowserShared::new();
+            match crate::browser::start_browser_session(
+                self.id,
+                &self.device,
+                self.browser_refresh_secs,
+                Arc::clone(&browser_shared),
+                Arc::clone(&self.stop_flag),
+            ) {
+                Ok((child, thread, tx)) => {
+                    self.child = Some(child);
+                    self.reader = Some(thread);
+                    self.browser_shared = Some(browser_shared);
+                    self.browser_tx = Some(tx);
+                }
+                Err(msg) => {
+                    self.set_status(CaptureStatus::Error(msg));
+                }
+            }
+            return;
+        }
         let target = match resolve_target(current_platform(), self.kind, &self.device, lists) {
             Ok(target) => target,
             Err(msg) => {
@@ -766,6 +912,8 @@ impl Session {
             shared.frame = None;
             shared.status = CaptureStatus::Stopped;
         }
+        self.browser_shared = None;
+        self.browser_tx = None;
     }
 
     /// Reap proses yang sudah mati sendiri supaya status/kegagalan dan
@@ -783,7 +931,7 @@ impl Session {
                     if let Some(thread) = self.stderr_thread.take() {
                         let _ = thread.join();
                     }
-                    if self.visible && !self.status().is_error() {
+                    if self.visible && !self.status().is_error() && self.browser_shared.is_none() {
                         self.set_status(CaptureStatus::Error(
                             "ffmpeg berhenti (perangkat mungkin terputus)".to_string(),
                         ));
@@ -858,22 +1006,37 @@ impl CaptureManager {
     ///   dan sesi dibuang.
     /// - Sesi error dicoba lagi paling cepat tiap 5 detik (mis. kamera
     ///   baru dicolok), bukan tiap panggilan sync.
-    pub fn sync(&mut self, sources: &[(u64, SourceKind, String, bool)]) {
-        // Buang sesi yang tidak lagi ada sebagai source capture.
+    pub fn sync(&mut self, sources: &[SyncSource]) {
+        // Buang sesi yang tidak lagi ada sebagai source capture/browser.
         let wanted: Vec<u64> = sources
             .iter()
-            .filter(|(_, kind, _, _)| is_capture_kind(*kind))
-            .map(|(id, _, _, _)| *id)
+            .filter(|src| is_capture_kind(src.kind))
+            .map(|src| src.id)
             .collect();
         self.sessions.retain(|id, _| wanted.contains(id));
 
-        for (id, kind, device, visible) in sources {
-            if !is_capture_kind(*kind) {
+        for src in sources {
+            if !is_capture_kind(src.kind) {
                 continue;
             }
-            let needs_lists = *visible
-                && matches!(kind, SourceKind::Camera | SourceKind::CaptureCard | SourceKind::WindowCapture)
-                && is_placeholder_device(device);
+            let (id, kind, device, visible) = (src.id, src.kind, &src.target, src.visible);
+            // Window capture selalu butuh daftar jendela nyata untuk
+            // validasi/pencocokan judul; kamera hanya saat "auto".
+            let needs_lists = visible
+                && (kind == SourceKind::WindowCapture
+                    || (matches!(kind, SourceKind::Camera | SourceKind::CaptureCard)
+                        && is_placeholder_device(device)));
+            // Sesi window yang error: enumerasi ulang segar saat retry
+            // (jendela mungkin baru dibuka / judulnya berubah).
+            let window_retry = kind == SourceKind::WindowCapture
+                && self
+                    .sessions
+                    .get(&id)
+                    .map(|s| s.status().is_error() && s.last_attempt.elapsed() >= Duration::from_secs(2))
+                    .unwrap_or(false);
+            if window_retry {
+                self.device_cache = None;
+            }
             let lists = if needs_lists {
                 self.cached_devices()
             } else {
@@ -882,16 +1045,48 @@ impl CaptureManager {
 
             let session = self
                 .sessions
-                .entry(*id)
-                .or_insert_with(|| Session::new(*kind, device.clone()));
+                .entry(id)
+                .or_insert_with(|| Session::new(id, kind, device.clone()));
             session.poll();
 
-            let config_changed = session.kind != *kind || session.device != *device;
-            if config_changed {
-                session.kind = *kind;
-                session.device = device.clone();
+            // Browser: ganti URL / interval auto-refresh tanpa restart
+            // proses bila sesi hidup; restart hanya bila belum jalan.
+            if kind == SourceKind::Browser
+                && session.kind == SourceKind::Browser
+                && session.browser_tx.is_some()
+                && session.child.is_some()
+            {
+                if session.device != *device {
+                    session.device = device.clone();
+                    if let Some(tx) = &session.browser_tx {
+                        let _ = tx.send(crate::browser::BrowserCommand::Navigate(device.clone()));
+                    }
+                }
+                if session.browser_refresh_secs != src.browser_refresh_secs {
+                    session.browser_refresh_secs = src.browser_refresh_secs;
+                    // Interval baru berlaku penuh setelah restart ringan
+                    // hanya bila user mengubahnya; navigate tidak perlu.
+                    if visible {
+                        session.start(&lists);
+                    }
+                }
+                session.visible = visible;
+                if !visible && session.child.is_some() {
+                    session.shutdown();
+                }
+                continue;
             }
-            if !*visible {
+
+            let config_changed = session.kind != kind
+                || session.device != *device
+                || (kind == SourceKind::Browser
+                    && session.browser_refresh_secs != src.browser_refresh_secs);
+            if config_changed {
+                session.kind = kind;
+                session.device = device.clone();
+                session.browser_refresh_secs = src.browser_refresh_secs;
+            }
+            if !visible {
                 if session.visible || session.child.is_some() {
                     session.visible = false;
                     session.shutdown();
@@ -900,11 +1095,29 @@ impl CaptureManager {
             }
             let became_visible = !session.visible;
             session.visible = true;
+            let cooldown = if kind == SourceKind::WindowCapture {
+                Duration::from_secs(2)
+            } else {
+                RETRY_COOLDOWN
+            };
             let retry_due = session.child.is_none()
                 && session.status().is_error()
-                && session.last_attempt.elapsed() >= RETRY_COOLDOWN;
+                && session.last_attempt.elapsed() >= cooldown;
             if config_changed || became_visible || retry_due {
                 session.start(&lists);
+            }
+        }
+    }
+
+    /// Muat ulang halaman browser source `id` sekarang (tombol UI).
+    /// Bila sesi belum jalan, sync berikutnya yang akan memulainya.
+    pub fn refresh_browser(&mut self, id: u64) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(tx) = &session.browser_tx {
+                let _ = tx.send(crate::browser::BrowserCommand::Reload);
+                session.last_attempt = Instant::now();
+            } else if session.visible {
+                session.start(&DeviceLists::default());
             }
         }
     }
@@ -919,6 +1132,17 @@ impl CaptureManager {
         id: u64,
     ) -> Option<(u64, Arc<Vec<u8>>, u32, u32, CaptureStatus)> {
         let session = self.sessions.get(&id)?;
+        if let Some(browser) = &session.browser_shared {
+            let shared = browser.lock().ok()?;
+            let frame = shared.frame.as_ref()?.clone();
+            return Some((
+                shared.generation,
+                frame,
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                shared.status.clone(),
+            ));
+        }
         let shared = session.shared.lock().ok()?;
         let frame = shared.frame.as_ref()?.clone();
         Some((
@@ -1108,7 +1332,7 @@ dummy: Immediate exit requested\n";
         assert_eq!(FRAME_BYTES, 640 * 360 * 3);
         // Kind non-capture ditolak.
         assert!(build_args_for(Platform::Linux, SourceKind::Text, "", None).is_err());
-        assert!(!is_capture_kind(SourceKind::Browser));
+        assert!(is_capture_kind(SourceKind::Browser));
         assert!(is_capture_kind(SourceKind::CaptureCard));
     }
 
@@ -1183,11 +1407,27 @@ dummy: Immediate exit requested\n";
     }
 
     #[test]
+    fn match_window_title_fuzzy() {
+        let windows = vec![
+            "AdiLive v1.1.2".to_string(),
+            "Dokumen baru - Notepad".to_string(),
+            "YouTube - Google Chrome".to_string(),
+        ];
+        assert_eq!(match_window_title("Dokumen baru - Notepad", &windows).unwrap(), "Dokumen baru - Notepad");
+        // Judul berubah (tab berganti) tetap ketemu lewat inti/aplikasi.
+        assert_eq!(match_window_title("Tab lama - Google Chrome", &windows).unwrap(), "YouTube - Google Chrome");
+        assert_eq!(match_window_title("notepad", &windows).unwrap(), "Dokumen baru - Notepad");
+        assert!(match_window_title("Aplikasi Yang Sudah Tutup", &windows).is_none());
+        // AdiLive sendiri tidak dipilih untuk target lain.
+        assert!(match_window_title("AdiLive", &windows).is_some());
+    }
+
+    #[test]
     fn manager_ignores_non_capture_and_hidden() {
         let mut manager = CaptureManager::new();
         manager.sync(&[
-            (1, SourceKind::Text, String::new(), true),
-            (2, SourceKind::Camera, "Kamera bawaan".into(), false),
+            SyncSource { id: 1, kind: SourceKind::Text, target: String::new(), visible: true, browser_refresh_secs: 0 },
+            SyncSource { id: 2, kind: SourceKind::Camera, target: "Kamera bawaan".into(), visible: false, browser_refresh_secs: 0 },
         ]);
         // Non-capture tidak punya sesi; capture tersembunyi berhenti
         // tanpa menjalankan ffmpeg.
@@ -1205,12 +1445,13 @@ dummy: Immediate exit requested\n";
         // Regresi: sesi baru yang langsung terlihat harus benar-benar
         // start (Starting/Error), bukan diam di Stopped.
         let mut manager = CaptureManager::new();
-        manager.sync(&[(
-            7,
-            SourceKind::Camera,
-            "/dev/video99-tidak-ada".into(),
-            true,
-        )]);
+        manager.sync(&[SyncSource {
+            id: 7,
+            kind: SourceKind::Camera,
+            target: "/dev/video99-tidak-ada".into(),
+            visible: true,
+            browser_refresh_secs: 0,
+        }]);
         assert_ne!(manager.status(7), Some(CaptureStatus::Stopped));
         assert_ne!(manager.status(7), None);
         manager.stop_all();

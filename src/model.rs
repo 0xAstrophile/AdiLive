@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "AdiLive";
-pub const VERSION: &str = "1.1.1";
+pub const VERSION: &str = "1.1.2";
 pub const DEFAULT_REPO: &str = "0xAstrophile/AdiLive";
 
 // ---------------------------------------------------------------- sources
@@ -96,19 +96,6 @@ impl SourceKind {
             SourceKind::PhoneCast => [32, 116, 120],
         }
     }
-    /// Apakah source ini punya jalur audio di mixer secara konsep.
-    pub fn has_audio(self) -> bool {
-        matches!(
-            self,
-            SourceKind::DisplayCapture
-                | SourceKind::Camera
-                | SourceKind::GameCapture
-                | SourceKind::CaptureCard
-                | SourceKind::Browser
-                | SourceKind::Soundboard
-                | SourceKind::PhoneCast
-        )
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,7 +116,6 @@ pub struct Source {
     pub path: String,
     pub device: String,
     pub color: [u8; 3],
-    pub volume: f32,
     pub font_size: f32,
     /// Layout khusus kanvas portrait 9:16 (pw == 0 = belum diatur,
     /// pakai pemetaan otomatis dari layout landscape).
@@ -141,15 +127,14 @@ pub struct Source {
     pub pw: f32,
     #[serde(default)]
     pub ph: f32,
-    /// Filter per-source (0 = mati).
-    #[serde(default)]
-    pub filter_blur: f32,
-    #[serde(default)]
-    pub filter_sharpen: f32,
+    /// Filter brightness per-source (0 = mati).
     #[serde(default)]
     pub filter_brightness: f32,
     #[serde(default)]
     pub scrolling_text: bool,
+    /// Browser: muat ulang otomatis tiap N detik (0 = mati).
+    #[serde(default)]
+    pub browser_refresh_secs: u32,
 }
 
 impl Source {
@@ -205,16 +190,14 @@ impl Source {
             path: String::new(),
             device,
             color: kind.default_color(),
-            volume: 0.8,
             font_size: 28.0,
             px: 0.0,
             py: 0.0,
             pw: 0.0,
             ph: 0.0,
-            filter_blur: 0.0,
-            filter_sharpen: 0.0,
             filter_brightness: 0.0,
             scrolling_text: false,
+            browser_refresh_secs: 0,
         }
     }
 }
@@ -262,7 +245,6 @@ pub struct AudioChannel {
     pub monitor: MonitorMode,
     pub balance: f32, // -1 kiri .. 1 kanan
     pub noise_suppression: bool,
-    pub echo_cancel: bool,
     pub compressor: bool,
     pub limiter: bool,
 }
@@ -278,7 +260,6 @@ impl AudioChannel {
             monitor: MonitorMode::Off,
             balance: 0.0,
             noise_suppression: true,
-            echo_cancel: true,
             compressor: false,
             limiter: true,
         }
@@ -387,20 +368,12 @@ impl GoodyBag {
 pub struct Settings {
     // Tab 1 — Umum
     pub language: String,
-    pub confirm_on_exit: bool,
     pub auto_save: bool,
     pub start_studio_mode: bool,
     pub ui_scale: f32,
     // Tab 2 — Stream
     pub stream_title: String,
-    pub stream_category: String,
-    pub stream_quality: String,
     pub bitrate_kbps: u32,
-    pub encoder: String,
-    pub server: String,
-    pub stream_key: String,
-    pub stream_delay_secs: u32,
-    pub audience_18plus: bool,
     // Tab 3 — Output / Rekaman
     pub output_dir: String,
     pub rec_format: String, // "mp4" | "webm"
@@ -408,30 +381,14 @@ pub struct Settings {
     pub rec_fps: u32,
     pub filename_prefix: String,
     pub rec_orientation: String, // "16:9" | "9:16"
-    pub rec_same_as_stream: bool,
     pub rec_audio_bitrate_kbps: u32,
     // Tab 4 — Video
-    pub canvas_w: u32,
-    pub canvas_h: u32,
-    pub fps: u32,
-    pub scale_filter: String,
     // Tab 6 — Adaptif
-    pub auto_bitrate: bool,
-    pub gpu_preset: String,
-    pub low_latency: bool,
-    pub adaptive_resolution: bool,
     pub eco_mode: bool,
     pub game_perf_mode: bool,
-    pub replay_buffer_secs: u32,
     pub remote_port: u32,
-    pub virtual_cam_enabled: bool,
     // Tab 5 — Audio
-    pub sample_rate: u32,
-    pub mic_device: String,
-    pub desktop_device: String,
-    pub monitor_device: String,
     pub master_gain_db: f32,
-    pub ducking: bool,
     // Tab 6 — Hotkeys (di dalam aplikasi)
     pub hotkey_live: String,
     pub hotkey_record: String,
@@ -439,8 +396,6 @@ pub struct Settings {
     pub hotkey_transition: String,
     // Tab 7 — Akun TikTok
     pub tiktok_username: String,
-    pub mediasdk_path: String,
-    pub auto_reconnect: bool,
     // Tab 8 — Overlay / Chat
     pub chatbox_font_size: f32,
     pub show_gift_banner: bool,
@@ -450,7 +405,6 @@ pub struct Settings {
     // Tab 9 — Tentang / Update
     pub repo: String,
     pub auto_check_update: bool,
-    pub update_channel: String,
     pub skipped_update_version: String,
 }
 
@@ -458,61 +412,34 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             language: "Bahasa Indonesia".into(),
-            confirm_on_exit: false,
             auto_save: true,
             start_studio_mode: false,
             ui_scale: 1.0,
             stream_title: "LIVE AdiLive".into(),
-            stream_category: "Obrolan".into(),
-            stream_quality: "720p".into(),
             bitrate_kbps: 4500,
-            encoder: "x264 (CPU)".into(),
-            server: "TikTok (belum terhubung)".into(),
-            stream_key: String::new(),
-            stream_delay_secs: 0,
-            audience_18plus: false,
             output_dir: String::new(), // diisi app: <data_dir>/recordings
             rec_format: "mp4".into(),
             rec_bitrate_kbps: 6000,
             rec_fps: 30,
             filename_prefix: "AdiLive".into(),
             rec_orientation: "16:9".into(),
-            rec_same_as_stream: false,
             rec_audio_bitrate_kbps: 128,
-            canvas_w: 1280,
-            canvas_h: 720,
-            fps: 30,
-            scale_filter: "Bicubic".into(),
-            auto_bitrate: true,
-            gpu_preset: "Otomatis (aman)".into(),
-            low_latency: true,
-            adaptive_resolution: true,
             eco_mode: false,
             game_perf_mode: false,
-            replay_buffer_secs: 30,
             remote_port: 8765,
-            virtual_cam_enabled: false,
-            sample_rate: 48000,
-            mic_device: "Mikrofon bawaan".into(),
-            desktop_device: "Audio desktop".into(),
-            monitor_device: "Headphone".into(),
             master_gain_db: 0.0,
-            ducking: true,
             hotkey_live: "Ctrl+L".into(),
             hotkey_record: "Ctrl+R".into(),
             hotkey_pause: "Ctrl+P".into(),
             hotkey_transition: "Ctrl+T".into(),
             tiktok_username: String::new(),
-            mediasdk_path: String::new(),
-            auto_reconnect: true,
             chatbox_font_size: 14.0,
             show_gift_banner: true,
             show_viewer_count: true,
             watermark_text: "AdiLive".into(),
-            sim_feed_enabled: true,
+            sim_feed_enabled: false,
             repo: DEFAULT_REPO.into(),
             auto_check_update: false,
-            update_channel: "Stable".into(),
             skipped_update_version: String::new(),
         }
     }
@@ -570,7 +497,7 @@ impl AppState {
             studio_mode: false,
             transition_kind: "Fade".into(),
             transition_ms: 300,
-            coin_balance: 1000,
+            coin_balance: 0,
             goody_history: Vec::new(),
             pinned_text: String::new(),
             welcomed: false,
@@ -665,8 +592,6 @@ impl AppState {
         for (name, dev) in [
             ("Mikrofon", "Mikrofon bawaan"),
             ("Audio Desktop", "Audio desktop"),
-            ("Musik / Soundboard", "Soundboard AdiLive"),
-            ("Phone Cast", "Phone Cast"),
         ] {
             let id = st.alloc_id();
             st.mixer.push(AudioChannel::new(id, name, dev));
@@ -802,6 +727,20 @@ impl AppState {
 
     /// Perbaiki referensi yang menggantung (mis. setelah hapus / file lama).
     pub fn ensure_valid(&mut self) {
+        // Migrasi v1.1.2: buang source/channel yang tidak punya jalur nyata,
+        // dan paksa bahasa Indonesia (opsi English lama hanya sebagian label).
+        self.settings.language = "Bahasa Indonesia".into();
+        for scene in &mut self.scenes {
+            scene.sources.retain(|s| s.kind != SourceKind::PhoneCast);
+        }
+        self.mixer.retain(|c| {
+            !((c.name == "Phone Cast" && c.device == "Phone Cast")
+                || (c.name == "Musik / Soundboard" && c.device == "Soundboard AdiLive"))
+        });
+        if self.mixer.is_empty() {
+            let id = self.alloc_id();
+            self.mixer.push(AudioChannel::new(id, "Mikrofon", "Mikrofon bawaan"));
+        }
         if self.scenes.is_empty() {
             *self = AppState::new_default();
             return;
@@ -926,7 +865,7 @@ mod tests {
         assert_eq!(st.scenes.len(), 3);
         assert!(st.preview_scene().is_some());
         assert!(st.program_scene().is_some());
-        assert_eq!(st.mixer.len(), 4);
+        assert_eq!(st.mixer.len(), 2);
         assert_eq!(SETTINGS_TABS.len(), 9);
         assert_eq!(SourceKind::all().len(), 12);
     }

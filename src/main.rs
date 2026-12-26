@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! AdiLive v1.1.1 — studio LIVE desktop Rust egui/eframe (glow).
+//! AdiLive v1.1.2 — studio LIVE desktop Rust egui/eframe (glow).
 //!
 //! Layout mengikuti struktur aplikasi studio OBS-like: menu bar, bar Dual
 //! Canvas (16:9 + 9:16) + Live Feed kanan, dock Scenes/Sources/Audio
@@ -11,6 +11,7 @@
 //! AdiLive tidak berafiliasi dengan TikTok/ByteDance.
 
 mod audio;
+mod browser;
 mod capture;
 mod extras;
 mod model;
@@ -125,6 +126,7 @@ struct AdiLiveApp {
     active_portrait: bool,
     focus_editor: bool,
     canvas_zoom: f32,
+    canvas_pan: Vec2,
     settings_open: bool,
     settings_tab: usize,
     broadcast_open: bool,
@@ -145,13 +147,14 @@ struct AdiLiveApp {
     welcome_open: bool,
     scene_rename: String,
     renaming_scene: Option<u64>,
-    boost_active: bool,
     pad_flash: Vec<Option<Instant>>,
 
     capture: capture::CaptureManager,
     capture_textures: HashMap<u64, (u64, egui::TextureHandle)>,
     capture_statuses: HashMap<u64, capture::CaptureStatus>,
-    capture_frames: Arc<Mutex<HashMap<u64, (Arc<Vec<u8>>, u32, u32)>>>,
+        capture_frames: Arc<Mutex<HashMap<u64, (Arc<Vec<u8>>, u32, u32)>>>,
+    browser_refresh_request: Option<u64>,
+    image_cache: HashMap<u64, (String, Option<(Arc<Vec<u8>>, u32, u32)>, Option<String>)>,
     audio_engine: audio::AudioEngine,
     device_lists: capture::DeviceLists,
     remote: Option<extras::RemoteServer>,
@@ -168,6 +171,7 @@ struct AdiLiveApp {
     last_frame: Instant,
 
     screenshot_cli: Option<PathBuf>,
+    screenshot_wait: Duration,
     pending_screenshot: Option<PathBuf>,
     frame_count: u64,
     screenshot_done: bool,
@@ -240,6 +244,7 @@ impl AdiLiveApp {
             active_portrait: false,
             focus_editor: false,
             canvas_zoom: 1.0,
+            canvas_pan: Vec2::ZERO,
             settings_open: false,
             settings_tab: 0,
             broadcast_open: false,
@@ -260,12 +265,13 @@ impl AdiLiveApp {
             welcome_open,
             scene_rename: String::new(),
             renaming_scene: None,
-            boost_active: false,
             pad_flash: vec![None; 6],
             capture: capture::CaptureManager::new(),
             capture_textures: HashMap::new(),
             capture_statuses: HashMap::new(),
             capture_frames: Arc::new(Mutex::new(HashMap::new())),
+            browser_refresh_request: None,
+            image_cache: HashMap::new(),
             audio_engine: audio::AudioEngine::new(),
             device_lists: capture::DeviceLists::default(),
             remote: None,
@@ -279,6 +285,11 @@ impl AdiLiveApp {
             fps_ema: 0.0,
             last_frame: Instant::now(),
             screenshot_cli,
+            screenshot_wait: std::env::var("ADILIVE_SCREENSHOT_WAIT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::ZERO),
             pending_screenshot: None,
             frame_count: 0,
             screenshot_done: false,
@@ -410,7 +421,7 @@ impl AdiLiveApp {
                 self.live_accum = self.live_elapsed();
                 self.live = LiveState::Paused;
                 self.pause_started = Some(Instant::now());
-                self.log("LIVE dijeda lokal: layar jeda tampil, audio program dimute di overlay.");
+                self.log("LIVE dijeda lokal: layar jeda tampil, audio program dimute.");
             }
             LiveState::Paused => {
                 self.live = LiveState::LiveLocal;
@@ -449,14 +460,26 @@ impl AdiLiveApp {
         let portrait = self.state.settings.rec_orientation == "9:16";
         let (w, h) = if portrait { (720, 1280) } else { (1280, 720) };
         let scene = self.state.program_scene().cloned();
+        let chat_text = self
+            .feed
+            .iter()
+            .filter(|e| e.kind == FeedKind::Chat)
+            .rev()
+            .take(6)
+            .map(|e| format!("{}: {}", e.user, e.text))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
         let sources = scene
             .as_ref()
             .map(|sc| {
                 sc.sources
                     .iter()
                     .map(|s| {
-                        let (x, y, sw, sh) = if portrait && s.pw > 0.0 {
-                            (s.px, s.py, s.pw, s.ph)
+                        let (x, y, sw, sh) = if portrait {
+                            portrait_map(s)
                         } else {
                             (s.x, s.y, s.w, s.h)
                         };
@@ -471,6 +494,12 @@ impl AdiLiveApp {
                             h: sh,
                             opacity: s.opacity,
                             visible: s.visible,
+                            text: match s.kind {
+                                SourceKind::Text => s.text.clone(),
+                                SourceKind::Chatbox => chat_text.clone(),
+                                _ => String::new(),
+                            },
+                            font_size: s.font_size,
                         }
                     })
                     .collect()
@@ -500,23 +529,42 @@ impl AdiLiveApp {
     /// Sinkron capture video + audio engine dengan state UI. Dipanggil
     /// tiap frame; manager/engine sendiri yang memutuskan start/stop.
     fn sync_capture_audio(&mut self, ctx: &egui::Context) {
-        let mut wanted: Vec<(u64, SourceKind, String, bool)> = Vec::new();
+        let eco_paused = self.state.settings.eco_mode
+            && self.live != LiveState::Offline
+            && self.recorder.is_none();
+        let mut wanted: Vec<capture::SyncSource> = Vec::new();
         for scene_id in [self.state.preview_scene_id, self.state.program_scene_id] {
             if let Some(scene) = self.state.scene(scene_id) {
                 for src in &scene.sources {
                     if capture::is_capture_kind(src.kind)
-                        && !wanted.iter().any(|(id, _, _, _)| *id == src.id)
+                        && !wanted.iter().any(|w| w.id == src.id)
                     {
-                        wanted.push((src.id, src.kind, src.device.clone(), src.visible));
+                        wanted.push(capture::SyncSource {
+                            id: src.id,
+                            kind: src.kind,
+                            target: if src.kind == SourceKind::Browser {
+                                src.url.clone()
+                            } else {
+                                src.device.clone()
+                            },
+                            visible: src.visible,
+                            browser_refresh_secs: src.browser_refresh_secs,
+                        });
                     }
                 }
             }
         }
-        self.capture.sync(&wanted);
-        self.capture_statuses = wanted.iter().filter_map(|(id, _, _, _)| self.capture.status(*id).map(|st| (*id, st))).collect();
+        if !eco_paused {
+            self.capture.sync(&wanted);
+        }
+        if let Some(id) = self.browser_refresh_request.take() {
+            self.capture.refresh_browser(id);
+        }
+        self.capture_statuses = wanted.iter().filter_map(|w| self.capture.status(w.id).map(|st| (w.id, st))).collect();
         // Perbarui texture + snapshot frame untuk recorder.
         let mut snapshot: HashMap<u64, (Arc<Vec<u8>>, u32, u32)> = HashMap::new();
-        for (id, _, _, visible) in &wanted {
+        for w in if eco_paused { &[][..] } else { &wanted[..] } {
+            let (id, visible) = (&w.id, &w.visible);
             if !visible { continue; }
             if self.capture_statuses.get(id).is_some_and(|st| st.is_error()) {
                 self.capture_textures.remove(id);
@@ -534,6 +582,82 @@ impl AdiLiveApp {
                 }
             }
         }
+        // Image source asli: decode file, texture kanvas + frame rekaman.
+        let mut image_sources: Vec<(u64, String, bool)> = Vec::new();
+        for scene_id in [self.state.preview_scene_id, self.state.program_scene_id] {
+            if let Some(scene) = self.state.scene(scene_id) {
+                for src in &scene.sources {
+                    if src.kind == SourceKind::Image
+                        && !image_sources.iter().any(|(id, _, _)| *id == src.id)
+                    {
+                        image_sources.push((src.id, src.path.clone(), src.visible));
+                    }
+                }
+            }
+        }
+        for (id, path, visible) in if eco_paused { Vec::new() } else { image_sources } {
+            if !visible {
+                continue;
+            }
+            let sig = std::fs::metadata(&path)
+                .map(|m| format!("{}:{}:{:?}", path, m.len(), m.modified().ok()))
+                .unwrap_or_else(|_| format!("{path}:missing"));
+            let stale = self.image_cache.get(&id).map(|(s, _, _)| s != &sig).unwrap_or(true);
+            if stale {
+                let loaded = if path.trim().is_empty() {
+                    Err("Path gambar kosong — isi di Properties".to_string())
+                } else {
+                    image::open(&path)
+                        .map(|img| {
+                            let rgb = img.to_rgb8();
+                            let (w, h) = (rgb.width(), rgb.height());
+                            let scale = (640.0 / w as f32).min(360.0 / h as f32);
+                            let nw = ((w as f32 * scale).round() as u32).clamp(1, 640);
+                            let nh = ((h as f32 * scale).round() as u32).clamp(1, 360);
+                            let resized = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle);
+                            let mut out = vec![0u8; 640 * 360 * 3];
+                            let ox = (640 - nw) / 2;
+                            let oy = (360 - nh) / 2;
+                            for y in 0..nh {
+                                let src_row = (y * nw * 3) as usize;
+                                let dst_row = (((oy + y) * 640 + ox) * 3) as usize;
+                                out[dst_row..dst_row + (nw * 3) as usize]
+                                    .copy_from_slice(&resized.as_raw()[src_row..src_row + (nw * 3) as usize]);
+                            }
+                            (Arc::new(out), 640, 360)
+                        })
+                        .map_err(|e| format!("Gambar gagal dimuat: {e}"))
+                };
+                match loaded {
+                    Ok(frame) => {
+                        self.image_cache.insert(id, (sig, Some(frame), None));
+                    }
+                    Err(e) => {
+                        self.image_cache.insert(id, (sig, None, Some(e)));
+                    }
+                }
+            }
+            if let Some((_, frame, err)) = self.image_cache.get(&id).cloned() {
+                match (frame, err) {
+                    (Some((rgb, w, h)), _) => {
+                        snapshot.insert(id, (Arc::clone(&rgb), w, h));
+                        let gen = rgb.len() as u64 ^ (id << 8) ^ (w as u64) << 32;
+                        let tex_stale = self.capture_textures.get(&id).map(|(g, _)| *g != gen).unwrap_or(true);
+                        if tex_stale {
+                            let image = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                            let tex = ctx.load_texture(format!("adilive-image-{id}"), image, egui::TextureOptions::LINEAR);
+                            self.capture_textures.insert(id, (gen, tex));
+                        }
+                        self.capture_statuses.insert(id, capture::CaptureStatus::Running);
+                    }
+                    (None, Some(e)) => {
+                        self.capture_textures.remove(&id);
+                        self.capture_statuses.insert(id, capture::CaptureStatus::Error(e));
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Ok(mut frames) = self.capture_frames.lock() {
             *frames = snapshot;
         }
@@ -544,7 +668,11 @@ impl AdiLiveApp {
             }
         }
         self.audio_engine.sync_channels(self.state.mixer.clone());
-        self.audio_engine.set_master(self.state.settings.master_gain_db);
+        self.audio_engine.set_master(if self.live == LiveState::Paused {
+            -60.0
+        } else {
+            self.state.settings.master_gain_db
+        });
         let monitor = self.state.mixer.iter().any(|c| c.monitor != model::MonitorMode::Off);
         if monitor != self.audio_engine.monitor_enabled() {
             if let Err(e) = self.audio_engine.set_monitor_enabled(monitor) {
@@ -555,12 +683,12 @@ impl AdiLiveApp {
 
     fn start_recording(&mut self, kind: RecKind) {
         if self.recorder.is_some() {
-            self.log("Rekaman/replay buffer sudah jalan. Stop dulu sebelum mulai lagi.");
+            self.log("Rekaman/klip segmen sudah jalan. Stop dulu sebelum mulai lagi.");
             return;
         }
         let prefix = match kind {
             RecKind::Normal => self.state.settings.filename_prefix.clone(),
-            RecKind::ReplayBuffer => format!("{}-replay", self.state.settings.filename_prefix),
+            RecKind::ReplayBuffer => format!("{}-klip-segmen", self.state.settings.filename_prefix),
             RecKind::Clip => format!("{}-clip", self.state.settings.filename_prefix),
         };
         match Recorder::start(self.rec_config(&prefix)) {
@@ -571,7 +699,7 @@ impl AdiLiveApp {
                 self.log(match kind {
                     RecKind::Normal => format!("Merekam ke {path} (canvas + capture asli + audio mixer via ffmpeg)."),
                     RecKind::ReplayBuffer => {
-                        format!("Replay buffer jalan ({path}). Simpan klip untuk memfinalisasi segmen ini.")
+                        format!("Klip segmen jalan ({path}). Simpan klip untuk memfinalisasi segmen ini.")
                     }
                     RecKind::Clip => format!("Merekam klip 10 detik ke {path}."),
                 });
@@ -600,7 +728,7 @@ impl AdiLiveApp {
         if self.recorder.is_some() && self.rec_kind == RecKind::Normal {
             self.stop_recording();
         } else if self.recorder.is_some() {
-            self.log("Replay buffer/klip sedang jalan — stop dari tombolnya sendiri.");
+            self.log("Klip segmen sedang jalan — stop dari tombolnya sendiri.");
         } else {
             self.start_recording(RecKind::Normal);
         }
@@ -609,17 +737,17 @@ impl AdiLiveApp {
     fn save_replay_clip(&mut self) {
         if self.recorder.is_some() && self.rec_kind == RecKind::ReplayBuffer {
             if let Some(path) = self.stop_recording() {
-                self.log(format!("Klip replay tersimpan: {}. Buffer dimulai lagi.", path.display()));
+                self.log(format!("Klip segmen tersimpan: {}. Segmen baru dimulai lagi.", path.display()));
             }
             self.start_recording(RecKind::ReplayBuffer);
         } else if self.recorder.is_none() {
-            // Clip LIVE tanpa buffer: rekam 10 detik.
+            // Clip LIVE tanpa segmen aktif: rekam 10 detik.
             self.start_recording(RecKind::Clip);
             if self.recorder.is_some() {
                 self.clip_until = Some(Instant::now() + Duration::from_secs(10));
             }
         } else {
-            self.log("Sedang merekam biasa — klip replay butuh replay buffer aktif.");
+            self.log("Sedang merekam biasa — klip segmen butuh mode segmen aktif.");
         }
     }
 
@@ -746,7 +874,7 @@ impl AdiLiveApp {
         }
         if self.goody_coins_input > self.state.coin_balance {
             self.log(format!(
-                "Koin lokal tidak cukup: butuh {}, saldo {}.",
+                "Poin lokal tidak cukup: butuh {}, saldo {}.",
                 self.goody_coins_input, self.state.coin_balance
             ));
             return;
@@ -766,13 +894,13 @@ impl AdiLiveApp {
             FeedKind::System,
             "AdiLive",
             &format!(
-                "Goody Bag lokal dibuka: {} koin untuk {} pemenang. Ketik di chat untuk ikut.",
+                "Goody Bag lokal dibuka: {} poin lokal untuk {} pemenang. Peserta dari chat lokal.",
                 self.goody.coins, self.goody.winners_count
             ),
             "",
             0,
         );
-        self.log("Goody Bag lokal dibuat (tanpa koin/API TikTok).");
+        self.log("Goody Bag lokal dibuat (poin lokal, tanpa API TikTok).");
     }
 
     fn draw_goody(&mut self) {
@@ -780,7 +908,7 @@ impl AdiLiveApp {
             return;
         }
         if self.goody.entries.is_empty() {
-            self.log("Belum ada peserta Goody Bag — undian dibatalkan, koin dikembalikan.");
+            self.log("Belum ada peserta Goody Bag — undian dibatalkan, poin lokal dikembalikan.");
             self.state.coin_balance += self.goody.coins;
             self.goody.active = false;
             self.mark_dirty();
@@ -793,7 +921,7 @@ impl AdiLiveApp {
         let winners = self.goody.draw(seed);
         let per = self.goody.coins_per_winner();
         let line = format!(
-            "Goody Bag {} koin — pemenang: {} ({} koin/orang)",
+            "Goody Bag {} poin lokal — pemenang: {} ({} poin/orang)",
             self.goody.coins,
             winners.join(", "),
             per
@@ -912,17 +1040,11 @@ impl AdiLiveApp {
     // --------------------------------------------------------- soundboard
 
     fn play_pad(&mut self, idx: usize) {
-        const PADS: [(&str, f32); 6] = [
-            ("GG!", 880.0),
-            ("Tepuk Tangan", 520.0),
-            ("Horn", 392.0),
-            ("Wow!", 660.0),
-            ("Boom", 98.0),
-            ("Rimshot", 740.0),
-        ];
-        let (name, freq) = PADS[idx.min(5)];
+        const PADS: [&str; 6] = ["GG!", "Tepuk Tangan", "Horn", "Wow!", "Boom", "Rimshot"];
+        let idx = idx.min(5);
+        let name = PADS[idx];
         self.pad_flash[idx] = Some(Instant::now());
-        match play_tone(freq, &self.data_dir) {
+        match play_pad_sound(idx, &self.data_dir) {
             Ok(player) => self.log(format!("Soundboard \"{name}\" diputar via {player}.")),
             Err(e) => self.log(format!("Soundboard \"{name}\": {e}")),
         }
@@ -949,11 +1071,11 @@ impl AdiLiveApp {
     }
 }
 
-/// Putar nada pendek: tulis WAV sine lalu mainkan dengan player sistem
-/// yang tersedia (paplay/aplay/ffplay). Error jujur bila tidak ada.
-fn play_tone(freq: f32, data_dir: &std::path::Path) -> Result<String, String> {
+/// Sintesis bunyi soundboard yang berbeda per pad, tulis WAV, lalu
+/// mainkan dengan ffplay bawaan (fallback paplay/aplay di Linux).
+fn play_pad_sound(idx: usize, data_dir: &std::path::Path) -> Result<String, String> {
     let sample_rate = 44100u32;
-    let dur = 0.45f32;
+    let dur = [0.55f32, 0.8, 0.7, 0.65, 0.9, 0.55][idx.min(5)];
     let n = (sample_rate as f32 * dur) as usize;
     let mut wav: Vec<u8> = Vec::with_capacity(44 + n * 2);
     let data_len = (n * 2) as u32;
@@ -961,21 +1083,56 @@ fn play_tone(freq: f32, data_dir: &std::path::Path) -> Result<String, String> {
     wav.extend_from_slice(&(36 + data_len).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&sample_rate.to_le_bytes());
     wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
     wav.extend_from_slice(&2u16.to_le_bytes());
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
+    let mut seed = 0x1234_5678u32 ^ (idx as u32 * 0x9e37_79b9);
+    let mut noise = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let mut phase = 0.0f32;
     for i in 0..n {
         let t = i as f32 / sample_rate as f32;
-        let env = 1.0 - t / dur;
-        let v = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 0.5;
-        wav.extend_from_slice(&((v * i16::MAX as f32) as i16).to_le_bytes());
+        let v = match idx {
+            0 => { // GG: dua nada naik
+                let f = if t < 0.22 { 880.0 } else { 1318.5 };
+                phase += 2.0 * std::f32::consts::PI * f / sample_rate as f32;
+                phase.sin() * (1.0 - t / dur) * 0.55
+            }
+            1 => { // tepuk: burst noise berulang
+                let burst = ((t * 9.0).fract() < 0.28) as u8 as f32;
+                noise() * burst * (-t * 3.0).exp() * 0.65
+            }
+            2 => { // horn: square-ish harmonik
+                phase += 2.0 * std::f32::consts::PI * 392.0 / sample_rate as f32;
+                (phase.sin() + 0.45 * (2.0 * phase).sin() + 0.2 * (3.0 * phase).sin())
+                    * (1.0 - (t / dur) * 0.55) * 0.38
+            }
+            3 => { // wow: sweep turun
+                let f = 900.0 - 520.0 * (t / dur);
+                phase += 2.0 * std::f32::consts::PI * f / sample_rate as f32;
+                phase.sin() * (1.0 - t / dur) * 0.55
+            }
+            4 => { // boom: sine rendah decay + noise awal
+                phase += 2.0 * std::f32::consts::PI * (92.0 - 38.0 * (t / dur)) / sample_rate as f32;
+                (phase.sin() * 0.85 + noise() * (-t * 18.0).exp() * 0.25) * (-t * 4.2).exp()
+            }
+            _ => { // rimshot: noise tajam + ping
+                phase += 2.0 * std::f32::consts::PI * 1760.0 / sample_rate as f32;
+                (noise() * (-t * 28.0).exp() * 0.7 + phase.sin() * (-t * 16.0).exp() * 0.35)
+            }
+        };
+        wav.extend_from_slice(&((v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
     }
-    let path = data_dir.join("soundboard-tone.wav");
+    let path = data_dir.join(format!("soundboard-pad-{idx}.wav"));
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     std::fs::write(&path, wav).map_err(|e| format!("gagal menulis WAV: {e}"))?;
     let bundled = crate::recording::find_ffplay();
@@ -986,8 +1143,12 @@ fn play_tone(freq: f32, data_dir: &std::path::Path) -> Result<String, String> {
     for (player, args) in players {
         let mut cmd = std::process::Command::new(&player);
         cmd.args(&args).arg(&path);
-        cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         if cmd.spawn().is_ok() {
             return Ok(player.to_string());
         }
@@ -1098,15 +1259,6 @@ impl AdiLiveApp {
                     ],
                 ),
                 (
-                    "Docks",
-                    vec![
-                        ("Live Feed: Chat", "feedchat"),
-                        ("Live Feed: Gift", "feedgift"),
-                        ("Goody Bag", "goody"),
-                        ("Soundboard…", "soundboard"),
-                    ],
-                ),
-                (
                     "Scenes",
                     vec![
                         ("Scene baru", "newscene"),
@@ -1125,9 +1277,11 @@ impl AdiLiveApp {
                     "Tools",
                     vec![
                         ("Remote control + QR…", "remote"),
-                        ("Replay buffer on/off", "replay"),
-                        ("Simpan klip replay / Clip LIVE", "clip"),
+                        ("Klip segmen on/off", "replay"),
+                        ("Simpan klip segmen / Clip LIVE", "clip"),
                         ("Status virtual camera", "vcam"),
+                        ("Goody Bag", "goody"),
+                        ("Tambah Chatbox ke scene", "addchatbox"),
                         ("Cek pembaruan", "update"),
                     ],
                 ),
@@ -1139,8 +1293,8 @@ impl AdiLiveApp {
                     ],
                 ),
                 (
-                    self.tr("Kamera & HP", "Camera & Phone"),
-                    vec![("Perangkat kamera / cast HP…", "devices")],
+                    "Kamera & Perangkat",
+                    vec![("Perangkat kamera & audio…", "devices")],
                 ),
                 (
                     "Audio",
@@ -1148,19 +1302,6 @@ impl AdiLiveApp {
                         ("Pengaturan Audio…", "audiosettings"),
                         ("Soundboard…", "soundboard"),
                     ],
-                ),
-                ("Soundboard", vec![("Buka Soundboard…", "soundboard")]),
-                (
-                    "Widget LIVE",
-                    vec![
-                        ("Goody Bag", "goody"),
-                        ("Tambah Chatbox ke scene", "addchatbox"),
-                    ],
-                ),
-                ("Remote", vec![("Remote control + QR…", "remote")]),
-                (
-                    "Extension Hub",
-                    vec![("Status ekstensi/plugin", "extensions")],
                 ),
             ];
             for (title, items) in menus {
@@ -1222,7 +1363,9 @@ impl AdiLiveApp {
                 }
             }
             "dupsource" => {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk menduplikat.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     let sid = self.state.preview_scene_id;
                     if self.state.duplicate_source(sid, sel).is_some() {
                         self.mark_dirty();
@@ -1233,7 +1376,9 @@ impl AdiLiveApp {
                 }
             }
             "delsource" => {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk menghapus.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     let sid = self.state.preview_scene_id;
                     if self.state.delete_source(sid, sel) {
                         self.mark_dirty();
@@ -1315,9 +1460,6 @@ impl AdiLiveApp {
                 self.state.add_source(sid, SourceKind::Chatbox);
                 self.mark_dirty();
                 self.log("Chatbox ditambahkan ke scene Preview.");
-            }
-            "extensions" => {
-                self.log("Extension Hub: belum ada plugin terpasang. Plugin overlay HTML lokal direncanakan; tidak ada yang dijalankan diam-diam.");
             }
             _ => {}
         }
@@ -1504,6 +1646,13 @@ impl AdiLiveApp {
             }
             if small_btn(ui, "Scale to Window") {
                 self.canvas_zoom = 1.0;
+                self.canvas_pan = Vec2::ZERO;
+            }
+            if self.canvas_zoom > 1.0 {
+                if small_btn(ui, "←") { self.canvas_pan.x += 40.0; }
+                if small_btn(ui, "→") { self.canvas_pan.x -= 40.0; }
+                if small_btn(ui, "↑") { self.canvas_pan.y += 40.0; }
+                if small_btn(ui, "↓") { self.canvas_pan.y -= 40.0; }
             }
             ui.separator();
             let sel_name = self
@@ -1579,9 +1728,8 @@ impl AdiLiveApp {
         }
         w *= self.canvas_zoom;
         h *= self.canvas_zoom;
-        w = w.min(body.width());
-        h = h.min(body.height());
-        let canvas = Rect::from_center_size(body.center(), Vec2::new(w, h));
+        let pan = if self.canvas_zoom > 1.0 { self.canvas_pan } else { Vec2::ZERO };
+        let canvas = Rect::from_center_size(body.center() + pan, Vec2::new(w, h));
         let Some(scene) = scene else { return };
         let scene_id = scene.id;
         let drag = draw_canvas(
@@ -1594,6 +1742,7 @@ impl AdiLiveApp {
             self.state.selected_source_id,
             &self.capture_textures,
             &self.capture_statuses,
+            body,
             CanvasOverlay {
                 live: self.live,
                 viewers: self.viewers,
@@ -1614,15 +1763,25 @@ impl AdiLiveApp {
                     .take(6)
                     .map(|e| format!("{}: {}", e.user, e.text))
                     .collect(),
-                transition_alpha: self.transition_started.and_then(|t| {
-                    let dur = (self.state.transition_ms.max(1)) as f32 / 1000.0;
-                    let p = t.elapsed().as_secs_f32() / dur;
-                    if p < 1.0 {
-                        Some(1.0 - p)
-                    } else {
-                        None
-                    }
-                }),
+                transition_alpha: if self.state.transition_kind == "Fade" {
+                    self.transition_started.and_then(|t| {
+                        let dur = (self.state.transition_ms.max(1)) as f32 / 1000.0;
+                        let p = t.elapsed().as_secs_f32() / dur;
+                        if p < 1.0 { Some(1.0 - p) } else { None }
+                    })
+                } else {
+                    None
+                },
+                transition_slide: if self.state.transition_kind == "Slide" {
+                    self.transition_started.and_then(|t| {
+                        let dur = (self.state.transition_ms.max(1)) as f32 / 1000.0;
+                        let p = t.elapsed().as_secs_f32() / dur;
+                        if p < 1.0 { Some(p) } else { None }
+                    })
+                } else {
+                    None
+                },
+                chat_font_size: self.state.settings.chatbox_font_size,
                 time_secs: self.started.elapsed().as_secs_f32(),
             },
         );
@@ -1632,9 +1791,12 @@ impl AdiLiveApp {
             Stroke::new(if interactive { 1.6 } else { 1.0 }, border_color),
             egui::StrokeKind::Outside,
         );
-        if let Some((source_id, delta_norm, clicked)) = drag {
+        if let Some((source_id, delta_norm, clicked, pad)) = drag {
             if clicked {
                 self.state.selected_source_id = Some(source_id);
+            }
+            if let Some(pad) = pad {
+                self.play_pad(pad);
             }
             if delta_norm != Vec2::ZERO {
                 if let Some(sc) = self.state.scene_mut(scene_id) {
@@ -1700,6 +1862,8 @@ struct CanvasOverlay {
     eco_paused: bool,
     chat_lines: Vec<String>,
     transition_alpha: Option<f32>,
+    transition_slide: Option<f32>,
+    chat_font_size: f32,
     time_secs: f32,
 }
 
@@ -1727,9 +1891,11 @@ fn draw_canvas(
     selected: Option<u64>,
     textures: &HashMap<u64, (u64, egui::TextureHandle)>,
     statuses: &HashMap<u64, capture::CaptureStatus>,
+    clip: Rect,
     ov: CanvasOverlay,
-) -> Option<(u64, Vec2, bool)> {
-    let painter = ui.painter_at(canvas);
+) -> Option<(u64, Vec2, bool, Option<usize>)> {
+    let mut painter = ui.painter_at(canvas);
+    painter.set_clip_rect(clip.intersect(canvas));
     painter.rect_filled(canvas, egui::CornerRadius::same(2), CANVAS_BG);
     // Gradasi halus + grid.
     let bands = 24;
@@ -1769,16 +1935,21 @@ fn draw_canvas(
         egui::StrokeKind::Inside,
     );
 
-    let mut result: Option<(u64, Vec2, bool)> = None;
+    let mut result: Option<(u64, Vec2, bool, Option<usize>)> = None;
     for src in scene.sources.iter().filter(|s| s.visible) {
         let (nx, ny, nw, nh) = if portrait {
             portrait_map(src)
         } else {
             (src.x, src.y, src.w, src.h)
         };
+        let slide_dx = if is_program {
+            ov.transition_slide.map(|p| (1.0 - p) * canvas.width()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let rect = Rect::from_min_size(
             Pos2::new(
-                canvas.min.x + nx * canvas.width(),
+                canvas.min.x + nx * canvas.width() + slide_dx,
                 canvas.min.y + ny * canvas.height(),
             ),
             Vec2::new(nw * canvas.width(), nh * canvas.height()),
@@ -1792,7 +1963,7 @@ fn draw_canvas(
             alpha,
         );
         let capture_status = statuses.get(&src.id);
-        let fill = if capture::is_capture_kind(src.kind) && !textures.contains_key(&src.id) {
+        let fill = if (capture::is_capture_kind(src.kind) || src.kind == SourceKind::Image) && !textures.contains_key(&src.id) {
             Color32::from_rgba_unmultiplied(18, 22, 30, alpha)
         } else { base };
         painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
@@ -1808,7 +1979,7 @@ fn draw_canvas(
                     alpha,
                 ),
             );
-        } else if capture::is_capture_kind(src.kind) {
+        } else if capture::is_capture_kind(src.kind) || src.kind == SourceKind::Image {
             let msg = capture_status.map(|st| st.label()).unwrap_or_else(|| "Memulai capture…".into());
             let max_chars = ((rect.width() / 7.0) as usize).clamp(18, 72);
             let mut lines: Vec<String> = Vec::new();
@@ -1891,7 +2062,26 @@ fn draw_canvas(
                 } else {
                     Vec2::ZERO
                 };
-                result = Some((src.id, delta, resp.clicked()));
+                let pad = if src.kind == SourceKind::Soundboard && resp.clicked() {
+                    resp.interact_pointer_pos().and_then(|pos| {
+                        let cols = 3;
+                        let rows = 2;
+                        let pad_w = (rect.width() - 24.0) / cols as f32;
+                        let pad_h = (rect.height() - 40.0) / rows as f32;
+                        let mut found = None;
+                        for i in 0..6 {
+                            let x = rect.min.x + 8.0 + (i % cols) as f32 * (pad_w + 4.0);
+                            let y = rect.min.y + 26.0 + (i / cols) as f32 * (pad_h + 4.0);
+                            if Rect::from_min_size(Pos2::new(x, y), Vec2::new(pad_w, pad_h)).contains(pos) {
+                                found = Some(i);
+                            }
+                        }
+                        found
+                    })
+                } else {
+                    None
+                };
+                result = Some((src.id, delta, resp.clicked(), pad));
             }
         }
     }
@@ -2026,7 +2216,7 @@ fn draw_source_glyph(painter: &egui::Painter, rect: Rect, src: &Source, ov: &Can
                 painter.text(
                     Pos2::new(c.x, rect.max.y - 22.0),
                     Align2::CENTER_BOTTOM,
-                    truncate(&src.url, 26),
+                    "Phone Cast belum terhubung",
                     FontId::proportional(11.0),
                     TEXT,
                 );
@@ -2117,6 +2307,16 @@ fn draw_source_glyph(painter: &egui::Painter, rect: Rect, src: &Source, ov: &Can
             }
         }
         SourceKind::Chatbox => {
+            if !src.text.trim().is_empty() {
+                painter.text(
+                    Pos2::new(rect.min.x + 8.0, rect.min.y + 8.0),
+                    Align2::LEFT_TOP,
+                    truncate(&src.text, 32),
+                    FontId::proportional((src.font_size * 0.55).clamp(10.0, 22.0)),
+                    TEXT,
+                );
+            }
+            let font = ov.chat_font_size.clamp(9.0, 30.0);
             let mut y = rect.min.y + 26.0;
             for line in ov.chat_lines.iter().rev() {
                 if y > rect.max.y - 14.0 {
@@ -2125,11 +2325,11 @@ fn draw_source_glyph(painter: &egui::Painter, rect: Rect, src: &Source, ov: &Can
                 painter.text(
                     Pos2::new(rect.min.x + 8.0, y),
                     Align2::LEFT_TOP,
-                    truncate(line, ((rect.width() / 6.5) as usize).clamp(8, 38)),
-                    FontId::proportional(11.5),
+                    truncate(line, ((rect.width() / (font * 0.55)) as usize).clamp(8, 48)),
+                    FontId::proportional(font),
                     TEXT,
                 );
-                y += 17.0;
+                y += font + 5.0;
             }
             if ov.chat_lines.is_empty() {
                 painter.text(
@@ -2188,11 +2388,11 @@ impl AdiLiveApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "Set") {
+                if small_btn(ui, "Pengaturan") {
                     self.settings_open = true;
                     self.settings_tab = 0;
                 }
-                if small_btn(ui, "Menu") {
+                if small_btn(ui, "Goody") {
                     self.feed_tab = FeedTab::Goody;
                 }
             });
@@ -2364,10 +2564,10 @@ impl AdiLiveApp {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if small_btn(ui, "Gift Rose") {
+            if small_btn(ui, "Tes gift Rose (lokal)") {
                 self.add_feed(FeedKind::Gift, "penonton_lokal", "", "Rose", 1);
             }
-            if small_btn(ui, "Gift Perfume") {
+            if small_btn(ui, "Tes gift Perfume (lokal)") {
                 self.add_feed(FeedKind::Gift, "penonton_lokal", "", "Perfume", 20);
             }
             let mut sim = self.state.settings.sim_feed_enabled;
@@ -2386,18 +2586,23 @@ impl AdiLiveApp {
         section_title(ui, "Goody Bag (lokal)");
         ui.label(
             RichText::new(format!(
-                "Saldo koin lokal: {} · undian dari peserta chat, tanpa API TikTok",
+                "Saldo poin lokal: {} · undian dari peserta chat lokal, tanpa API TikTok",
                 self.state.coin_balance
             ))
             .size(11.5)
             .color(MUTED),
         );
+        if small_btn(ui, "Tambah 100 poin lokal") {
+            self.state.coin_balance = self.state.coin_balance.saturating_add(100);
+            self.mark_dirty();
+            self.log("100 poin lokal ditambahkan (poin ini hanya di AdiLive, bukan koin TikTok).");
+        }
         if self.goody.active {
             let elapsed = self.goody_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
             let remain = (self.goody.duration_secs as u64).saturating_sub(elapsed);
             ui.label(
                 RichText::new(format!(
-                    "Aktif: {} koin · {} pemenang · peserta {} · sisa {}",
+                    "Aktif: {} poin · {} pemenang · peserta {} · sisa {}",
                     self.goody.coins,
                     self.goody.winners_count,
                     self.goody.entries.len(),
@@ -2409,17 +2614,11 @@ impl AdiLiveApp {
                 if fill_btn(ui, "Undi Pemenang", PRIMARY) {
                     self.draw_goody();
                 }
-                if small_btn(ui, "Ikut (saya)") {
-                    let me = "saya".to_string();
-                    if !self.goody.entries.contains(&me) {
-                        self.goody.entries.push(me);
-                    }
-                }
                 if small_btn(ui, "Batalkan (refund)") {
                     self.state.coin_balance += self.goody.coins;
                     self.goody.active = false;
                     self.mark_dirty();
-                    self.log("Goody Bag dibatalkan, koin lokal dikembalikan.");
+                    self.log("Goody Bag dibatalkan, poin lokal dikembalikan.");
                 }
             });
             for e in self.goody.entries.iter().take(20) {
@@ -2427,7 +2626,7 @@ impl AdiLiveApp {
             }
         } else {
             ui.horizontal(|ui| {
-                ui.label("Koin");
+                ui.label("Poin");
                 ui.add(egui::DragValue::new(&mut self.goody_coins_input).range(1..=100000));
                 ui.label("Pemenang");
                 ui.add(egui::DragValue::new(&mut self.goody_winners_input).range(1..=50));
@@ -2446,7 +2645,7 @@ impl AdiLiveApp {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Pemenang: {} ({} koin/orang)",
+                                "Pemenang: {} ({} poin/orang)",
                                 self.goody.winners.join(", "),
                                 self.goody.coins_per_winner()
                             ))
@@ -2681,7 +2880,9 @@ impl AdiLiveApp {
                     let selected = self.state.selected_source_id == Some(src.id);
                     ui.horizontal(|ui| {
                         if small_btn(ui, if src.visible { "Lihat" } else { "Sembunyi" }) {
-                            if let Some(sc) = self.state.scene_mut(scene_id) {
+                            if src.locked {
+                                self.log("Source terkunci — buka kunci dulu untuk mengubahnya.");
+                            } else if let Some(sc) = self.state.scene_mut(scene_id) {
                                 if let Some(s) =
                                     sc.sources.iter_mut().find(|s| s.id == src.id)
                                 {
@@ -2728,7 +2929,9 @@ impl AdiLiveApp {
                 self.add_source_open = true;
             }
             if small_btn(ui, "Hapus") {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk menghapus.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     if self.state.delete_source(scene_id, sel) {
                         self.mark_dirty();
                         self.log("Source dihapus.");
@@ -2739,7 +2942,9 @@ impl AdiLiveApp {
                 self.properties_open = true;
             }
             if small_btn(ui, "Naik") {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk mengubah urutan.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     // Naik layer = geser ke akhir daftar gambar.
                     if self.state.move_source(scene_id, sel, 1) {
                         self.mark_dirty();
@@ -2747,14 +2952,18 @@ impl AdiLiveApp {
                 }
             }
             if small_btn(ui, "Turun") {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk mengubah urutan.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     if self.state.move_source(scene_id, sel, -1) {
                         self.mark_dirty();
                     }
                 }
             }
             if small_btn(ui, "Duplikat") {
-                if let Some(sel) = self.state.selected_source_id {
+                if self.selected_source_locked() {
+                    self.log("Source terkunci — buka kunci dulu untuk menduplikat.");
+                } else if let Some(sel) = self.state.selected_source_id {
                     if self.state.duplicate_source(scene_id, sel).is_some() {
                         self.mark_dirty();
                     }
@@ -2767,9 +2976,6 @@ impl AdiLiveApp {
         ui.horizontal(|ui| {
             section_title(ui, "Audio Mixer");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "DAW") {
-                    self.log("DAW/ReaStream belum terhubung; mixer perangkat asli AdiLive tetap jalan.");
-                }
                 if small_btn(ui, "Set") {
                     self.settings_open = true;
                     self.settings_tab = 3;
@@ -2797,6 +3003,9 @@ impl AdiLiveApp {
             };
             (c.id, txt)
         }).collect();
+        let audio_devices: Vec<String> = self.audio_engine.devices().iter().map(|d| d.name.clone()).collect();
+        let mixer_len = self.state.mixer.len();
+        let mut mixer_log: Option<String> = None;
         let list_h = (ui.available_height() - 6.0).max(40.0);
         egui::ScrollArea::vertical()
             .id_salt("mixer-scroll")
@@ -2805,11 +3014,7 @@ impl AdiLiveApp {
                 let mut remove_id: Option<u64> = None;
                 for ch in self.state.mixer.iter_mut() {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(truncate(&ch.name, 20))
-                                .size(12.0)
-                                .color(TEXT),
-                        );
+                        if ui.add(egui::TextEdit::singleline(&mut ch.name).desired_width(120.0)).changed() { self.dirty = true; }
                         // VU meter dari level PCM perangkat asli.
                         let level = if ch.muted { 0.0 } else { levels.get(&ch.id).copied().unwrap_or(0.0) };
                         let (rect, _) = ui.allocate_exact_size(
@@ -2856,7 +3061,19 @@ impl AdiLiveApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Balance").size(10.5).color(MUTED));
                         if ui.add(egui::Slider::new(&mut ch.balance, -1.0..=1.0).show_value(false)).changed() { self.dirty = true; }
-                        if ui.add(egui::TextEdit::singleline(&mut ch.device).desired_width(150.0).hint_text("Nama perangkat audio")).changed() { self.dirty = true; }
+                        egui::ComboBox::from_id_salt(("mixer-device", ch.id))
+                            .selected_text(truncate(&ch.device, 26))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for dev in &audio_devices {
+                                    if ui.selectable_value(&mut ch.device, dev.clone(), dev).clicked() {
+                                        self.dirty = true;
+                                    }
+                                }
+                                if audio_devices.is_empty() {
+                                    ui.label("Tidak ada perangkat terdeteksi — Refresh");
+                                }
+                            });
                     });
                     ui.horizontal(|ui| {
                         let slider = ui.add(
@@ -2886,7 +3103,6 @@ impl AdiLiveApp {
                     ui.horizontal_wrapped(|ui| {
                         for (label, field) in [
                             ("Noise Suppr.", &mut ch.noise_suppression),
-                            ("Echo Cancel", &mut ch.echo_cancel),
                             ("Compressor", &mut ch.compressor),
                             ("Limiter", &mut ch.limiter),
                         ] {
@@ -2911,12 +3127,17 @@ impl AdiLiveApp {
                     ui.add_space(4.0);
                 }
                 if let Some(id) = remove_id {
-                    if self.state.mixer.len() > 1 {
+                    if mixer_len > 1 {
                         self.state.mixer.retain(|c| c.id != id);
                         self.dirty = true;
+                    } else {
+                        mixer_log = Some("Channel terakhir tidak bisa dihapus — mixer butuh minimal 1 channel.".into());
                     }
                 }
             });
+        if let Some(msg) = mixer_log {
+            self.log(msg);
+        }
     }
 
     fn controls_dock(&mut self, ui: &mut egui::Ui) {
@@ -3009,9 +3230,9 @@ impl AdiLiveApp {
                     Vec2::new(w * 0.49, 26.0),
                     egui::Button::new(
                         RichText::new(if replay_on {
-                            "Replay: ON"
+                            "Segmen: ON"
                         } else {
-                            "Replay Buffer"
+                            "Klip Segmen"
                         })
                         .size(12.0)
                         .color(TEXT),
@@ -3067,26 +3288,7 @@ impl AdiLiveApp {
             self.settings_open = true;
         }
         ui.horizontal(|ui| {
-            let bw = (w - 8.0) / 3.0;
-            if ui
-                .add_sized(
-                    Vec2::new(bw, 26.0),
-                    egui::Button::new(RichText::new("Boost").size(12.0).color(TEXT))
-                        .fill(if self.boost_active { SELECTED } else { CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.boost_active = !self.boost_active;
-                if self.boost_active {
-                    self.state.settings.bitrate_kbps = 6000;
-                    self.log("Boost lokal aktif: target bitrate 6000 kbps (belum ada stream TikTok asli).");
-                } else {
-                    self.state.settings.bitrate_kbps = 4500;
-                    self.log("Boost mati: target bitrate kembali 4500 kbps.");
-                }
-                self.mark_dirty();
-            }
+            let bw = (w - 4.0) / 2.0;
             if ui
                 .add_sized(
                     Vec2::new(bw, 26.0),
@@ -3188,7 +3390,7 @@ impl AdiLiveApp {
                     RichText::new(format!(
                         "Target {} kbps · {} FPS | Sent — kbps · Encoder {} FPS · Preview {:.0} FPS · Drops — · CPU {} · GPU —",
                         self.state.settings.bitrate_kbps,
-                        self.state.settings.fps,
+                        self.state.settings.rec_fps,
                         enc_fps.as_deref().unwrap_or("—"),
                         self.fps_ema,
                         cpu
@@ -3290,7 +3492,7 @@ impl AdiLiveApp {
                 );
                 ui.add_space(8.0);
                 row(ui, "Bahasa / Language", |ui| {
-                    for lang in ["Bahasa Indonesia", "English"] {
+                    for lang in ["Bahasa Indonesia"] {
                         let sel = self.state.settings.language == lang;
                         if ui
                             .add(
@@ -3401,108 +3603,19 @@ impl AdiLiveApp {
                     .size(12.0),
                 );
                 ui.add_space(6.0);
-                // Kartu 1: kualitas
                 panel_frame().show(ui, |ui| {
-                    section_title(ui, self.tr("Kualitas Video & Audio", "Video & Audio Quality"));
-                    row(ui, "Kualitas", |ui| {
-                        if combo(
-                            ui,
-                            "bc-quality",
-                            &mut self.state.settings.stream_quality,
-                            &["540p", "720p", "1080p"],
-                        ) {
-                            self.mark_dirty();
-                        }
-                    });
-                    row(ui, "Bitrate (kbps)", |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.state.settings.bitrate_kbps,
-                                    1500..=10000,
-                                )
-                                .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            self.mark_dirty();
-                        }
-                        ui.label(
-                            RichText::new("rekomendasi 6000").size(11.0).color(MUTED),
-                        );
-                    });
-                    row(ui, "Encoder", |ui| {
-                        if combo(
-                            ui,
-                            "bc-encoder",
-                            &mut self.state.settings.encoder,
-                            &[
-                                "Otomatis (NVENC → AMF → QSV → CPU)",
-                                "x264 (CPU)",
-                                "NVENC (NVIDIA)",
-                                "AMF (AMD)",
-                                "QSV (Intel)",
-                            ],
-                        ) {
-                            self.mark_dirty();
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                // Kartu 2: judul & kategori
-                panel_frame().show(ui, |ui| {
-                    section_title(ui, self.tr("Judul & Kategori", "Title & Category"));
+                    section_title(ui, "LIVE lokal");
                     row(ui, "Judul LIVE", |ui| {
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(
-                                    &mut self.state.settings.stream_title,
-                                )
-                                .desired_width(320.0),
-                            )
-                            .changed()
-                        {
-                            self.mark_dirty();
-                        }
+                        if ui.add(egui::TextEdit::singleline(&mut self.state.settings.stream_title).desired_width(320.0)).changed() { self.mark_dirty(); }
                     });
-                    row(ui, "Kategori", |ui| {
-                        if combo(
-                            ui,
-                            "bc-category",
-                            &mut self.state.settings.stream_category,
-                            &["Obrolan", "Game", "Musik", "Edukasi", "Kuliner", "Olahraga"],
-                        ) {
-                            self.mark_dirty();
-                        }
+                    row(ui, "Target bitrate (kbps)", |ui| {
+                        if ui.add(egui::Slider::new(&mut self.state.settings.bitrate_kbps, 1500..=10000).trailing_fill(true)).changed() { self.mark_dirty(); }
+                        ui.label(RichText::new("status lokal").size(11.0).color(MUTED));
                     });
-                });
-                ui.add_space(6.0);
-                // Kartu 3: kontrol penonton
-                panel_frame().show(ui, |ui| {
-                    section_title(ui, self.tr("Kontrol Penonton", "Audience Controls"));
-                    if ui
-                        .checkbox(
-                            &mut self.state.settings.audience_18plus,
-                            "Khusus penonton 18+",
-                        )
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                    row(ui, "Stream delay (detik)", |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut self.state.settings.stream_delay_secs,
-                                    0..=300,
-                                )
-                                .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            self.mark_dirty();
-                        }
+                    row(ui, "Username (host lokal)", |ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut self.state.settings.tiktok_username).desired_width(240.0)).changed() { self.mark_dirty(); }
                     });
+                    ui.label(RichText::new("Tidak ada pilihan encoder/kategori/delay di sini karena stream ke TikTok belum terhubung.").size(11.0).color(MUTED));
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -3563,8 +3676,7 @@ impl AdiLiveApp {
                 ui.label(
                     RichText::new(
                         "AdiLive tidak membundel TikTok MediaSDK dan belum punya jalur login \
-                         resmi, jadi tombol Masuk belum bisa menghubungkan akun. Username di \
-                         bawah hanya dipakai sebagai nama host lokal.",
+                         resmi. Username di bawah hanya dipakai sebagai nama host lokal.",
                     )
                     .color(MUTED)
                     .size(12.0),
@@ -3582,47 +3694,6 @@ impl AdiLiveApp {
                         .changed()
                     {
                         self.mark_dirty();
-                    }
-                });
-                row(ui, "Path MediaSDK (opsional)", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(
-                                &mut self.state.settings.mediasdk_path,
-                            )
-                            .hint_text("folder runtime resmi bila kamu punya sendiri")
-                            .desired_width(240.0),
-                        )
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if small_btn(ui, "Cek path MediaSDK") {
-                        let p = self.state.settings.mediasdk_path.trim().to_string();
-                        if p.is_empty() {
-                            self.log("Path MediaSDK kosong — AdiLive memang tidak membundelnya.");
-                        } else if std::path::Path::new(&p).exists() {
-                            self.log(format!(
-                                "Path MediaSDK ada di disk ({p}), tapi integrasi login/stream belum dihubungkan di AdiLive v{}.",
-                                model::VERSION
-                            ));
-                        } else {
-                            self.log(format!("Path MediaSDK tidak ditemukan: {p}"));
-                        }
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(self.tr("Masuk (belum tersedia)", "Sign In (unavailable)"))
-                                    .color(MUTED),
-                            )
-                            .fill(CARD),
-                        )
-                        .clicked()
-                    {
-                        self.log("Login TikTok belum tersedia: MediaSDK belum terhubung. Tidak ada kredensial yang diminta/dikirim.");
                     }
                 });
             });
@@ -3714,7 +3785,7 @@ impl AdiLiveApp {
             0 => {
                 section_title(ui, "Umum");
                 row(ui, "Bahasa antarmuka", |ui| {
-                    for lang in ["Bahasa Indonesia", "English"] {
+                    for lang in ["Bahasa Indonesia"] {
                         let sel = s.language == lang;
                         if ui
                             .add(
@@ -3778,50 +3849,22 @@ impl AdiLiveApp {
             }
             1 => {
                 section_title(ui, "Siaran");
-                ui.label(RichText::new("Stream asli ke TikTok belum terhubung (MediaSDK tidak dibundel). Nilai ini dipakai LIVE lokal + target status bar.").size(11.5).color(AMBER));
+                ui.label(RichText::new("Stream asli ke TikTok belum terhubung (MediaSDK tidak dibundel, tidak ada login). LIVE berjalan lokal; judul dan target bitrate di bawah dipakai tampilan/status LIVE lokal.").size(11.5).color(AMBER));
                 row(ui, "Judul LIVE", |ui| {
                     if ui.add(egui::TextEdit::singleline(&mut s.stream_title).desired_width(320.0)).changed() { self.dirty = true; }
                 });
-                row(ui, "Kategori", |ui| {
-                    if combo(ui, "set-cat", &mut s.stream_category, &["Obrolan", "Game", "Musik", "Edukasi", "Kuliner", "Olahraga"]) { self.dirty = true; }
-                });
-                row(ui, "Kualitas", |ui| {
-                    if combo(ui, "set-quality", &mut s.stream_quality, &["540p", "720p", "1080p"]) { self.dirty = true; }
-                });
-                row(ui, "Bitrate (kbps)", |ui| {
+                row(ui, "Target bitrate (kbps)", |ui| {
                     if ui.add(egui::Slider::new(&mut s.bitrate_kbps, 1500..=10000).trailing_fill(true)).changed() { self.dirty = true; }
-                    ui.label(RichText::new("rekomendasi 6000").size(11.0).color(MUTED));
                 });
-                row(ui, "Encoder", |ui| {
-                    if combo(ui, "set-encoder", &mut s.encoder, &["Otomatis (NVENC → AMF → QSV → CPU)", "x264 (CPU)", "NVENC (NVIDIA)", "AMF (AMD)", "QSV (Intel)"]) { self.dirty = true; }
-                });
-                row(ui, "Server", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.server).desired_width(320.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Stream key", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.stream_key).password(true).desired_width(320.0)).changed() { self.dirty = true; }
-                });
-                ui.label(RichText::new("Stream key tersimpan hanya di JSON lokalmu. Jangan bagikan.").size(11.0).color(MUTED));
-                row(ui, "Stream delay (detik)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.stream_delay_secs, 0..=300).trailing_fill(true)).changed() { self.dirty = true; }
-                });
-                if ui.checkbox(&mut s.audience_18plus, "Khusus penonton 18+").changed() { self.dirty = true; }
-                ui.separator();
-                section_title(ui, "Akun TikTok");
-                row(ui, "Username", |ui| {
+                row(ui, "Username TikTok (nama host lokal)", |ui| {
                     if ui.add(egui::TextEdit::singleline(&mut s.tiktok_username).desired_width(240.0)).changed() { self.dirty = true; }
                 });
-                row(ui, "Path MediaSDK", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.mediasdk_path).desired_width(320.0)).changed() { self.dirty = true; }
-                });
-                if ui.checkbox(&mut s.auto_reconnect, "Sambung ulang otomatis (bila nanti terhubung)").changed() { self.dirty = true; }
             }
             2 => {
                 section_title(ui, "Keluaran / Rekaman");
                 row(ui, "Folder rekaman", |ui| {
                     if ui.add(egui::TextEdit::singleline(&mut s.output_dir).desired_width(380.0)).changed() { self.dirty = true; }
                 });
-                if ui.checkbox(&mut s.rec_same_as_stream, "Rekaman sama dengan pengaturan Streaming").changed() { self.dirty = true; }
                 row(ui, "Format", |ui| {
                     if combo(ui, "set-recfmt", &mut s.rec_format, &["mp4", "webm"]) { self.dirty = true; }
                     ui.label(RichText::new("MP4 = H.264/AAC · WebM = VP9/Opus (ffmpeg)").size(11.0).color(MUTED));
@@ -3855,84 +3898,32 @@ impl AdiLiveApp {
             }
             3 => {
                 section_title(ui, "Audio");
-                row(ui, "Sample rate", |ui| {
-                    let mut sr = s.sample_rate.to_string();
-                    if combo(ui, "set-sr", &mut sr, &["44100", "48000"]) {
-                        s.sample_rate = sr.parse().unwrap_or(48000);
-                        self.dirty = true;
-                    }
-                });
-                row(ui, "Mikrofon", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.mic_device).desired_width(280.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Audio desktop", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.desktop_device).desired_width(280.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Monitor", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.monitor_device).desired_width(280.0)).changed() { self.dirty = true; }
-                });
                 row(ui, "Gain master (dB)", |ui| {
                     if ui.add(egui::Slider::new(&mut s.master_gain_db, -30.0..=12.0)).changed() { self.dirty = true; }
                 });
-                if ui.checkbox(&mut s.ducking, "Ducking musik saat mikrofon bicara").changed() { self.dirty = true; }
                 if small_btn(ui, "Tes suara (nada 660 Hz)") {
-                    match play_tone(660.0, &self.data_dir) {
+                    match play_pad_sound(3, &self.data_dir) {
                         Ok(p) => deferred.push(format!("Nada tes diputar via {p}.")),
                         Err(e) => self.log(e),
                     }
                 }
-                ui.label(RichText::new("Audio perangkat asli via ffmpeg: gain/mute/balance/filter/monitor diterapkan ke mix rekaman. Desktop Windows butuh Stereo Mix/virtual cable bila tersedia.").size(11.0).color(MUTED));
+                ui.label(RichText::new("Perangkat dipilih per channel di Audio Mixer (dropdown perangkat nyata). Audio via ffmpeg bawaan: gain/mute/balance/filter/monitor diterapkan ke mix rekaman. Desktop Windows butuh Stereo Mix/virtual cable bila tersedia.").size(11.0).color(MUTED));
             }
             4 => {
                 section_title(ui, "Video");
-                row(ui, "Canvas landscape", |ui| {
-                    ui.label(format!("{}×{}", s.canvas_w, s.canvas_h));
-                    if small_btn(ui, "1280×720") { s.canvas_w = 1280; s.canvas_h = 720; self.dirty = true; }
-                    if small_btn(ui, "1920×1080") { s.canvas_w = 1920; s.canvas_h = 1080; self.dirty = true; }
-                });
-                row(ui, "FPS", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.fps, 15..=60)).changed() { self.dirty = true; }
-                });
-                row(ui, "Filter skala", |ui| {
-                    if combo(ui, "set-scale-filter", &mut s.scale_filter, &["Bicubic", "Bilinear", "Lanczos"]) { self.dirty = true; }
-                });
+                ui.label(RichText::new("Kanvas: Landscape 1280×720 dan Portrait 720×1280 (Dual Canvas). Rekaman mengikuti orientasi di tab Keluaran.").size(12.0).color(MUTED));
                 ui.separator();
                 section_title(ui, "Virtual Camera");
                 ui.label(RichText::new(&self.vcam.detail).size(12.0).color(MUTED));
-                let mut vcam_on = s.virtual_cam_enabled;
-                if ui.checkbox(&mut vcam_on, "Aktifkan virtual camera").changed() {
-                    if vcam_on && !self.vcam.available {
-                        deferred.push(format!("Virtual camera tidak bisa diaktifkan: {}", self.vcam.detail));
-                    } else {
-                        s.virtual_cam_enabled = vcam_on;
-                        self.dirty = true;
-                        deferred.push(
-                            if vcam_on {
-                                "Virtual camera ditandai aktif (output belum dihubungkan)."
-                            } else {
-                                "Virtual camera mati."
-                            }
-                            .to_string(),
-                        );
-                    }
-                }
+                ui.label(RichText::new("Output virtual camera belum dihubungkan — status di atas hanya deteksi, bukan kamera yang bisa dipilih aplikasi lain.").size(11.0).color(AMBER));
                 if small_btn(ui, "Cek ulang virtual camera") {
                     self.vcam = extras::virtual_cam_status();
                 }
             }
             5 => {
                 section_title(ui, "Adaptif & Performa");
-                if ui.checkbox(&mut s.auto_bitrate, "Auto-adapt bitrate bertangga").changed() { self.dirty = true; }
-                row(ui, "Preset GPU encoder", |ui| {
-                    if combo(ui, "set-gpu-preset", &mut s.gpu_preset, &["Otomatis (aman)", "NVIDIA p2 (cepat)", "NVIDIA p4 (seimbang)", "AMD speed", "AMD balanced", "Intel veryfast", "Intel balanced"]) { self.dirty = true; }
-                });
-                if ui.checkbox(&mut s.low_latency, "Mode latensi rendah").changed() { self.dirty = true; }
-                if ui.checkbox(&mut s.adaptive_resolution, "Resolusi adaptif saat jaringan turun").changed() { self.dirty = true; }
                 if ui.checkbox(&mut s.eco_mode, "Eco Mode (jeda preview saat LIVE)").changed() { self.dirty = true; }
                 if ui.checkbox(&mut s.game_perf_mode, "Game Performance Mode (preview ±10 FPS)").changed() { self.dirty = true; }
-                row(ui, "Replay buffer (detik)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.replay_buffer_secs, 10..=300)).changed() { self.dirty = true; }
-                });
                 row(ui, "Port remote control", |ui| {
                     if ui.add(egui::DragValue::new(&mut s.remote_port).range(1024..=65535)).changed() { self.dirty = true; }
                 });
@@ -3960,9 +3951,6 @@ impl AdiLiveApp {
                 section_title(ui, "Pembaruan");
                 row(ui, "Repo GitHub", |ui| {
                     if ui.add(egui::TextEdit::singleline(&mut s.repo).desired_width(280.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Channel", |ui| {
-                    if combo(ui, "set-channel", &mut s.update_channel, &["Stable", "Beta"]) { self.dirty = true; }
                 });
                 if ui.checkbox(&mut s.auto_check_update, "Cek pembaruan saat aplikasi dibuka").changed() { self.dirty = true; }
                 ui.horizontal(|ui| {
@@ -4037,6 +4025,11 @@ impl AdiLiveApp {
         self.state.preview_scene_id
     }
 
+    fn selected_source_locked(&self) -> bool {
+        let Some(sel) = self.state.selected_source_id else { return false };
+        self.state.scenes.iter().flat_map(|sc| &sc.sources).any(|s| s.id == sel && s.locked)
+    }
+
     fn properties_window(&mut self, ctx: &egui::Context) {
         if !self.properties_open {
             return;
@@ -4047,6 +4040,8 @@ impl AdiLiveApp {
         let capture_status = self.state.selected_source_id
             .and_then(|id| self.capture.status(id))
             .map(|st| st.label());
+        let mut pending_browser_refresh: Option<u64> = None;
+        let mut pending_log: Option<String> = None;
         egui::Window::new("Properties Source")
             .open(&mut open)
             .collapsible(false)
@@ -4062,6 +4057,14 @@ impl AdiLiveApp {
                     return;
                 };
                 ui.label(RichText::new(format!("{} · {}", src.kind.label(), src.kind.badge())).strong().color(TEXT));
+                if src.locked {
+                    ui.label(RichText::new("Source terkunci. Buka kunci untuk mengubah properties.").color(AMBER));
+                    if small_btn(ui, "Buka kunci") {
+                        src.locked = false;
+                        self.dirty = true;
+                    }
+                    return;
+                }
                 row(ui, "Nama", |ui| {
                     if ui.add(egui::TextEdit::singleline(&mut src.name).desired_width(280.0)).changed() { self.dirty = true; }
                 });
@@ -4079,28 +4082,49 @@ impl AdiLiveApp {
                         });
                         if ui.checkbox(&mut src.scrolling_text, "Teks berjalan (scrolling)").changed() { self.dirty = true; }
                     }
-                    SourceKind::Browser | SourceKind::PhoneCast => {
+                    SourceKind::Browser => {
                         row(ui, "URL", |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut src.url).desired_width(300.0)).changed() { self.dirty = true; }
+                            if ui.add(egui::TextEdit::singleline(&mut src.url).desired_width(300.0).hint_text("google.com")).changed() { self.dirty = true; }
                         });
+                        ui.horizontal(|ui| {
+                            if small_btn(ui, "Muat ulang") {
+                                pending_browser_refresh = Some(src.id);
+                            }
+                            if small_btn(ui, "Buka di browser sistem") {
+                                if let Ok(url) = browser::normalize_url(&src.url) {
+                                    if let Err(e) = updater::open_url(&url) {
+                                        pending_log = Some(format!("Gagal membuka browser sistem: {e}"));
+                                    }
+                                }
+                            }
+                        });
+                        row(ui, "Auto-refresh (detik, 0=mati)", |ui| {
+                            if ui.add(egui::Slider::new(&mut src.browser_refresh_secs, 0..=300)).changed() { self.dirty = true; }
+                        });
+                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Browser Chromium bawaan AdiLive — halaman asli tampil di kanvas & rekaman.".into())).size(11.0).color(MUTED));
+                    }
+                    SourceKind::PhoneCast => {
+                        ui.label(RichText::new("Phone Cast belum terhubung (tidak ada scrcpy/AirPlay) — source lama ini tidak menampilkan apa pun. Hapus source ini.").size(11.5).color(AMBER));
                     }
                     SourceKind::Image => {
                         row(ui, "Path gambar", |ui| {
                             if ui.add(egui::TextEdit::singleline(&mut src.path).desired_width(300.0)).changed() { self.dirty = true; }
                         });
-                        ui.label(RichText::new("png/jpg/jpeg/webp/bmp/gif. Render gambar asli belum dihubungkan; kanvas menampilkan placeholder + path.").size(11.0).color(MUTED));
+                        ui.label(RichText::new("png/jpg/jpeg/webp/bmp/gif — gambar asli tampil di kanvas & rekaman. Path salah/rusak tampil sebagai error.").size(11.0).color(MUTED));
+                    }
+                    SourceKind::DisplayCapture | SourceKind::GameCapture => {
+                        ui.label(RichText::new("Menangkap layar utama penuh (gdigrab desktop). Untuk satu aplikasi pakai Window Capture.").size(11.5).color(MUTED));
+                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Capture ffmpeg bawaan.".into())).size(11.0).color(MUTED));
                     }
                     SourceKind::Camera
-                    | SourceKind::DisplayCapture
                     | SourceKind::WindowCapture
-                    | SourceKind::GameCapture
                     | SourceKind::CaptureCard => {
-                        row(ui, "Perangkat / target", |ui| {
+                        row(ui, if src.kind == SourceKind::WindowCapture { "Judul jendela" } else { "Perangkat" }, |ui| {
                             if ui.add(egui::TextEdit::singleline(&mut src.device).desired_width(280.0)).changed() { self.dirty = true; }
                         });
                         let options: Vec<String> = match src.kind {
                             SourceKind::Camera | SourceKind::CaptureCard => device_lists.video.clone(),
-                            SourceKind::WindowCapture | SourceKind::GameCapture => device_lists.windows.clone(),
+                            SourceKind::WindowCapture => device_lists.windows.clone(),
                             _ => Vec::new(),
                         };
                         if !options.is_empty() {
@@ -4123,11 +4147,6 @@ impl AdiLiveApp {
                 row(ui, "Opacity", |ui| {
                     if ui.add(egui::Slider::new(&mut src.opacity, 0.0..=1.0)).changed() { self.dirty = true; }
                 });
-                if src.kind.has_audio() {
-                    row(ui, "Volume source", |ui| {
-                        if ui.add(egui::Slider::new(&mut src.volume, 0.0..=1.0)).changed() { self.dirty = true; }
-                    });
-                }
                 ui.separator();
                 ui.label(RichText::new("Posisi landscape 16:9 (0–1)").size(12.0).color(MUTED));
                 for (label, field) in [
@@ -4153,6 +4172,12 @@ impl AdiLiveApp {
                 }
             });
         self.properties_open = open;
+        if pending_browser_refresh.is_some() {
+            self.browser_refresh_request = pending_browser_refresh;
+        }
+        if let Some(msg) = pending_log {
+            self.log(msg);
+        }
     }
 
     fn filters_window(&mut self, ctx: &egui::Context) {
@@ -4176,19 +4201,15 @@ impl AdiLiveApp {
                     return;
                 };
                 ui.label(RichText::new(format!("Filter untuk \"{}\"", src.name)).strong().color(TEXT));
-                row(ui, "Background Blur", |ui| {
-                    if ui.add(egui::Slider::new(&mut src.filter_blur, 0.0..=1.0).text("Strength")).changed() { self.dirty = true; }
-                });
-                row(ui, "Sharpen", |ui| {
-                    if ui.add(egui::Slider::new(&mut src.filter_sharpen, 0.0..=1.0)).changed() { self.dirty = true; }
-                });
+                if src.locked {
+                    ui.label(RichText::new("Source terkunci — buka kunci di Properties untuk mengubah filter.").color(AMBER));
+                    return;
+                }
                 row(ui, "Brightness", |ui| {
                     if ui.add(egui::Slider::new(&mut src.filter_brightness, -0.5..=0.5)).changed() { self.dirty = true; }
                 });
-                ui.label(RichText::new("Brightness langsung terlihat di kanvas. Blur/sharpen tersimpan untuk pipeline capture nanti (belum diterapkan ke placeholder).").size(11.0).color(MUTED));
+                ui.label(RichText::new("Brightness langsung terlihat di kanvas.").size(11.0).color(MUTED));
                 if small_btn(ui, "Reset filter") {
-                    src.filter_blur = 0.0;
-                    src.filter_sharpen = 0.0;
                     src.filter_brightness = 0.0;
                     self.dirty = true;
                 }
@@ -4226,6 +4247,9 @@ impl AdiLiveApp {
                     .show(ui, |ui| {
                         let mut col = 0;
                         for kind in SourceKind::all() {
+                            if kind == SourceKind::PhoneCast {
+                                continue; // belum ada jalur cast nyata
+                            }
                             if !query.is_empty()
                                 && !kind.label().to_ascii_lowercase().contains(&query)
                             {
@@ -4262,7 +4286,7 @@ impl AdiLiveApp {
                     self.add_source_open = false;
                     self.log(format!("Source {} ditambahkan.", kind.label()));
                 }
-                ui.label(RichText::new("Kamera/game/window/display/capture card memakai capture ffmpeg asli. Phone cast masih placeholder.").size(11.0).color(MUTED));
+                ui.label(RichText::new("Kamera/game/window/display/capture card: capture ffmpeg asli. Browser: Chromium bawaan, halaman asli. Image: file gambar asli.").size(11.0).color(MUTED));
             });
         self.add_source_open = open && self.add_source_open;
     }
@@ -4277,7 +4301,7 @@ impl AdiLiveApp {
             .collapsible(false)
             .default_width(460.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Klik pad = bunyi instan (nada lokal via player sistem).").size(12.0).color(MUTED));
+                ui.label(RichText::new("Klik pad = bunyi instan hasil sintesis lokal via ffplay bawaan.").size(12.0).color(MUTED));
                 const PADS: [&str; 6] = ["GG!", "Tepuk Tangan", "Horn", "Wow!", "Boom", "Rimshot"];
                 let colors = [PRIMARY, LIVE_RED, GREEN, AMBER, Color32::from_rgb(0x7C, 0x3A, 0xED), Color32::from_rgb(0x0E, 0xA5, 0xB7)];
                 let mut clicked: Option<usize> = None;
@@ -4405,7 +4429,6 @@ impl AdiLiveApp {
                 let report = extras::diag_report(
                     self.cpu_percent,
                     self.fps_ema,
-                    self.fps_ema,
                     enc_fps,
                     live_label,
                     self.recorder.is_some(),
@@ -4450,43 +4473,32 @@ impl AdiLiveApp {
             .default_size(Vec2::new(780.0, 480.0))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                let sections: [(&str, &str); 8] = [
+                    ("Mulai Cepat", "Pilih scene di dock Scenes, tambah source dengan tombol +, atur posisi dengan drag di kanvas, lalu Mulai LIVE lokal dari Controls. Ingat: TikTok MediaSDK belum terhubung, jadi LIVE saat ini lokal."),
+                    ("Dual Canvas", "Kanvas kiri 16:9, kanan 9:16. Tab Landscape/Portrait memilih kanvas yang diedit; Copy Layout menyalin posisi landscape ke portrait. Mode Studio menampilkan Preview | Transition | Program."),
+                    ("Atur Audio", "Dock Audio Mixer: perangkat asli via ffmpeg, slider gain dB, mute, balance, monitor, filter per channel. VU meter dari level PCM perangkat. Channel dipilih dari daftar perangkat terdeteksi."),
+                    ("Kamera & Perangkat", "Menu Kamera & Perangkat membuka daftar kamera/audio/jendela asli. Kamera/capture card via DirectShow, display/game layar penuh via gdigrab, Window Capture mengikuti judul jendela nyata dan mencoba lagi otomatis. Browser memakai Chromium bawaan; Image memakai file gambar asli."),
+                    ("Pause LIVE", "Saat LIVE lokal, tombol Pause LIVE menampilkan layar jeda di Program dan memute audio program. Lanjutkan LIVE untuk kembali."),
+                    ("Goody Bag", "Tab Goody di Live Feed: undian lokal memakai saldo poin lokal AdiLive, peserta masuk dari chat lokal/manual, lalu Undi Pemenang. Ini bukan koin/API TikTok dan pemenang tidak menerima koin TikTok."),
+                    ("Rekaman & Klip Segmen", "Mulai rekam menulis MP4/WebM via ffmpeg: canvas + capture/browser/image asli + teks/chat + audio mixer. Klip segmen merekam sejak tombol dinyalakan; Simpan klip memfinalisasi segmen itu lalu mulai segmen baru."),
+                    ("Remote QR", "Menu Remote menyalakan server lokal + QR. Pindai dari HP di Wi-Fi yang sama untuk LIVE/Rekam/Pause/Scene/Transition/Klip. URL berisi token — jangan dibagikan."),
+                ];
+                let mut selected = ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::new("tutorial-topic"))).unwrap_or(0).min(sections.len()-1);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(200.0);
-                        for topic in [
-                            "Mulai Cepat",
-                            "Dual Canvas",
-                            "Atur Audio",
-                            "Kamera & HP",
-                            "Pause LIVE",
-                            "Goody Bag",
-                            "Rekaman & Replay",
-                            "Remote QR",
-                        ] {
-                            ui.label(RichText::new(topic).size(13.0).color(TEXT));
+                        for (i, (topic, _)) in sections.iter().enumerate() {
+                            if ui.selectable_label(selected == i, RichText::new(*topic).size(13.0)).clicked() {
+                                selected = i;
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("tutorial-topic"), i));
+                            }
                         }
                     });
                     ui.separator();
                     ui.vertical(|ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("tutorial-scroll")
-                            .show(ui, |ui| {
-                                let sections: [(&str, &str); 8] = [
-                                    ("Mulai Cepat", "Pilih scene di dock Scenes, tambah source dengan tombol +, atur posisi dengan drag di kanvas, lalu Mulai LIVE lokal dari Controls. Ingat: TikTok MediaSDK belum terhubung, jadi LIVE saat ini lokal."),
-                                    ("Dual Canvas", "Kanvas kiri 16:9, kanan 9:16. Tab Landscape/Portrait memilih kanvas yang diedit; Copy Layout menyalin posisi landscape ke portrait. Mode Studio menampilkan Preview | Transition | Program."),
-                                    ("Atur Audio", "Dock Audio Mixer: perangkat asli via ffmpeg, slider gain dB, mute, balance, monitor, filter per channel. VU meter dari level PCM perangkat."),
-                                    ("Kamera & HP", "Menu Kamera & Perangkat membuka daftar kamera/audio/jendela asli. Kamera/game/window/display capture via ffmpeg; phone cast masih placeholder."),
-                                    ("Pause LIVE", "Saat LIVE lokal, tombol Pause LIVE menampilkan layar jeda di Program dan memute overlay. Lanjutkan LIVE untuk kembali."),
-                                    ("Goody Bag", "Tab Goody di Live Feed: buat undian koin lokal, peserta masuk dari chat simulasi/manual, lalu Undi Pemenang. Tanpa koin/API TikTok."),
-                                    ("Rekaman & Replay", "Mulai rekam menulis MP4/WebM via ffmpeg: canvas + capture asli + audio mixer. Replay Buffer merekam segmen berjalan; Clip LIVE memfinalisasi klip."),
-                                    ("Remote QR", "Menu Remote menyalakan server lokal + QR. Pindai dari HP di Wi-Fi yang sama untuk LIVE/Rekam/Pause/Scene/Transition/Replay. URL berisi token — jangan dibagikan."),
-                                ];
-                                for (title, body) in sections {
-                                    ui.label(RichText::new(title).strong().color(TEXT));
-                                    ui.label(RichText::new(body).size(12.5).color(MUTED));
-                                    ui.add_space(8.0);
-                                }
-                            });
+                        ui.label(RichText::new(sections[selected].0).strong().size(18.0).color(TEXT));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(sections[selected].1).size(14.0).color(MUTED));
                     });
                 });
             });
@@ -4604,10 +4616,19 @@ impl AdiLiveApp {
                 if audio_devices.is_empty() {
                     ui.label(RichText::new("Tidak ada perangkat audio terdeteksi.").color(AMBER));
                 }
+                let mut add_channel: Option<String> = None;
                 for dev in &audio_devices {
-                    ui.label(RichText::new(format!("• {} ({})", dev.name, dev.backend.as_str())).size(12.0).color(MUTED));
+                    if ui.add_sized(Vec2::new(ui.available_width(), 26.0),
+                        egui::Button::new(RichText::new(format!("+ Channel mixer — {} ({})", dev.name, dev.backend.as_str())).color(TEXT)).fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))).clicked() {
+                        add_channel = Some(dev.name.clone());
+                    }
                 }
-                ui.label(RichText::new("Phone cast Android/iPhone masih placeholder — belum ada scrcpy/AirPlay terhubung.").size(11.5).color(AMBER));
+                if let Some(name) = add_channel {
+                    let id = self.state.alloc_id();
+                    self.state.mixer.push(AudioChannel::new(id, &truncate(&name, 24), &name));
+                    self.mark_dirty();
+                    self.log(format!("Channel mixer ditambahkan: {name}"));
+                }
                 if let Some((kind, device, name)) = add {
                     if let Some(id) = self.state.add_source(scene_id, kind) {
                         if let Some(scene) = self.state.scene_mut(scene_id) {
@@ -4894,7 +4915,11 @@ impl eframe::App for AdiLiveApp {
         }
         // Mode screenshot CLI: tunggu beberapa frame agar UI stabil.
         if let Some(path) = self.screenshot_cli.clone() {
-            if self.frame_count == 8 && !self.screenshot_done {
+            if self.frame_count >= 8
+                && self.started.elapsed() >= self.screenshot_wait
+                && !self.screenshot_done
+                && self.pending_screenshot.is_none()
+            {
                 self.request_screenshot(ctx, path);
             }
         }
@@ -4953,7 +4978,7 @@ fn print_help() {
          Pemakaian:\n  AdiLive [--data-dir <folder>] [--screenshot <file.png>]\n  AdiLive --version\n  AdiLive --help\n\n\
          --screenshot <file.png>  render UI, simpan PNG, lalu keluar\n\
          --data-dir <folder>      folder profil JSON + rekaman bawaan\n\
-         Env: ADILIVE_DATA_DIR, ADILIVE_SCREENSHOT\n\n\
+         Env: ADILIVE_DATA_DIR, ADILIVE_SCREENSHOT, ADILIVE_SCREENSHOT_WAIT_SECS\n\n\
          Catatan: TikTok MediaSDK belum terhubung dan tidak dibundel;\n\
          LIVE berjalan lokal. Rekaman memakai ffmpeg bila tersedia.",
         model::VERSION

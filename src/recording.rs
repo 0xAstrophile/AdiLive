@@ -30,6 +30,9 @@ pub struct RecSource {
     pub h: f32,
     pub opacity: f32,
     pub visible: bool,
+    /// Teks untuk source Text/Chatbox (drawtext di rekaman).
+    pub text: String,
+    pub font_size: f32,
 }
 
 #[derive(Clone)]
@@ -352,15 +355,24 @@ pub fn build_args(cfg: &RecConfig, out: &Path, font: Option<&Path>) -> Vec<Strin
             .to_string_lossy()
             .replace('\\', "/")
             .replace(':', "\\:");
-        let text = escape_drawtext(&format!("AdiLive — {}", cfg.scene_name));
-        let filter = format!(
-            "drawtext=fontfile='{font_esc}':text='{text}':fontsize=28:fontcolor=white:\
-             box=1:boxcolor=black@0.55:boxborderw=10:x=24:y=24,\
-             drawtext=fontfile='{font_esc}':text='%{{pts\\:hms}}':fontsize=24:\
-             fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-24:y=24"
-        );
-        args.push("-vf".into());
-        args.push(filter);
+        let mut filters: Vec<String> = Vec::new();
+        for src in cfg.sources.iter().filter(|s| s.visible && !s.text.trim().is_empty()) {
+            let fontsize = (src.font_size * cfg.height as f32 / 720.0).clamp(12.0, 96.0) as u32;
+            let x = (src.x.clamp(0.0, 1.0) * cfg.width as f32) as u32 + 8;
+            let y = (src.y.clamp(0.0, 1.0) * cfg.height as f32) as u32 + 8;
+            for (i, line) in src.text.lines().take(8).enumerate() {
+                if line.trim().is_empty() { continue; }
+                filters.push(format!(
+                    "drawtext=fontfile='{font_esc}':text='{}':fontsize={fontsize}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=6:x={x}:y={}",
+                    escape_drawtext(line),
+                    y + i as u32 * (fontsize + 8)
+                ));
+            }
+        }
+        if !filters.is_empty() {
+            args.push("-vf".into());
+            args.push(filters.join(","));
+        }
     }
     args.extend([
         "-map".into(),
@@ -408,8 +420,8 @@ pub fn build_args(cfg: &RecConfig, out: &Path, font: Option<&Path>) -> Vec<Strin
     args
 }
 
-/// Render satu frame RGB24: gradasi latar, kotak source terlihat, bar
-/// animasi bawah, titik REC berkedip. Murni & bisa ditest.
+/// Render satu frame RGB24: gradasi latar + latar source terlihat.
+/// Tanpa overlay paksa (REC/timecode/bar). Murni & bisa ditest.
 pub fn render_frame(buf: &mut [u8], w: u32, h: u32, t: f32, sources: &[RecSource]) {
     let (w, h) = (w as usize, h as usize);
     if buf.len() < w * h * 3 || w == 0 || h == 0 {
@@ -437,45 +449,23 @@ pub fn render_frame(buf: &mut [u8], w: u32, h: u32, t: f32, sources: &[RecSource
         for y in y0..y1.min(h) {
             for x in x0..x1.min(w) {
                 let i = (y * w + x) * 3;
-                let border = x < x0 + 3 || y < y0 + 3 || x + 3 >= x1 || y + 3 >= y1;
-                let (r, g, b) = if border {
-                    (235u8, 235u8, 240u8)
-                } else {
+                // Color = warna penuh; source lain = latar gelap netral
+                // (frame capture/browser/image dikomposit di atasnya;
+                // teks digambar drawtext). Tidak ada border/kotak warna
+                // yang menyamar sebagai isi.
+                let (r, g, b) = if s.kind_label == "Color" {
                     (s.color[0], s.color[1], s.color[2])
+                } else {
+                    (16u8, 19u8, 26u8)
                 };
-                buf[i] = blend(buf[i], r, a * if border { 0.9 } else { 0.75 });
-                buf[i + 1] = blend(buf[i + 1], g, a * if border { 0.9 } else { 0.75 });
-                buf[i + 2] = blend(buf[i + 2], b, a * if border { 0.9 } else { 0.75 });
+                buf[i] = blend(buf[i], r, a);
+                buf[i + 1] = blend(buf[i + 1], g, a);
+                buf[i + 2] = blend(buf[i + 2], b, a);
             }
         }
     }
-    // Bar progres animasi di bawah.
-    let bar_y = h.saturating_sub(10);
-    let progress = ((t % 10.0) / 10.0 * w as f32) as usize;
-    for y in bar_y..h {
-        for x in 0..progress.min(w) {
-            let i = (y * w + x) * 3;
-            buf[i] = 254;
-            buf[i + 1] = 44;
-            buf[i + 2] = 85;
-        }
-    }
-    // Titik REC berkedip kanan-atas.
-    if (t * 1.0) % 2.0 < 1.2 {
-        let (cx, cy, r) = (w.saturating_sub(36), 84usize.min(h.saturating_sub(1)), 12usize);
-        for y in cy.saturating_sub(r)..(cy + r).min(h) {
-            for x in cx.saturating_sub(r)..(cx + r).min(w) {
-                let dx = x as isize - cx as isize;
-                let dy = y as isize - cy as isize;
-                if dx * dx + dy * dy <= (r * r) as isize {
-                    let i = (y * w + x) * 3;
-                    buf[i] = 255;
-                    buf[i + 1] = 40;
-                    buf[i + 2] = 40;
-                }
-            }
-        }
-    }
+    let _ = t;
+
 }
 
 /// Komposit frame capture asli (rgb24) ke kotak source, nearest-neighbor.
@@ -569,7 +559,20 @@ mod tests {
             fps: 30,
             bitrate_kbps: 6000,
             scene_name: "LIVE: Utama 'tes'".into(),
-            sources: Vec::new(),
+            sources: vec![RecSource {
+                id: 1,
+                name: "Judul".into(),
+                kind_label: "Text".into(),
+                color: [0, 0, 0],
+                x: 0.05,
+                y: 0.05,
+                w: 0.5,
+                h: 0.1,
+                opacity: 1.0,
+                visible: true,
+                text: "LIVE: Utama 'tes'".into(),
+                font_size: 28.0,
+            }],
             filename_prefix: "AdiLive".into(),
             audio_tcp_port: None,
             audio_bitrate_kbps: 160,
@@ -592,7 +595,7 @@ mod tests {
         let webm = build_args(&cfg("webm"), Path::new("/tmp/x.webm"), None);
         assert!(webm.iter().any(|a| a == "libvpx-vp9"));
         assert!(webm.iter().any(|a| a == "libopus"));
-        // dengan font -> ada drawtext berisi nama scene ter-escape
+        // dengan font -> ada drawtext berisi teks source ter-escape
         let with_font = build_args(
             &cfg("mp4"),
             Path::new("/tmp/x.mp4"),
@@ -609,22 +612,22 @@ mod tests {
     fn render_frame_changes_over_time() {
         let src = vec![RecSource {
             id: 7,
-            name: "Kamera".into(),
-            kind_label: "Kamera".into(),
+            name: "Bar".into(),
+            kind_label: "Color".into(),
             color: [200, 30, 30],
             x: 0.1,
             y: 0.1,
             w: 0.3,
             h: 0.3,
             opacity: 1.0,
-            visible: true,
+            visible: true, text: String::new(), font_size: 28.0,
         }];
         let mut a = vec![0u8; 320 * 180 * 3];
         let mut b = vec![0u8; 320 * 180 * 3];
         render_frame(&mut a, 320, 180, 0.0, &src);
         render_frame(&mut b, 320, 180, 1.5, &src);
         assert_ne!(a, b);
-        // piksel di tengah kotak source kemerahan
+        // piksel di tengah kotak Color kemerahan
         let i = ((0.25 * 180.0) as usize * 320 + (0.25 * 320.0) as usize) * 3;
         assert!(a[i] > 100, "R={}", a[i]);
     }
@@ -663,6 +666,8 @@ mod tests {
                     h: 0.45,
                     opacity: 1.0,
                     visible: true,
+                    text: String::new(),
+                    font_size: 28.0,
                 }],
                 filename_prefix: "AdiLiveTest".into(),
                 audio_tcp_port: None,
@@ -688,7 +693,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "tcp://127.0.0.1:45678"));
         assert!(!args.iter().any(|a| a.contains("anullsrc")));
         let src = vec![RecSource { id: 3, name: "Cam".into(), kind_label: "Kamera".into(),
-            color: [0,0,0], x: 0.0, y: 0.0, w: 1.0, h: 1.0, opacity: 1.0, visible: true }];
+            color: [0,0,0], x: 0.0, y: 0.0, w: 1.0, h: 1.0, opacity: 1.0, visible: true, text: String::new(), font_size: 28.0 }];
         let mut buf = vec![0u8; 4 * 4 * 3];
         let frame = std::sync::Arc::new(vec![255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
         composite_capture_frames(&mut buf, 4, 4, &src, &|id| {

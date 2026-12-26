@@ -2,7 +2,7 @@
 ;
 ; Build:
 ;   makensis installer.nsi
-;   makensis /DAPP_VERSION=1.1.1 installer.nsi
+;   makensis /DAPP_VERSION=1.1.2 installer.nsi
 ;   makensis /DSOURCE_EXE=path\to\AdiLive.exe /DOUT_FILE=dist\AdiLive-Setup.exe installer.nsi
 ; or use packaging\build-installer.ps1, which syncs the version from
 ; Cargo.toml automatically.
@@ -15,6 +15,7 @@
 Unicode True
 RequestExecutionLevel user
 SetCompressor lzma
+SetCompressorDictSize 16
 
 !ifndef APP_NAME
   !define APP_NAME "AdiLive"
@@ -23,7 +24,7 @@ SetCompressor lzma
   !define APP_EXE "AdiLive.exe"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "1.1.1"
+  !define APP_VERSION "1.1.2"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "Adi Abdilah"
@@ -87,11 +88,15 @@ Section "Install"
   File "/oname=${APP_EXE}" "${SOURCE_EXE}"
   ; Optional sidecar runtime files (bridge, bundled tools): drop them in
   ; a runtime\ folder next to installer.nsi and they ship automatically.
+  ; Bundled runtime: FFmpeg/ffplay + Chromium headless shell for the
+  ; Browser source. Keep large binaries adjacent for solid LZMA matches.
   SetOutPath "$INSTDIR\runtime"
   File "runtime\ffmpeg.exe"
   File "runtime\ffplay.exe"
   File "runtime\FFMPEG-LICENSE.txt"
   File "runtime\FFMPEG-README.txt"
+  SetOutPath "$INSTDIR\runtime\browser"
+  File /r "runtime\browser\*.*"
   SetOutPath "$INSTDIR"
   File "LICENSE"
   File "README.md"

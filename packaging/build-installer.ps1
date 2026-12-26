@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-if (-not (Test-Path runtime\ffmpeg.exe) -or -not (Test-Path runtime\ffplay.exe)) { throw 'Bundled runtime missing. Run packaging\fetch-ffmpeg.ps1 first.' }
+if (-not (Test-Path runtime\ffmpeg.exe) -or -not (Test-Path runtime\ffplay.exe) -or -not (Test-Path runtime\browser\chrome-headless-shell.exe) -or -not (Test-Path runtime\browser\LICENSE.headless_shell)) { throw 'Bundled runtime missing. Run packaging\fetch-ffmpeg.ps1 and packaging\fetch-browser.ps1 first.' }
 
 if (-not $Version) {
     $cargo = Get-Content "Cargo.toml" -Raw

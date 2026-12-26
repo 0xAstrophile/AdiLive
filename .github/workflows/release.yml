@@ -122,6 +122,10 @@ jobs:
         shell: pwsh
         run: .\packaging\fetch-ffmpeg.ps1
 
+      - name: Fetch bundled Chromium browser runtime
+        shell: pwsh
+        run: .\packaging\fetch-browser.ps1
+
       - name: Install NSIS via Chocolatey
         shell: pwsh
         run: |
@@ -211,7 +215,7 @@ jobs:
 
           - **AdiLive-Setup.exe** - installer (per-user, no admin rights needed).
           - **$portable** - portable build, just unzip and run.
-          - Both packages bundle FFmpeg/ffplay in `runtime/`; no separate FFmpeg install or PATH setup is needed.
+          - Both packages bundle FFmpeg/ffplay and the Chromium headless shell in `runtime/`; no separate FFmpeg, browser, or PATH setup is needed.
 
           Honest status: the TikTok MediaSDK is not connected or
           bundled in this release, so LIVE sessions run locally and do

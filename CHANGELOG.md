@@ -6,6 +6,36 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-26
+
+### Added
+- Real Browser source: the bundled Chromium headless shell renders the
+  actual page (for example `google.com`) on both canvases and in
+  recordings, with editable URL, manual reload, auto-refresh, and
+  open-in-system-browser. Chromium is bundled in Setup and Portable;
+  no separate browser install is required.
+
+### Fixed
+- Window Capture now enumerates real visible Windows windows, matches
+  a stored title to the current title when a tab/document changes,
+  retries automatically, and shows a clear error instead of an ffmpeg
+  I/O error for a stale title. Microphone detection is unchanged.
+- Removed placeholder/dummy controls and stored-only settings: dead
+  broadcast fields (including the unused stream-key field), dead
+  audio/video/adaptive settings, redundant menus, Boost/DAW/extension
+  placeholders, the Phone Cast source, silent default mixer channels,
+  and the partial English language option. Remaining unavailable
+  features state their limit honestly (TikTok LIVE/login, phone cast,
+  virtual-camera output, global hotkeys, WASAPI loopback).
+- Image sources decode the real file, Soundboard pads are clickable
+  on the canvas with distinct synthesized sounds, locked sources
+  cannot be edited/moved/deleted until unlocked, canvas zoom can pan,
+  Eco Mode pauses preview capture while LIVE, and Goody Bag uses
+  clearly local points with a user-controlled top-up.
+- Package size optimization without removing required dependencies:
+  NSIS LZMA with a 16 MB dictionary and Portable ZIP deflate
+  level 9. FFmpeg, ffplay, and Chromium remain bundled.
+
 ## [1.1.1] - 2026-12-26
 
 ### Fixed

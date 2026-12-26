@@ -3,7 +3,7 @@ import base64,json,mimetypes,os,subprocess,sys,urllib.request,urllib.error,urlli
 sys.path.insert(0,"/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request,read_response_body
 OWNER,REPO="0xAstrophile","AdiLive"; API=f"https://api.github.com/repos/{OWNER}/{REPO}"; HOSTS=["api.github.com","uploads.github.com"]
-LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.1.1"
+LOCAL=os.path.expanduser("~/workspace/adilive"); TAG="v1.1.2"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*a): raise RuntimeError("redirect refused")
 OPENER=urllib.request.build_opener(NoRedirect())
@@ -44,11 +44,11 @@ if s!=200:
  s,tagobj=call("POST",f"{API}/git/tags",{"tag":TAG,"message":f"AdiLive {TAG}","object":main_sha,"type":"commit","tagger":{"name":"Adi Abdilah","email":"0xAstrophile@users.noreply.github.com"}});assert s==201,tagobj
  s,tagref=call("POST",f"{API}/git/refs",{"ref":f"refs/tags/{TAG}","sha":tagobj["sha"]});assert s==201,tagref;print("tag created",TAG)
 else:print("tag exists",TAG)
-desc="Native Rust LIVE studio for Windows with dual-canvas scenes, bundled FFmpeg capture, audio mixer, local live tools, and recording."
+desc="Native Rust LIVE studio for Windows with dual-canvas scenes, bundled FFmpeg and Chromium browser source, audio mixer, local live tools, and recording."
 s,upd=call("PATCH",API,{"description":desc,"homepage":f"https://github.com/{OWNER}/{REPO}/releases"});print("description",s,upd.get("description"))
-topics=["rust","egui","eframe","windows","desktop-app","live-streaming","studio","broadcast","ffmpeg","capture","audio-mixer","recording","portable","nsis"]
+topics=["rust","egui","eframe","windows","desktop-app","live-streaming","studio","broadcast","ffmpeg","chromium","browser-source","capture","audio-mixer","recording","portable","nsis"]
 s,upd=call("PUT",f"{API}/topics",{"names":topics});print("topics",s,upd.get("names"))
-notes=open(os.path.join(LOCAL,"RELEASE-NOTES-v1.1.1.md")).read()
+notes=open(os.path.join(LOCAL,"RELEASE-NOTES-v1.1.2.md")).read()
 s,rel=call("GET",f"{API}/releases/tags/{TAG}")
 if s==200:
  rid=rel["id"];s,rel=call("PATCH",f"{API}/releases/{rid}",{"tag_name":TAG,"name":f"AdiLive {TAG}","body":notes,"draft":False,"prerelease":False,"make_latest":"true"})

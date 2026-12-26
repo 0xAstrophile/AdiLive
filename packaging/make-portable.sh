@@ -12,7 +12,7 @@ if [ -z "$VERSION" ]; then
   VERSION="$(sed -n '/^\[package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
 fi
 [ -n "$VERSION" ] || { echo "Could not read version from Cargo.toml" >&2; exit 1; }
-[ -f runtime/ffmpeg.exe ] && [ -f runtime/ffplay.exe ] || { echo "Bundled runtime missing. Run packaging/fetch-ffmpeg.sh first." >&2; exit 1; }
+[ -f runtime/ffmpeg.exe ] && [ -f runtime/ffplay.exe ] && [ -f runtime/browser/chrome-headless-shell.exe ] && [ -f runtime/browser/LICENSE.headless_shell ] || { echo "Bundled runtime missing. Run packaging/fetch-ffmpeg.sh and packaging/fetch-browser.sh first." >&2; exit 1; }
 [ -f "$EXE" ] || { echo "AdiLive.exe not found: $EXE" >&2; exit 1; }
 
 STAGE="$(mktemp -d)"
@@ -30,5 +30,5 @@ printf 'AdiLive portable v%s - settings live in the data folder next to AdiLive.
 ZIP="$OUT_DIR/AdiLive-Portable-v$VERSION.zip"
 case "$ZIP" in /*) ;; *) ZIP="$PWD/$ZIP" ;; esac
 rm -f "$ZIP"
-(cd "$STAGE" && zip -qr "$ZIP" AdiLive)
+(cd "$STAGE" && zip -9 -qr "$ZIP" AdiLive)
 echo "Portable ZIP: $ZIP ($(du -h "$ZIP" | cut -f1))"

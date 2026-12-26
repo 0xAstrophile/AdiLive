@@ -67,8 +67,7 @@ pub fn ffmpeg_version() -> Option<String> {
 
 pub fn diag_report(
     cpu: Option<f32>,
-    preview_fps: f32,
-    program_fps: f32,
+    ui_fps: f32,
     encoder_fps: Option<f32>,
     live: &str,
     recording: bool,
@@ -84,7 +83,7 @@ pub fn diag_report(
         "AdiLive {} — laporan diagnostik\n\
          OS: {} ({})\n\
          CPU: {} · GPU: — · RAM sistem: {}\n\
-         FPS Preview: {:.0} · Program: {:.0} · Encoder: {}\n\
+         FPS UI: {:.0} · Encoder: {}\n\
          Status LIVE: {} · Rekaman: {}\n\
          ffmpeg: {}\n\
          TikTok MediaSDK: belum terhubung (tidak dibundel AdiLive)\n",
@@ -93,8 +92,7 @@ pub fn diag_report(
         std::env::consts::ARCH,
         cpu_s,
         mem_s,
-        preview_fps,
-        program_fps,
+        ui_fps,
         enc_s,
         live,
         if recording { "jalan" } else { "mati" },
@@ -612,7 +610,7 @@ mod tests {
 
     #[test]
     fn diag_report_honest_dashes() {
-        let r = diag_report(None, 60.0, 60.0, None, "Offline", false);
+        let r = diag_report(None, 60.0, None, "Offline", false);
         assert!(r.contains("GPU: —"));
         assert!(r.contains("Encoder: —"));
         assert!(r.contains("belum terhubung"));

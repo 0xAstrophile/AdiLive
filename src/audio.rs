@@ -23,7 +23,6 @@
 //!   source untuk desktop) dengan fallback ALSA (`-f alsa`).
 //! - `noise_suppression` per channel diterapkan sebagai noise gate
 //!   sederhana (ambang -45 dBFS), bukan AI noise suppression.
-//!   `echo_cancel` TIDAK diterapkan di jalur ffmpeg ini.
 //! - Monitor ffplay selalu ke perangkat output default OS; pilihan
 //!   perangkat monitor khusus tidak didukung jalur ini.
 //! - Server TCP selalu mengirim PCM terus-menerus selama engine jalan
@@ -1039,7 +1038,7 @@ fn channels_equal(a: &[AudioChannel], b: &[AudioChannel]) -> bool {
                 && x.monitor == y.monitor
                 && x.balance == y.balance
                 && x.noise_suppression == y.noise_suppression
-                && x.echo_cancel == y.echo_cancel
+               
                 && x.compressor == y.compressor
                 && x.limiter == y.limiter
         })
@@ -1783,9 +1782,6 @@ fn build_status_message(
     }
     if s.channels.iter().any(|c| c.noise_suppression) {
         parts.push("noise suppression = noise gate sederhana (-45 dBFS)".into());
-    }
-    if s.channels.iter().any(|c| c.echo_cancel) {
-        parts.push("echo cancel tidak diterapkan di jalur ffmpeg ini".into());
     }
     if cfg!(windows)
         && s.channels

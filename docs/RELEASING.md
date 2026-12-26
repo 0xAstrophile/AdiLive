@@ -13,6 +13,13 @@ Bump the version in **all** of these, in one commit:
    `## [X.Y.Z] - YYYY-MM-DD` section
 5. `THIRD_PARTY_NOTICES.md` — confirm bundled components/versions
 
+Fetch the bundled runtimes before local packaging (CI does this too):
+
+```powershell
+.\packaging\fetch-ffmpeg.ps1
+.\packaging\fetch-browser.ps1
+```
+
 ## Dry run first
 
 Actions → **Release** → Run workflow (leave the tag empty to build the
@@ -43,7 +50,7 @@ notes from the matching `CHANGELOG.md` section.
 ## Never ship
 
 - The TikTok MediaSDK or any TikTok proprietary asset (not bundled,
-  downloaded, or connected in v1.0.0 — see README).
+  downloaded, or connected — see README).
 - Session files, exported profiles, tokens, or `%APPDATA%\AdiLive`
   contents.
 - An EXE whose icon was not verified in the final binary.
