@@ -1,9 +1,17 @@
 // Reprodução de áudio no Windows.
-// Preferência: ffplay (sem janela, confiável p/ MP3). Fallback: PowerShell MediaPlayer.
+// Preferência: ffplay (sem janela, confiável p/ MP3). ffplay/ffprobe
+// TIDAK dibundel AdiLive, jadi fallback wajib jalan tanpa mereka:
+// MP3 -> PowerShell MediaPlayer, WAV (hasil SAPI lokal) ->
+// System.Media.SoundPlayer (scripts/play-wav.ps1). Keduanya memutar
+// ke output desktop default Windows; AdiLive menangkapnya lagi
+// lewat WASAPI loopback ke channel Desktop Audio di mixer/stream.
 // Todo processo tem prazo: um player pendurado segurava a fila para sempre (o Teddy
 // emudecia até o fim da live, e o ocioso e o desafio paravam junto, porque esperam a fila).
 import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
 import { config, log } from './config.js';
+import { playWavScriptPath } from './sapi-tts.js';
+import { emitTtsStatus } from './tts-status.js';
 
 let ffplayAvailable = null;
 let falhasSeguidasFfplay = 0;
@@ -19,12 +27,55 @@ const FALHOU_AO_INICIAR_MS = 1500;
 const FALHAS_PARA_DESISTIR = 3;
 
 /**
- * Duração do áudio em segundos via ffprobe; null se não conseguiu ler o arquivo, undefined se estourou o prazo.
+ * Durasi WAV dari header RIFF sendiri (byteRate + ukuran chunk
+ * data), tanpa ffprobe yang tidak dibundel. null bila bukan WAV
+ * yang bisa dibaca. Chunk dicari satu-satu karena SAPI bisa
+ * menulis chunk tambahan (LIST/fact) sebelum data.
+ * @param {Buffer} buf
+ * @returns {number|null} detik
+ */
+export function wavDurationSeconds(buf) {
+  if (!buf || buf.length < 44) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let byteRate = 0;
+  let dataBytes = 0;
+  let off = 12;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    if (id === 'fmt ' && size >= 16 && off + 8 + 16 <= buf.length) {
+      byteRate = buf.readUInt32LE(off + 8 + 8);
+    } else if (id === 'data') {
+      // Ukuran data bisa 0xFFFFFFFF di WAV streaming; pakai sisa file.
+      dataBytes = Math.min(size, buf.length - (off + 8));
+      if (byteRate > 0) break;
+    }
+    off += 8 + size + (size % 2);
+  }
+  if (byteRate <= 0 || dataBytes <= 0) return null;
+  return dataBytes / byteRate;
+}
+
+/**
+ * Duração do áudio em segundos: WAV dibaca dari header (tanpa
+ * ffprobe), selain itu via ffprobe; null se não conseguiu ler o
+ * arquivo, undefined se estourou o prazo.
  * Usada para manter a cena de comemoração no ar enquanto o Teddy "fala".
  * @param {string} file
  * @param {(cmd: string, args: string[]) => any} [criarProcesso] só para testes
  */
-export function audioDurationSeconds(file, criarProcesso = spawn) {
+export async function audioDurationSeconds(file, criarProcesso = spawn) {
+  if (/\.wav$/i.test(file)) {
+    const buf = await fs.readFile(file).catch(() => null);
+    const dur = buf ? wavDurationSeconds(buf) : null;
+    if (dur !== null) return dur;
+    // WAV rusak/tidak terbaca: jatuh ke ffprobe di bawah, yang
+    // membedakan "file korup" dari "ffprobe tidak terpasang".
+  }
+  return audioDurationViaFfprobe(file, criarProcesso);
+}
+
+function audioDurationViaFfprobe(file, criarProcesso = spawn) {
   return new Promise((resolve) => {
     const p = criarProcesso('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file]);
     // Prazo estourado devolve undefined (não sei), não null (não consegui ler): um ffprobe
@@ -138,6 +189,27 @@ function playWithFfplay(file, prazoMs, signal) {
   return tocarCom('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', file], {}, prazoMs, signal);
 }
 
+/**
+ * Jalur putar tanpa ffplay: WAV -> SoundPlayer (paling andal untuk
+ * WAV SAPI, tidak butuh Media Feature Pack), selain itu
+ * MediaPlayer. Diekspor untuk unit test.
+ */
+export function fallbackPlayerRoute(file) {
+  return /\.wav$/i.test(file) ? 'soundplayer' : 'powershell';
+}
+
+// WAV via System.Media.SoundPlayer (script dibundel): PlaySync ke
+// output desktop default, persis yang ditangkap WASAPI loopback.
+function playWavWithSoundPlayer(file, prazoMs, signal) {
+  return tocarCom(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', playWavScriptPath()],
+    { env: { ...process.env, TEDDY_AUDIO_FILE: file }, windowsHide: true },
+    prazoMs + 6000,
+    signal
+  );
+}
+
 // Fallback nativo: WPF MediaPlayer via PowerShell (suporta MP3, sem janela).
 // O caminho vai por variável de ambiente, não colado no script: o PowerShell trata as aspas
 // tipográficas (’ ‘) como aspas simples, e um caminho com "D’Ávila" quebrava o comando.
@@ -209,7 +281,7 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
   const prazoMs = Math.max(1, maxSeconds) * 1000;
   if (ffplayAvailable === null) {
     ffplayAvailable = await checkFfplay();
-    log('player', ffplayAvailable ? 'usando ffplay' : 'ffplay não encontrado, usando PowerShell MediaPlayer');
+    log('player', ffplayAvailable ? 'usando ffplay' : 'ffplay tidak ditemukan (tidak dibundel), memakai player PowerShell bawaan Windows');
   }
   if (ffplayAvailable) {
     let r = null;
@@ -233,7 +305,9 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
       // Encerrado no Ctrl+C: não é falha do ffplay e não conta para deixá-lo de lado
       if (encerrando) return { ok: false, via: 'nenhum', motivo: 'encerrando' };
       if (!deveTentarReserva(r)) {
-        return { ok: false, via: 'ffplay', motivo: r.estourou ? 'prazo estourado' : `saiu com código ${r.code}` };
+        const motivo = r.estourou ? 'prazo estourado' : `saiu com código ${r.code}`;
+        emitTtsStatus({ state: 'error', engine: 'player', message: `Audio TTS gagal diputar via ffplay (${motivo}). Cek output suara Windows; suara tidak masuk mixer/stream.`, error: motivo });
+        return { ok: false, via: 'ffplay', motivo };
       }
       if (++falhasSeguidasFfplay >= FALHAS_PARA_DESISTIR) {
         log('player', `ffplay falhou ${falhasSeguidasFfplay} vezes seguidas ao iniciar; passando a usar o PowerShell`);
@@ -245,13 +319,19 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
   }
   if (encerrando) return { ok: false, via: 'nenhum', motivo: 'encerrando' };
   if (signal?.aborted) return INTERROMPIDO;
+  const via = fallbackPlayerRoute(file);
   try {
-    const r = await playWithPowerShell(file, prazoMs, signal);
-    if (r.ok) return { ok: true, via: 'powershell' };
-    if (r.interrompido) return { ...INTERROMPIDO, via: 'powershell' };
-    return { ok: false, via: 'powershell', motivo: r.estourou ? 'prazo estourado' : `saiu com código ${r.code}` };
+    const r = via === 'soundplayer'
+      ? await playWavWithSoundPlayer(file, prazoMs, signal)
+      : await playWithPowerShell(file, prazoMs, signal);
+    if (r.ok) return { ok: true, via };
+    if (r.interrompido) return { ...INTERROMPIDO, via };
+    const motivo = r.estourou ? 'prazo estourado' : `saiu com código ${r.code}`;
+    emitTtsStatus({ state: 'error', engine: 'player', message: `Audio TTS gagal diputar via ${via} (${motivo}). Cek output suara Windows; suara tidak masuk mixer/stream.`, error: motivo });
+    return { ok: false, via, motivo };
   } catch (e) {
-    return { ok: false, via: 'powershell', motivo: e.message };
+    emitTtsStatus({ state: 'error', engine: 'player', message: `Audio TTS gagal diputar via ${via} (${e.message}). Cek output suara Windows; suara tidak masuk mixer/stream.`, error: e.message });
+    return { ok: false, via, motivo: e.message };
   }
 }
 

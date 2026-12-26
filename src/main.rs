@@ -218,6 +218,11 @@ struct AdiLive {
     ai_voice: String,
     teddy_child: Option<std::process::Child>,
     teddy_status: String,
+    // Status TTS/AI Host terbaru dari thread pembaca stdout Teddy
+    // (ADILIVE_FEED tts_status); UI menyalinnya ke teddy_status.
+    teddy_status_shared: Arc<std::sync::Mutex<String>>,
+    teddy_status_seen: String,
+    tts_test_child: Option<std::process::Child>,
     show_teddy_prompt: bool,
     show_boost: bool,
     show_account: bool,
@@ -375,6 +380,9 @@ impl AdiLive {
             ai_voice: "id-ID-GadisNeural".into(),
             teddy_child: None,
             teddy_status: String::new(),
+            teddy_status_shared: Arc::new(std::sync::Mutex::new(String::new())),
+            teddy_status_seen: String::new(),
+            tts_test_child: None,
             show_teddy_prompt: false,
             show_boost: false,
             show_account: false,
@@ -648,6 +656,18 @@ impl AdiLive {
 /// Live Feed panel state. Teddy (tiktok-live-connector) is the feed
 /// source now; the signing-blocked im/fetch path is not used.
 fn apply_teddy_feed_line(live: &platform::LiveFeed, line: &str) -> bool {
+    apply_teddy_feed_line_with_status(live, line, None)
+}
+
+/// Sama seperti apply_teddy_feed_line, plus status TTS/AI Host
+/// (kind=tts_status dari Teddy: Edge jalan, fallback SAPI lokal,
+/// atau error jelas) ditulis ke `status` bersama supaya Manage
+/// Broadcast menampilkannya, bukan cuma Live Feed.
+fn apply_teddy_feed_line_with_status(
+    live: &platform::LiveFeed,
+    line: &str,
+    status: Option<&Arc<std::sync::Mutex<String>>>,
+) -> bool {
     let Some(json) = line.trim().strip_prefix("ADILIVE_FEED ") else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return false };
     let kind = v["kind"].as_str().unwrap_or("");
@@ -691,6 +711,13 @@ fn apply_teddy_feed_line(live: &platform::LiveFeed, line: &str) -> bool {
             let n = v["count"].as_u64().unwrap_or(0);
             live.state.lock().unwrap().viewers = n;
             live.push("system", "", &format!("{n} penonton"));
+        }
+        "tts_status" => {
+            let message = v["message"].as_str().unwrap_or("Status TTS tidak diketahui.").to_string();
+            if let Some(status) = status {
+                *status.lock().unwrap() = message.clone();
+            }
+            live.push("system", "", &message);
         }
         _ => return false,
     }
@@ -2390,6 +2417,7 @@ impl AdiLive {
             ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
         }
         if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Prepare AI Host (one click)", "Siapkan AI Host (satu klik)")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).on_hover_text(self.tr2("Portrait AI Host hologram scene, then the host starts.", "Scene Portrait hologram AI Host, lalu host jalan.")).clicked() { self.prepare_teddy_live(); }
+        self.sync_teddy_status();
         if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(10.5).color(DIM)); }
         ui.horizontal(|ui| {
             if ui
@@ -5337,6 +5365,7 @@ impl AdiLive {
     }
 
     fn manage_broadcast_dialog(&mut self, ctx: &egui::Context) {
+        self.sync_teddy_status();
         let mut open = true;
         egui::Window::new(self.tr2("Manage Broadcast", "Atur Siaran"))
             .open(&mut open)
@@ -5488,8 +5517,17 @@ impl AdiLive {
                     if ui.button("AI Host: Stop").clicked() {
                         if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
                         self.teddy_status = "AI Host berhenti.".into();
+                        *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone();
                     }
+                    if ui.button(self.tr2("Test Voice", "Tes Suara")).on_hover_text(self.tr2(
+                        "Speak one test sentence: Edge TTS first, local Windows SAPI if Edge fails. Played to the Windows desktop output, captured back by WASAPI loopback into the Desktop Audio mixer channel and the stream.",
+                        "Ucapkan satu frase tes: Edge TTS dulu, SAPI lokal Windows bila Edge gagal. Diputar ke output desktop Windows, ditangkap lagi oleh WASAPI loopback ke channel Desktop Audio di mixer dan stream.",
+                    )).clicked() { self.teddy_voice_test(); }
                 });
+                ui.label(egui::RichText::new(self.tr2(
+                    "AI Host voice path: Edge TTS, or local Windows SAPI when Edge fails -> Windows desktop output -> WASAPI loopback -> Desktop Audio mixer -> stream. Keep Desktop Audio unmuted and capture set to all desktop audio, or the voice is heard on this PC but not in the stream.",
+                    "Jalur suara AI Host: Edge TTS, atau SAPI lokal Windows bila Edge gagal -> output desktop Windows -> WASAPI loopback -> mixer Desktop Audio -> stream. Pastikan Desktop Audio tidak mute dan capture = semua audio desktop, kalau tidak suara terdengar di PC ini tapi tidak masuk stream.",
+                )).size(11.0).color(DIM));
                 if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(11.5).color(TEXT)); }
             });
         if !open {
@@ -5497,6 +5535,96 @@ impl AdiLive {
         }
     }
 
+
+    /// Salin status TTS/AI Host terbaru dari thread pembaca stdout
+    /// Teddy (ADILIVE_FEED tts_status) ke field UI, dan reap proses
+    /// Tes Suara yang sudah selesai.
+    fn sync_teddy_status(&mut self) {
+        // Hanya timpa status UI bila status bersama benar-benar
+        // berubah sejak terakhir dilihat: error lokal (mis. engine
+        // tidak ditemukan) tidak boleh tertimpa status lama.
+        let shared = self.teddy_status_shared.lock().unwrap().clone();
+        if !shared.is_empty() && shared != self.teddy_status_seen {
+            self.teddy_status_seen = shared.clone();
+            self.teddy_status = shared;
+        }
+        if let Some(child) = &mut self.tts_test_child {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.tts_test_child = None;
+            }
+        }
+    }
+
+    /// Tombol Tes Suara: jalankan one-shot teddy/src/cek-suara.js
+    /// (Edge TTS dulu, fallback SAPI lokal Windows bila gagal),
+    /// putar ke output desktop, dan tampilkan status ADILIVE_FEED
+    /// -nya di Manage Broadcast. Suara masuk mixer/stream lewat
+    /// WASAPI loopback channel Desktop Audio yang sudah ada —
+    /// selama channel itu tidak mute dan capture = semua desktop.
+    fn teddy_voice_test(&mut self) {
+        self.sync_teddy_status();
+        if self.tts_test_child.is_some() {
+            self.teddy_status = "Tes suara masih jalan, tunggu sampai selesai.".into();
+            return;
+        }
+        let Some(dir) = self.teddy_dir() else {
+            self.teddy_status = "Engine AI Host tidak ditemukan di paket AdiLive.".into();
+            return;
+        };
+        let node = if dir.join("node.exe").exists() { dir.join("node.exe") } else { PathBuf::from("node") };
+        let warning = if self.profile.desktop_muted {
+            " Perhatian: Desktop Audio sedang mute, jadi suara terdengar di PC tapi TIDAK masuk mixer/stream."
+        } else if self.profile.desktop_app_pid != 0 {
+            " Perhatian: capture audio hanya satu aplikasi, jadi suara AI Host TIDAK masuk mixer/stream. Ubah ke Semua audio desktop di Settings > Audio."
+        } else {
+            " Lihat meter Desktop Audio: kalau bergerak, suara masuk mixer/stream."
+        };
+        match std::process::Command::new(node)
+            .arg("src/cek-suara.js")
+            .current_dir(&dir)
+            .env("ADILIVE_FEED", "1")
+            .env("TTS_VOICE", &self.ai_voice)
+            .env("AI_PERSONA", &self.ai_persona)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut c) => {
+                if let Some(out) = c.stdout.take() {
+                    let live = self.live.clone();
+                    let status = self.teddy_status_shared.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(out).lines() {
+                            let Ok(line) = line else { break };
+                            apply_teddy_feed_line_with_status(&live, &line, Some(&status));
+                        }
+                    });
+                }
+                if let Some(err) = c.stderr.take() {
+                    let status = self.teddy_status_shared.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(err).lines() {
+                            let Ok(line) = line else { break };
+                            let line = line.trim().to_string();
+                            if !line.is_empty() {
+                                *status.lock().unwrap() = format!("Tes suara gagal: {line}");
+                            }
+                        }
+                    });
+                }
+                self.tts_test_child = Some(c);
+                self.teddy_status = format!(
+                    "Tes suara jalan: Edge TTS dulu, kalau gagal otomatis SAPI lokal Windows.{warning}"
+                );
+                *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone();
+            }
+            Err(e) => {
+                self.teddy_status = format!("Tes suara gagal jalan: {e}");
+            }
+        }
+    }
 
     fn teddy_dir(&self) -> Option<PathBuf> {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -5577,16 +5705,18 @@ impl AdiLive {
             Ok(mut c) => {
                 if let Some(out) = c.stdout.take() {
                     let live = self.live.clone();
+                    let status = self.teddy_status_shared.clone();
                     std::thread::spawn(move || {
                         use std::io::BufRead;
                         for line in std::io::BufReader::new(out).lines() {
                             let Ok(line) = line else { break };
-                            apply_teddy_feed_line(&live, &line);
+                            apply_teddy_feed_line_with_status(&live, &line, Some(&status));
                         }
                     });
                 }
                 self.live.push("system", "", if simulator { "AI Host simulator jalan." } else { "AI Host LIVE jalan, menunggu siaran mulai." });
-                self.teddy_child = Some(c); self.teddy_status = if simulator { "AI Host simulator jalan.".into() } else { format!("AI Host menunggu @{user} siaran.") }; }
+                self.teddy_child = Some(c); self.teddy_status = if simulator { "AI Host simulator jalan.".into() } else { format!("AI Host menunggu @{user} siaran.") };
+                *self.teddy_status_shared.lock().unwrap() = self.teddy_status.clone(); }
             Err(e) => self.teddy_status = format!("AI Host gagal jalan: {e}"),
         }
     }
@@ -7951,5 +8081,16 @@ mod teddy_feed_tests {
         assert!(st.events.iter().any(|e| e.kind == "chat" && e.text == "halo"));
         assert!(st.events.iter().any(|e| e.kind == "gift" && e.text.contains("Rose")));
         assert!(st.events.iter().any(|e| e.kind == "follow"));
+    }
+
+    #[test]
+    fn tts_status_reaches_ui_status_and_live_feed() {
+        let live = platform::LiveFeed::new();
+        let status = Arc::new(std::sync::Mutex::new(String::new()));
+        let line = r#"ADILIVE_FEED {"kind":"tts_status","state":"fallback","engine":"sapi","message":"Edge TTS gagal (403); memakai TTS lokal Windows SAPI. Suara tetap masuk mixer/stream lewat output desktop + WASAPI loopback.","error":"403"}"#;
+        assert!(apply_teddy_feed_line_with_status(&live, line, Some(&status)));
+        assert!(status.lock().unwrap().contains("TTS lokal Windows SAPI"));
+        let st = live.state.lock().unwrap();
+        assert!(st.events.iter().any(|e| e.kind == "system" && e.text.contains("WASAPI loopback")));
     }
 }

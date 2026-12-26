@@ -1,0 +1,16 @@
+Face Cap head model (facecap.glb) — license notice
+
+Model: facecap.glb, the head model from Face Cap by bannaflak
+(bannaflak.com/face-cap), as distributed with the three.js examples
+(webgl_animation_skinning_morph / facecap). Supplied to AdiLive in
+ai-host-manusia.html and bundled here optimized/compressed with
+glTF-Transform (meshopt); geometry and blendshapes unchanged.
+
+License status: UNCLEAR / NOT VERIFIED.
+The three.js library code is MIT licensed, but no explicit license
+(MIT, Creative Commons, or other) for this model itself was found in
+the three.js distribution or on the Face Cap site at the time of
+bundling (2026-12-26). Do not assume it is free for commercial
+redistribution. Before any commercial release of AdiLive, obtain
+permission from the model author or replace this model with a
+clearly licensed one.

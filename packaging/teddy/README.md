@@ -181,9 +181,14 @@ If you end a live and start **another** one without closing the program, it noti
 new room and resets the goal, the thank-yous and the counters. A drop and comeback on the
 **same** live keeps everything.
 
-**If the voice goes down mid-live** (Edge TTS unavailable), the system stops retrying
-for up to 1 minute and uses **generic backup lines** ("Valeu pelo presente, você é demais!"),
-generated and cached while the voice was working. Cards and scenes keep working.
+**If the voice goes down mid-live** (Edge TTS unavailable), Windows falls back to the
+**local SAPI voice** (`System.Speech`, bundled `scripts/sapi-tts.ps1`): the same line,
+with the viewer's name, synthesized offline to WAV and played with `SoundPlayer` — no
+ffplay/ffprobe needed. In AdiLive the status shows in Manage Broadcast, and the audio
+reaches the mixer/stream through the Windows desktop output + WASAPI loopback (keep
+Desktop Audio unmuted, capture = all desktop audio; use **Tes Suara** there to test).
+Only if SAPI also fails does it use **generic backup lines** ("Valeu pelo presente,
+você é demais!") from cache. Cards and scenes keep working either way.
 
 **Streaming to TikTok:** if your account has RTMP access, grab the stream key at
 `livecenter.tiktok.com/producer` (it changes every broadcast) and use it in OBS →
@@ -280,7 +285,7 @@ Options documented as "0 disables" (`WELCOME_EVERY`, `IDLE_PROMPT_SECONDS`,
 | `o serviço de voz falhou (…); tentativa 2 de 3` | Edge TTS is slow for that voice and drops the request. Teddy retries by himself; if that fails, he uses a ready-made line without the person's name. If it keeps happening, try another `TTS_VOICE` (usually only one voice is slow) |
 | No audio | Check Windows' default output device; run `npm run test:tts` |
 | `Edge TTS WebSocket error: Unexpected server response: 403` | Microsoft changed the Edge TTS protocol and rejects old `msedge-tts` versions. Update the project (`git pull` + `npm install`; v1.1.1 requires 2.1.1+). If it happens again, `npm update msedge-tts` |
-| `spawn ffmpeg ENOENT` or "ffplay não encontrado" | FFmpeg is not on your PATH. Reinstall it with `winget install Gyan.FFmpeg.Essentials` and open a new terminal. Without it the system runs, but without the chant and without measuring speech duration |
+| `spawn ffmpeg ENOENT` or "ffplay tidak ditemukan" | FFmpeg is not bundled and not required: playback falls back to PowerShell MediaPlayer/SoundPlayer, WAV duration is read from the header, and a failed chant is spoken plainly via Edge/SAPI. Optional: `winget install Gyan.FFmpeg.Essentials` |
 | `OBS indisponível (ECONNREFUSED)` | OBS closed or WebSocket disabled |
 | Won't connect to the live | With `TIKTOK_WAIT_FOR_LIVE=true` it keeps waiting for the live to start ("ainda não está no ar"). If it doesn't connect with the live on air, check `TIKTOK_USERNAME` (no @). "não respondeu" means the service didn't answer, not that the live is closed: Teddy tries again by himself |
 | Blank overlay in OBS | Start the system first, or right-click the source → **Refresh** |

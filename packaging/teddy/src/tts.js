@@ -1,5 +1,10 @@
 // Edge TTS (gratuito, sem API key) com cache de áudios em disco.
 // Gera MP3 em assets/audio/cache/<hash-da-frase>.mp3 e reusa se já existir.
+// Bila Edge gagal (jaringan/403/timeout — kasus PC Windows Adi),
+// fallback lokal Windows SAPI (System.Speech, scripts/sapi-tts.ps1)
+// menulis WAV ke cache terpisah (<hash>.wav) supaya AI Host tetap
+// bersuara tanpa internet dan tanpa ffplay. Statusnya di-emit ke
+// AdiLive via ADILIVE_FEED (tts-status.js) untuk UI Manage Broadcast.
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -7,6 +12,8 @@ import path from 'node:path';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { AUDIO_CACHE_DIR, config, log } from './config.js';
 import { apelidoBloqueado } from './moderation.js';
+import { cultureFromEdgeVoice, synthesizeSapiWav } from './sapi-tts.js';
+import { emitTtsStatus } from './tts-status.js';
 
 // Emoji "de verdade": pictogramas, bandeiras, tons de pele e os conectores de sequência
 // (ZWJ, seletor de variação, keycap). Não usar \p{Emoji_Component}: ele inclui os dígitos
@@ -163,6 +170,24 @@ export function cacheFileFor(text) {
   return path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
 }
 
+/**
+ * Cache WAV hasil SAPI lokal. Terpisah dari cache MP3 Edge: WAV
+ * tidak boleh menyamar jadi .mp3 (player PowerShell percaya
+ * ekstensi), dan begitu Edge pulih frase yang sama kembali
+ * memakai suara Edge, bukan terkunci di SAPI selamanya.
+ */
+export function sapiCacheFileFor(text) {
+  const hash = createHash('sha1').update(`sapi|${cultureFromEdgeVoice(config.ttsVoice)}|${text}`).digest('hex');
+  return path.join(AUDIO_CACHE_DIR, `${hash}.wav`);
+}
+
+/** Fallback SAPI dimatikan/dipaksa lewat env (tes & simulator). */
+export function sapiFallbackMode(env = process.env) {
+  if (env.ADILIVE_TTS_FORCE_SAPI === '1') return 'force';
+  if (env.ADILIVE_TTS_DISABLE_SAPI === '1') return 'off';
+  return 'auto';
+}
+
 // O arquivo está no cache? O HIT renova a data dele: a limpeza apaga por data, então sem
 // isso as frases fixas mais usadas eram apagadas e geradas de novo a cada 14 dias.
 async function cacheHit(file) {
@@ -191,7 +216,74 @@ function umaPorVez(chave, gerar) {
 }
 
 /**
- * Gera (ou reusa do cache) o áudio MP3 da frase. Retorna o caminho do arquivo.
+ * Inti fallback, terpisah dari jaringan/SAPI asli supaya bisa
+ * di-unit-test: coba Edge dulu; bila gagal di Windows, SAPI lokal
+ * menulis WAV. Emit status jelas ke AdiLive di semua hasil.
+ * @param {string} text
+ * @param {{ mp3File: string, wavFile: string,
+ *           edge?: () => Promise<Buffer>,
+ *           sapi?: (wavTmp: string) => Promise<{ voice?: string }>,
+ *           platform?: string, mode?: string,
+ *           emit?: typeof emitTtsStatus }} opcoes
+ * @returns {Promise<{ file: string, engine: 'edge'|'sapi' }>}
+ */
+export async function synthesizeWithFallback(text, opcoes) {
+  const {
+    mp3File,
+    wavFile,
+    edge = () => synthBuffer(text, expressiveProsody(text)),
+    sapi = (wavTmp) => synthesizeSapiWav(text, wavTmp, { prosody: expressiveProsody(text) }),
+    platform = process.platform,
+    mode = sapiFallbackMode(),
+    emit = emitTtsStatus,
+  } = opcoes;
+  let edgeError = null;
+  if (mode !== 'force') {
+    try {
+      const buffer = await edge();
+      const tmp = `${mp3File}.tmp`;
+      await fs.writeFile(tmp, buffer);
+      await fs.rename(tmp, mp3File);
+      emit({ state: 'ok', engine: 'edge', message: 'TTS Edge jalan. Suara diputar ke output desktop dan ditangkap WASAPI loopback ke mixer/stream.' });
+      return { file: mp3File, engine: 'edge' };
+    } catch (e) {
+      edgeError = e;
+    }
+  } else {
+    edgeError = new Error('Edge TTS dilewati (ADILIVE_TTS_FORCE_SAPI=1)');
+  }
+
+  if (mode === 'off' || platform !== 'win32') {
+    const message = platform !== 'win32'
+      ? (mode === 'force'
+        ? 'TTS gagal: SAPI lokal hanya ada di Windows (ADILIVE_TTS_FORCE_SAPI=1 di sistem ini).'
+        : `TTS gagal: Edge TTS gagal (${edgeError.message}) dan SAPI lokal hanya ada di Windows. AI Host bisu untuk frase ini.`)
+      : `TTS gagal: Edge TTS gagal (${edgeError.message}); fallback SAPI dimatikan (ADILIVE_TTS_DISABLE_SAPI=1).`;
+    emit({ state: 'error', engine: 'edge', message, error: edgeError.message });
+    throw new Error(message);
+  }
+
+  try {
+    const wavTmp = `${wavFile}.tmp.wav`;
+    const { voice } = await sapi(wavTmp);
+    await fs.rename(wavTmp, wavFile);
+    const message = mode === 'force'
+      ? `TTS lokal Windows SAPI jalan${voice ? ` (voice: ${voice})` : ''}. Suara diputar ke output desktop dan ditangkap WASAPI loopback ke mixer/stream.`
+      : `Edge TTS gagal (${edgeError.message}); memakai TTS lokal Windows SAPI${voice ? ` (voice: ${voice})` : ''}. Suara tetap masuk mixer/stream lewat output desktop + WASAPI loopback.`;
+    log('tts', message);
+    emit({ state: mode === 'force' ? 'ok' : 'fallback', engine: 'sapi', message, error: mode === 'force' ? undefined : edgeError.message });
+    return { file: wavFile, engine: 'sapi' };
+  } catch (sapiError) {
+    const message = `TTS gagal total: Edge TTS gagal (${edgeError.message}); SAPI lokal Windows juga gagal (${sapiError.message}). Cek output suara Windows dan voice SAPI di Settings > Time & language > Speech.`;
+    log('tts', message);
+    emit({ state: 'error', engine: 'sapi', message, error: sapiError.message });
+    throw new Error(message);
+  }
+}
+
+/**
+ * Gera (ou reusa do cache) o áudio da frase: MP3 do Edge, ou WAV
+ * do SAPI local quando o Edge falha. Retorna o caminho do arquivo.
  */
 export function synthesize(text) {
   return umaPorVez(cacheFileFor(text), () => synthesizeAgora(text));
@@ -200,18 +292,23 @@ export function synthesize(text) {
 async function synthesizeAgora(text) {
   await fs.mkdir(AUDIO_CACHE_DIR, { recursive: true });
   const file = cacheFileFor(text);
+  const wavFile = sapiCacheFileFor(text);
 
   if (await cacheHit(file)) {
     log('tts', `cache HIT: "${text}"`);
     return file;
   }
+  // Edge sedang di-pause disjuntor dan frase ini sudah pernah
+  // dibuat SAPI: pakai WAV cache langsung, jangan tunggu jaringan
+  // gagal lagi untuk frase yang sama.
+  if (ttsEmPausa() && (await cacheHit(wavFile))) {
+    log('tts', `cache HIT SAPI (Edge em pausa): "${text}"`);
+    return wavFile;
+  }
 
   log('tts', `gerando: "${text}" (${config.ttsVoice})`);
-  const buffer = await synthBuffer(text, expressiveProsody(text));
-  const tmp = `${file}.tmp`;
-  await fs.writeFile(tmp, buffer);
-  await fs.rename(tmp, file);
-  return file;
+  const { file: pronto } = await synthesizeWithFallback(text, { mp3File: file, wavFile });
+  return pronto;
 }
 
 // Falas pessoais (memória de espectadores: "olha quem voltou: X, terceira noite") não vão
@@ -228,9 +325,11 @@ export function ehVozTemporaria(file) {
 export async function sintetizarTemporario(text) {
   await fs.mkdir(vozTemporariaDir(), { recursive: true });
   log('tts', 'gerando fala pessoal (sem cache; texto fora do log)');
-  const buffer = await synthBuffer(text, expressiveProsody(text));
-  const file = path.join(vozTemporariaDir(), `${randomBytes(12).toString('hex')}.mp3`);
-  await fs.writeFile(file, buffer);
+  const base = path.join(vozTemporariaDir(), randomBytes(12).toString('hex'));
+  const { file } = await synthesizeWithFallback(text, {
+    mp3File: `${base}.mp3`,
+    wavFile: `${base}.wav`,
+  });
   return file;
 }
 
@@ -266,6 +365,9 @@ export async function audioDeReserva(tipo) {
   for (const frase of [...frases].sort(() => Math.random() - 0.5)) {
     const file = cacheFileFor(frase);
     if (await cacheHit(file)) return file;
+    // Reserva yang dibuat SAPI saat Edge mati tetap bisa dipakai.
+    const wav = sapiCacheFileFor(frase);
+    if (await cacheHit(wav)) return wav;
   }
   return null;
 }
@@ -278,8 +380,11 @@ export async function prepararReserva() {
   let prontas = 0;
   for (const frase of Object.values(FRASES_RESERVA).flat()) {
     try {
-      // Já no cache: só renova a data, sem poluir o log com um "cache HIT" por frase
-      if (!(await cacheHit(cacheFileFor(frase)))) await synthesize(frase);
+      // Já no cache (MP3 Edge ou WAV SAPI): só renova a data, sem
+      // poluir o log com um "cache HIT" por frase
+      if (!(await cacheHit(cacheFileFor(frase))) && !(await cacheHit(sapiCacheFileFor(frase)))) {
+        await synthesize(frase);
+      }
       prontas++;
     } catch {
       break; // voz fora do ar: não insiste agora
@@ -300,8 +405,8 @@ export async function cleanupOldCache(maxAgeDays = 14) {
     const files = await fs.readdir(AUDIO_CACHE_DIR).catch(() => []);
     let removidos = 0;
     for (const f of files) {
-      const temporario = f.endsWith('.tmp') || f.endsWith('.tmp.mp3');
-      if (!temporario && !f.endsWith('.mp3')) continue;
+      const temporario = f.endsWith('.tmp') || f.endsWith('.tmp.mp3') || f.endsWith('.tmp.wav');
+      if (!temporario && !f.endsWith('.mp3') && !f.endsWith('.wav')) continue;
       const p = path.join(AUDIO_CACHE_DIR, f);
       const st = await fs.stat(p).catch(() => null);
       if (st && st.mtimeMs < (temporario ? limiteTmp : limite)) {
@@ -448,6 +553,12 @@ async function synthesizeChantAgora(nome, hash, file) {
     const tmp = path.join(AUDIO_CACHE_DIR, `${hash}.tmp.mp3`);
     await concatMp3(tmpFiles, tmp);
     await fs.rename(tmp, file);
+  } catch (e) {
+    // Chant butuh Edge + ffmpeg (ffmpeg tidak dibundel). Bila salah
+    // satu gagal, ucapkan frasenya biasa lewat jalur Edge/SAPI —
+    // jangan sampai gift besar keluar tanpa suara sama sekali.
+    log('tts', `bordão falhou (${e.message}); falando a frase sem canto`);
+    return synthesize(`Á, á, á, stayin ${nome}!`);
   } finally {
     await Promise.all(tmpFiles.map((f) => fs.unlink(f).catch(() => {})));
   }

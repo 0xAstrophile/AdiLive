@@ -134,10 +134,16 @@ Unlicense / Unicode). No GPL code is included.
 - Apple Mobile Device Service / Apple Devices is user-installed
   Apple software; AdiLive does not bundle Apple binaries.
 
-- **Microsoft Rocketbox avatar** (Business male 01, via
-  interviewflowai/talking-avatar) — MIT, Copyright (c) 2020 Microsoft.
-  Bundled as `teddy/overlay/ai-host/male.glb` for the AI Host hologram
-  head; license in `teddy/overlay/ai-host/LICENSE-rocketbox.txt`.
+- **Face Cap head model** (`facecap.glb`, AI Host hologram head) — model
+  from Face Cap by bannaflak (bannaflak.com/face-cap), as distributed with
+  the three.js examples. **License unclear / not verified:** the three.js
+  code is MIT, but no explicit license (MIT/CC/other) for this model itself
+  was found, so it must not be assumed free for commercial redistribution.
+  Bundled optimized/compressed (meshopt) in
+  `teddy/overlay/ai-host/facecap.glb`; see `LICENSE-facecap.txt` there.
+  Before any commercial release, get permission from the model author or
+  replace it with a clearly licensed head. (The earlier Microsoft
+  Rocketbox wireframe head was removed in v1.4.3 and is no longer bundled.)
 - **Three.js** — MIT. Bundled in
   `teddy/overlay/ai-host/head.bundle.js`; license in
   `teddy/overlay/ai-host/LICENSE-three.txt`.

@@ -29,7 +29,12 @@ function checarAmbiente() {
   r.push(config.simulator ? aviso('SIMULATOR=true: o npm start vai rodar a live FALSA') : ok('modo live real (SIMULATOR=false)'));
   for (const programa of ['ffplay', 'ffprobe']) {
     const p = spawnSync(programa, ['-version'], { stdio: 'ignore', timeout: 5000 });
-    r.push(p.status === 0 ? ok(`${programa} instalado`) : erro(`${programa} não encontrado: winget install Gyan.FFmpeg.Essentials`));
+    // ffplay/ffprobe tidak dibundel AdiLive dan tidak wajib lagi:
+    // player jatuh ke PowerShell/SoundPlayer, durasi WAV dibaca
+    // dari header, dan Edge yang gagal jatuh ke SAPI lokal.
+    r.push(p.status === 0
+      ? ok(`${programa} instalado`)
+      : aviso(`${programa} tidak ditemukan (tidak wajib: player PowerShell + SAPI lokal dipakai; opsional: winget install Gyan.FFmpeg.Essentials)`));
   }
   if (config.jingleFile) {
     r.push(fs.existsSync(config.jingleFile) ? ok('vinheta dos presentes grandes encontrada') : aviso('JINGLE_FILE não existe: presente grande sai sem a vinheta'));
@@ -41,9 +46,10 @@ async function checarVoz() {
   let arquivo;
   try {
     arquivo = await sintetizarTemporario('Boa noite, pista!');
-    return [fs.statSync(arquivo).size > 1000 ? ok(`voz funcionando (${config.ttsVoice})`) : erro('a voz devolveu um áudio vazio')];
+    const via = /\.wav$/i.test(arquivo) ? 'SAPI lokal Windows (Edge gagal, fallback jalan)' : `Edge TTS (${config.ttsVoice})`;
+    return [fs.statSync(arquivo).size > 1000 ? ok(`voz funcionando via ${via}`) : erro('a voz devolveu um áudio vazio')];
   } catch (e) {
-    return [erro(`voz fora do ar (${e.message}); confira a internet e o TTS_VOICE`)];
+    return [erro(`voz fora do ar (${e.message}); Edge dan SAPI lokal sama-sama gagal — cek internet, TTS_VOICE, dan voice Windows di Settings > Time & language > Speech`)];
   } finally {
     if (arquivo) await apagarVozTemporaria(arquivo);
   }
