@@ -8,7 +8,7 @@ import { warmup } from './llm.js';
 import { ObsController } from './obs.js';
 import { criarOrquestracao } from './orquestracao.js';
 import { OverlayServer } from './overlay-server.js';
-import { stopPlayback } from './player.js';
+import { stopPlayback, warmUpPlayer } from './player.js';
 import { SessaoLive } from './sessao.js';
 import { TikTokSource } from './tiktok.js';
 import { cleanupOldCache, prepararReserva } from './tts.js';
@@ -59,6 +59,7 @@ export async function iniciarTeddy({ criarConexao, semObs = false, aquecer = tru
   await obs.connect(); // não bloqueia se OBS estiver fechado
 
   if (aquecer) {
+    warmUpPlayer(); // player PowerShell hangat: kalimat pertama tanpa jeda spawn
     warmup(); // pré-carrega o modelo da IA em paralelo (não bloqueia o início)
     // Remove áudios TTS antigos do cache antes dos eventos começarem (é rápido), para a
     // limpeza não apagar um arquivo que a fila acabou de reusar.

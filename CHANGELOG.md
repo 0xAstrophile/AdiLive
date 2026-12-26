@@ -4,6 +4,47 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.12]
+
+Smooth, flowing speech with no gaps between sentences.
+
+- Root cause of the choppy delivery found: every sentence spawned
+  a brand-new powershell.exe, reloaded PresentationCore
+  (Add-Type), polled for the media duration, and then slept an
+  extra 300 ms after the audio ended, so sentences were separated
+  by roughly 0.8-1.5 seconds even when the next TTS was ready.
+- The Windows player is now one warm, persistent PowerShell
+  process started at launch: Adi AI sends one audio file per line
+  and the player answers when it finishes. No per-sentence spawn,
+  no 300 ms tail; the next sentence starts as soon as the current
+  one ends. If the warm player fails before any sound, the old
+  one-shot player is tried so the sentence is never lost, and a
+  failed or interrupted warm player respawns cleanly.
+- Spoken text is smoothed before synthesis: ellipses, semicolons,
+  dashes, and doubled punctuation (which made Edge TTS stop for a
+  long pause mid-sentence) become short natural breath commas.
+  The overlay text is unchanged; only the voice is smoothed.
+  Voice stays locked to id-ID-ArdiNeural at +10%.
+- The hologram head moves now: it was locked at rotation zero
+  with only eyes and mouth moving. It turns, nods, and tilts
+  smoothly — slow idle sway, nods following the jaw while
+  speaking, a happier nod on gifts — with small amplitudes and
+  smoothed motion so it stays centred, proportional, and calm.
+  Pupils follow the gaze direction.
+- Switching accounts no longer signs the old account back in:
+  the isolated login profile kept the previous TikTok session,
+  so the "new" login window opened already signed in as the old
+  account. Switch Account, Log Out, and every login window now
+  wipe AdiLive's own isolated login profile completely (window
+  closed first, cookies deleted, empty profile recreated). The
+  main Edge/Chrome profile and its cookies are never read or
+  touched.
+- The next sentences keep being prepared (Gemini + TTS prefetch of
+  the top three queued items) while the current one speaks, and
+  the actual gap between sentences is now measured and logged
+  ("jeda antar kalimat ...ms") so any remaining pause is visible
+  as a number.
+
 ## [1.4.11]
 
 Visible account switching.

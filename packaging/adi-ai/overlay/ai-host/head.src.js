@@ -320,7 +320,11 @@ async function initHologram() {
     const blink = (t % 4) > 3.85 ? 1 : 0;
     pupils.forEach(p => {
       p.visible = !blink;
-      if (p.userData.asal) p.position.x = p.userData.asal.x + Math.round(Math.sin(t * 0.7) * 1.3) * 0.018;
+      if (p.userData.asal) {
+        // Tatapan halus mengikuti arah kepala + lirik kecil.
+        p.position.x = p.userData.asal.x + Math.sin(t * 0.7) * 0.016 + kepala.rotation.y * 0.05;
+        p.position.y = p.userData.asal.y + Math.sin(t * 0.53 + 1) * 0.008 - kepala.rotation.x * 0.04;
+      }
     });
     const want = { ...target, eyeBlink_L: blink, eyeBlink_R: blink };
     if (face) {
@@ -332,14 +336,38 @@ async function initHologram() {
         morphNow[name] = next; inf[dict[name]] = next;
       }
     }
-    // Head position: dead-centre, no tilt/sway/bob/mouse-follow.
-    // Base rotation and position stay exactly 0 so the hologram
-    // never looks miring/geser in the 720x1280 canvas; only the
-    // explicit angguk/geleng expressions move it, briefly.
-    kepala.rotation.set(0, 0, 0);
-    if (aksi === 'angguk' && kuat > 0) kepala.rotation.x = Math.sin(u * Math.PI * 6) * kuat * 0.06;
-    if (aksi === 'geleng' && kuat > 0) kepala.rotation.y = Math.sin(u * Math.PI * 6) * kuat * 0.09;
-    kepala.position.set(0, 0, 0);
+    // Animasi kepala hidup (Adi 27/12: kepala diam, mata+mulut
+    // doang yang gerak): menoleh, mengangguk, miring halus.
+    // Idle: ayunan lambat kecil. Bicara: anggukan mengikuti rahang
+    // + miring bergantian. Gift: anggukan senang lebih besar.
+    // Semua amplitudo kecil dan di-lerp supaya smooth, proporsional,
+    // tetap di tengah, tidak seram/tidak miring permanen.
+    const bicara = speech || now < talkUntil;
+    const rayakan = now < celebrateUntil;
+    let yaw = Math.sin(t * 0.42) * 0.055 + Math.sin(t * 0.17) * 0.03;
+    let pitch = Math.sin(t * 0.31 + 1.2) * 0.028;
+    let roll = Math.sin(t * 0.26 + 0.6) * 0.02;
+    let bob = Math.sin(t * 0.9) * 0.012;
+    if (bicara) {
+      pitch += (morphNow.jawOpen || 0) * 0.045 + Math.sin(t * 2.1) * 0.012;
+      yaw += Math.sin(t * 0.85) * 0.035;
+      roll += Math.sin(t * 0.55) * 0.022;
+      bob += Math.abs(Math.sin(t * 2.1)) * 0.008;
+    }
+    if (rayakan) {
+      pitch += Math.sin(t * 6.5) * 0.05;
+      roll += Math.sin(t * 3.2) * 0.035;
+      bob += Math.abs(Math.sin(t * 6.5)) * 0.02;
+    }
+    if (aksi === 'angguk' && kuat > 0) pitch += Math.sin(u * Math.PI * 6) * kuat * 0.06;
+    if (aksi === 'geleng' && kuat > 0) yaw += Math.sin(u * Math.PI * 6) * kuat * 0.09;
+    const lembut = 1 - Math.exp(-dt * 5.5);
+    kepala.rotation.x += (pitch - kepala.rotation.x) * lembut;
+    kepala.rotation.y += (yaw - kepala.rotation.y) * lembut;
+    kepala.rotation.z += (roll - kepala.rotation.z) * lembut;
+    kepala.position.y += (bob - kepala.position.y) * lembut;
+    kepala.position.x = 0;
+    window.__headMotion = { yaw: kepala.rotation.y, pitch: kepala.rotation.x, roll: kepala.rotation.z };
     kepala.scale.setScalar(zoom);
     garis.opacity = 0.28 * terang;
     debuMat.opacity = Math.min(0.9, 0.6 * terang);

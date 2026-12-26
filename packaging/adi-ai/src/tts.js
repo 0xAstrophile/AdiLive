@@ -151,13 +151,33 @@ export function expressiveProsody(_text) {
 // Ardi was silent on Adi's PC for any phrase with a comma/period.
 // Natural pauses come from the punctuation itself.
 export function ssmlInner(text) {
-  return escapeXml(String(text).replace(/\s+/g, ' ').trim());
+  return escapeXml(lancarUntukSuara(text));
+}
+
+/**
+ * Haluskan teks sebelum diucapkan supaya pengucapan tidak
+ * patah-patah: elipsis/titik beruntun, titik koma, garis pisah,
+ * dan tanda baca dobel membuat Edge TTS berhenti lama di tengah
+ * kalimat. Diganti koma (jeda napas pendek alami), kalimat tetap
+ * mengalir. Teks tampilan overlay tidak diubah, hanya suara.
+ */
+export function lancarUntukSuara(text) {
+  return String(text)
+    .replace(/\s+/g, ' ')
+    .replace(/…|\.{2,}/g, ',')
+    .replace(/[;:]/g, ',')
+    .replace(/\s[—–-]\s/g, ', ')
+    .replace(/([!?])\1+/g, '$1')
+    .replace(/,\s*,/g, ',')
+    .replace(/\s+([,.!?])/g, '$1')
+    .replace(/([,.!?])(?=[^\s,.!?])/g, '$1 ')
+    .trim();
 }
 
 export function cacheFileFor(text) {
   // Prefix versi + voice/rate di hash: cache lama (voice lain,
   // prosodi persona, WAV SAPI) tidak pernah kepakai lagi.
-  const hash = createHash('sha1').update(`ardi10-v4|${TTS_VOICE}|${TTS_RATE}|${text}`).digest('hex');
+  const hash = createHash('sha1').update(`ardi10-v5-lancar|${TTS_VOICE}|${TTS_RATE}|${lancarUntukSuara(text)}`).digest('hex');
   return path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
 }
 

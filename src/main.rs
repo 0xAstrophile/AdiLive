@@ -520,6 +520,9 @@ impl AdiLive {
     /// room/key akun lama, lalu buka login buat akun lain.
     fn switch_account(&mut self) {
         platform::delete_session();
+        // Profil login terisolasi dibersihkan total: sesi akun
+        // lama tidak boleh masuk lagi di jendela login baru.
+        browser_login::wipe_login_profile();
         self.session = None;
         self.live.disconnect();
         self.stream_key.clear();
@@ -6000,6 +6003,7 @@ impl AdiLive {
                             }
                             if ui.button(self.tr2("Log Out", "Keluar")).clicked() {
                                 platform::delete_session();
+                                browser_login::wipe_login_profile();
                                 self.session = None;
                                 self.live.disconnect();
                                 self.show_account = false;

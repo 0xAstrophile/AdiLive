@@ -252,6 +252,130 @@ function playWithPowerShell(file, prazoMs, signal) {
   );
 }
 
+// Player PowerShell HANGAT (persisten): audit 27/12/2026 pengucapan
+// patah-patah — tiap kalimat spawn powershell.exe baru + Add-Type
+// PresentationCore + poll NaturalDuration 100ms + ekor tidur 300ms,
+// jadi jeda antar kalimat bisa 0,8-1,5 detik walau TTS berikutnya
+// sudah siap. Sekarang satu proses PowerShell hidup terus: Node
+// kirim path file per baris stdin, script putar dan balas DONE/ERR.
+// Add-Type hanya sekali di awal, tidak ada ekor 300ms (tunggu
+// Position mencapai durasi, poll 15ms), kalimat berikutnya mulai
+// begitu yang sekarang selesai. Gagal/abort/timeout: proses dibunuh
+// dan spawn ulang bersih pada kalimat berikutnya.
+export function warmPlayerScript() {
+  return `
+    Add-Type -AssemblyName PresentationCore;
+    $p = New-Object System.Windows.Media.MediaPlayer;
+    $p.Volume = 1.0;
+    [Console]::Out.WriteLine('READY'); [Console]::Out.Flush();
+    while ($true) {
+      $line = [Console]::In.ReadLine();
+      if ($null -eq $line) { break }
+      if ($line -eq '') { continue }
+      try {
+        $p.Close();
+        $p.Open([Uri]::new($line));
+        $n = 0;
+        while (-not $p.NaturalDuration.HasTimeSpan) { Start-Sleep -Milliseconds 10; $n++; if ($n -ge 500) { throw 'open timeout' } };
+        $dur = $p.NaturalDuration.TimeSpan.TotalMilliseconds;
+        $p.Play();
+        while ($p.Position.TotalMilliseconds -lt ($dur - 20)) { Start-Sleep -Milliseconds 15 };
+        $p.Close();
+        [Console]::Out.WriteLine('DONE'); [Console]::Out.Flush();
+      } catch {
+        try { $p.Close() } catch {}
+        [Console]::Out.WriteLine('ERR ' + $_.Exception.Message); [Console]::Out.Flush();
+      }
+    }
+  `;
+}
+
+let warmPlayer = null; // { proc, ready: Promise, pending: {resolve}|null, buffer }
+
+function spawnWarmPlayer() {
+  const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', warmPlayerScript()], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const wp = { proc, pending: null, buffer: '', readyResolve: null, dead: false };
+  wp.ready = new Promise((resolve) => (wp.readyResolve = resolve));
+  proc.stdout.on('data', (d) => {
+    wp.buffer += d.toString();
+    let idx;
+    while ((idx = wp.buffer.indexOf('\n')) >= 0) {
+      const line = wp.buffer.slice(0, idx).trim();
+      wp.buffer = wp.buffer.slice(idx + 1);
+      if (line === 'READY') wp.readyResolve(true);
+      else if (line === 'DONE' || line.startsWith('ERR')) {
+        const pending = wp.pending;
+        wp.pending = null;
+        pending?.resolve(line === 'DONE' ? { ok: true } : { ok: false, motivo: line.slice(4) || 'player error' });
+      }
+    }
+  });
+  const mati = () => {
+    wp.dead = true;
+    wp.readyResolve(false);
+    const pending = wp.pending;
+    wp.pending = null;
+    pending?.resolve({ ok: false, motivo: 'warm player mati' });
+    if (warmPlayer === wp) warmPlayer = null;
+  };
+  proc.on('error', mati);
+  proc.on('exit', mati);
+  warmPlayer = wp;
+  return wp;
+}
+
+/** Panaskan player sejak awal supaya kalimat pertama juga tanpa jeda spawn. */
+export function warmUpPlayer() {
+  if (process.platform !== 'win32' || encerrando) return;
+  if (!warmPlayer || warmPlayer.dead) spawnWarmPlayer();
+}
+
+async function playWithWarmPlayer(file, prazoMs, signal) {
+  const inicio = Date.now();
+  if (!warmPlayer || warmPlayer.dead) spawnWarmPlayer();
+  const wp = warmPlayer;
+  const ready = await Promise.race([
+    wp.ready,
+    new Promise((r) => setTimeout(() => r(false), 8000)),
+  ]);
+  if (!ready || wp.dead) {
+    try { wp.proc.kill(); } catch {}
+    if (warmPlayer === wp) warmPlayer = null;
+    return { ok: false, code: null, estourou: false, interrompido: false, ms: Date.now() - inicio, warmGagal: true };
+  }
+  if (signal?.aborted) return { ok: false, code: null, estourou: false, interrompido: true, ms: 0 };
+  return new Promise((resolve) => {
+    let selesai = false;
+    const fim = (r) => {
+      if (selesai) return;
+      selesai = true;
+      clearTimeout(watchdog);
+      signal?.removeEventListener('abort', aoAbortar);
+      resolve({ code: r.ok ? 0 : 1, estourou: false, interrompido: false, ...r, ms: Date.now() - inicio });
+    };
+    const watchdog = setTimeout(() => {
+      try { wp.proc.kill(); } catch {}
+      if (warmPlayer === wp) warmPlayer = null;
+      fim({ ok: false, estourou: true, motivo: 'prazo estourado' });
+    }, prazoMs + 6000);
+    const aoAbortar = () => {
+      try { wp.proc.kill(); } catch {}
+      if (warmPlayer === wp) warmPlayer = null;
+      fim({ ok: false, interrompido: true, motivo: 'interrompido' });
+    };
+    signal?.addEventListener('abort', aoAbortar, { once: true });
+    wp.pending = { resolve: fim };
+    try {
+      wp.proc.stdin.write(`${file}\n`);
+    } catch (e) {
+      fim({ ok: false, motivo: e.message, warmGagal: true });
+    }
+  });
+}
+
 /**
  * Depois que o ffplay termina: vale tentar o PowerShell? Só quando ele saiu com erro logo
  * no início (nada foi tocado). Se tocou parte e falhou, ou estourou o prazo, tentar de novo
@@ -340,7 +464,13 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
   try {
     let r = via === 'soundplayer'
       ? await playWavWithSoundPlayer(file, prazoMs, signal)
-      : await playWithPowerShell(file, prazoMs, signal);
+      : await playWithWarmPlayer(file, prazoMs, signal);
+    // Player hangat gagal sebelum bunyi (spawn/READY): jalur lama
+    // sekali jalan tetap dicoba, kalimat tidak hilang.
+    if (!r.ok && r.warmGagal && !encerrando && !signal?.aborted) {
+      log('player', 'warm player gagal di awal; mencoba PowerShell sekali jalan');
+      r = await playWithPowerShell(file, prazoMs, signal);
+    }
     // Pola App Audio auto-rebind/retry AdiStudio: player native
     // gagal di awal (belum ada suara keluar) dicoba sekali lagi
     // sebelum status error; gagal di tengah tidak diulang supaya
@@ -366,4 +496,8 @@ export async function play(file, { maxSeconds = 120, esperadoSeg = 0, signal } =
 export function stopPlayback() {
   encerrando = true;
   if (tocando) tocando.kill();
+  if (warmPlayer) {
+    try { warmPlayer.proc.kill(); } catch {}
+    warmPlayer = null;
+  }
 }

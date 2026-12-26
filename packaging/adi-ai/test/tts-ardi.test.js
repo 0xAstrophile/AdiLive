@@ -191,8 +191,11 @@ test('overlay: kepala besar tengah, kotak komentar->narasi, menu efek gift', () 
   const index = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
   assert.match(index, /#head\{position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
   const headSrc = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host', 'head.src.js'), 'utf8');
-  assert.ok(headSrc.includes('kepala.rotation.set(0, 0, 0)'), 'rotasi dasar kepala harus 0 (tidak miring)');
-  assert.ok(headSrc.includes('kepala.position.set(0, 0, 0)'), 'posisi kepala harus 0 (tidak geser)');
+  // Kepala hidup: menoleh/mengangguk/miring halus (Adi 27/12),
+  // amplitudo kecil + lerp, posisi x tetap tengah.
+  assert.ok(headSrc.includes('__headMotion'), 'animasi kepala harus ada');
+  assert.ok(headSrc.includes('kepala.position.x = 0'), 'kepala tetap tengah');
+  assert.ok(!headSrc.includes('kepala.rotation.set(0, 0, 0)'), 'kepala tidak boleh diam terkunci');
 });
 
 test('ssmlInner plain text tanpa <break> (penyebab Ardi bisu)', () => {

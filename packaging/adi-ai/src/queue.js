@@ -75,6 +75,9 @@ export class ThankQueue {
     // Apresentação em andamento: { id, announcement, controle } (interromper usa o id)
     this.apresentacao = null;
     this.idApresentacao = 0;
+    // Akhir kalimat sebelumnya: jeda antar kalimat diukur + dilog
+    // supaya patah-patah kelihatan angkanya, bukan cuma dirasa.
+    this.terakhirSelesaiAt = 0;
   }
 
   #acordar;
@@ -463,7 +466,9 @@ export class ThankQueue {
     const controle = new AbortController();
     this.daVez = null; // daqui em diante, quem corta é o interromper()
     this.apresentacao = { id: ++this.idApresentacao, announcement, controle };
+    const jedaMs = this.terakhirSelesaiAt ? Date.now() - this.terakhirSelesaiAt : 0;
     log('fila', announcement.privado ? `▶ ${announcement.type} (fala pessoal)` : `▶ "${announcement.phrase}"`);
+    if (jedaMs > 0) log('fila', `jeda antar kalimat ${jedaMs}ms`);
     // Um erro no overlay ou no OBS não pode calar o Teddy, nem deixar a apresentação aberta
     // para sempre (o painel mostrava "reproduzindo" sem nada tocar).
     try {
@@ -493,6 +498,7 @@ export class ThankQueue {
       }
     } finally {
       this.apresentacao = null;
+      this.terakhirSelesaiAt = Date.now();
       this.#apagarAudios(pronto); // fala pessoal: não fica no disco
       this.onDone(announcement); // marca o FIM da fala (uma vez, mesmo interrompida)
     }

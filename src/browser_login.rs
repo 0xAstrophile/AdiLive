@@ -851,9 +851,55 @@ pub fn login_window_args(profile_dir: &Path) -> Vec<String> {
     ]
 }
 
+/// Wipe the isolated login profile completely: close any login
+/// window still using it, delete the whole profile folder, and
+/// recreate it empty. Switching accounts must never reopen the
+/// previous account (Adi, 27/12/2026: login baru malah masuk akun
+/// lama) — the profile persisted the old TikTok session cookie,
+/// so the "new" login window was already signed in. The main
+/// Edge/Chrome profile is never touched; this is AdiLive's own
+/// throwaway profile only.
+pub fn wipe_login_profile() {
+    close_login_window();
+    let Some(dir) = login_profile_dir() else {
+        return;
+    };
+    wipe_profile_dir(&dir);
+}
+
+/// Delete + recreate one profile dir (separated for tests).
+pub fn wipe_profile_dir(dir: &Path) {
+    for _ in 0..5 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => break,
+            Err(_) if !dir.exists() => break,
+            // Window may still be closing and holding files.
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(300)),
+        }
+    }
+    if dir.exists() {
+        // Last resort: at least the session cookies must go, so
+        // the old account can never sign itself back in.
+        for rel in [
+            "Default/Network/Cookies",
+            "Default/Cookies",
+            "Default/Network/Cookies-journal",
+            "Default/Cookies-journal",
+            "DevToolsActivePort",
+        ] {
+            let _ = std::fs::remove_file(dir.join(rel));
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+}
+
 /// Open the isolated login window. Returns the browser name used.
+/// Always on a freshly wiped profile: a login window exists to
+/// sign in, and any session left in the profile is a stale old
+/// account that must not come back.
 pub fn open_login_window() -> Result<String, String> {
     let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
+    wipe_login_profile();
     std::fs::create_dir_all(&dir).map_err(|e| format!("profil login tidak bisa dibuat: {e}"))?;
     // Drop a stale DevToolsActivePort (previous window closed)
     // so polling never chases a dead port; a live window's port
@@ -1024,6 +1070,23 @@ mod login_window_tests {
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+    }
+
+    #[test]
+    fn wipe_profile_dir_removes_old_session_cookies() {
+        let dir = std::env::temp_dir().join(format!(
+            "adilive-wipe-test-{}",
+            std::process::id()
+        ));
+        let cookies = dir.join("Default/Network/Cookies");
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, b"old-session").unwrap();
+        std::fs::write(dir.join("DevToolsActivePort"), b"1234").unwrap();
+        super::wipe_profile_dir(&dir);
+        assert!(dir.is_dir(), "profile recreated empty");
+        assert!(!cookies.exists(), "old account cookie must be gone");
+        assert!(!dir.join("DevToolsActivePort").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

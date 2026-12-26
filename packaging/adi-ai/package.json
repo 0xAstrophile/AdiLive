@@ -1,6 +1,6 @@
 {
   "name": "teddy-travolta-live",
-  "version": "1.4.11",
+  "version": "1.4.12",
   "description": "Live interativa para TikTok com o urso Teddy estilo Saturday Night Fever",
   "type": "module",
   "main": "src/index.js",
