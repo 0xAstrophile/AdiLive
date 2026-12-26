@@ -7,57 +7,57 @@ import { sortear } from './sorteio.js';
 import { sanitizeName } from './tts.js';
 
 const SHORT_PHRASES = [
-  'Valeu, {nome}!',
-  'Obrigado, {nome}, você é demais!',
-  'Aê, {nome}! Tamo junto!',
-  '{nome}, você é show de bola!',
-  'Brigadão, {nome}! Segue o baile!',
-  'É isso aí, {nome}! Valeu demais!',
+  'Makasih, {nome}!',
+  'Makasih banyak, {nome}, kamu luar biasa!',
+  'Mantap, {nome}! Kita bareng terus!',
+  '{nome}, kamu keren banget!',
+  'Makasih gede, {nome}! Lanjut jogetnya!',
+  'Nah itu dia, {nome}! Makasih banyak!',
 ];
 
 const BIG_PHRASES = [
-  'Uau! {nome} mandou um {presente}! Você é uma lenda da pista!',
-  'Caraca, {nome}! Um {presente}! O Teddy tá maluco com você!',
-  'Segura a pista! {nome} mandou um {presente}! Você é gigante!',
-  'Que isso, {nome}! Um {presente}! Brilhou mais que o globo de espelhos!',
+  'Wah! {nome} kirim {presente}! Kamu legenda lantai dansa!',
+  'Gila, {nome}! Dapat {presente}! Teddy sampai heboh!',
+  'Tahan lantai dansanya! {nome} kirim {presente}! Kamu raksasa!',
+  'Apa ini, {nome}! {presente}! Bersinar lebih dari bola disko!',
 ];
 
 const FOLLOW_PHRASES = [
-  'Bem-vindo à pista, {nome}!',
-  'Valeu por seguir, {nome}!',
-  '{nome} entrou pro time do Teddy!',
+  'Selamat datang di lantai dansa, {nome}!',
+  'Makasih sudah follow, {nome}!',
+  '{nome} masuk tim Teddy!',
 ];
 
 const LIKES_PHRASES = [
-  'Chuva de likes do {nome}! Bora de moonwalk!',
-  'Tá chovendo coração, {nome}! Olha esse moonwalk!',
-  '{nome} mandou likes! Segura o passinho do Teddy!',
+  'Hujan like dari {nome}! Ayo moonwalk!',
+  'Hujan hati nih, {nome}! Lihat moonwalk ini!',
+  '{nome} kirim like! Tahan langkah Teddy!',
 ];
 
 const SHARE_PHRASES = [
-  'Saúde, {nome}! Essa dose é sua!',
-  '{nome} compartilhou! Tim-tim, esse martini é pra você!',
-  'Valeu por espalhar a festa, {nome}! Um brinde!',
+  'Cheers, {nome}! Ini buat kamu!',
+  '{nome} sudah share! Cheers, ini buat kamu!',
+  'Makasih sudah menyebar pestanya, {nome}! Cheers!',
 ];
 
 const WELCOME_PHRASES = [
-  'E aí, {nome}! Chegou na pista certa!',
-  'Bem-vindo, {nome}! Senta que o baile tá rolando!',
-  'Salve, {nome}! Cola aqui que a festa é sua!',
-  'Olha quem chegou: {nome}! Seja muito bem-vindo!',
+  'Halo, {nome}! Kamu datang ke lantai yang tepat!',
+  'Selamat datang, {nome}! Duduk santai, pestanya lagi jalan!',
+  'Halo, {nome}! Gabung sini, pestanya buat kamu!',
+  'Lihat siapa yang datang: {nome}! Selamat datang!',
 ];
 
 // Frases de engajamento no ocioso (fallback da IA): puxam interação do chat.
 // `se`: a frase promete algo, então só vale com o recurso ligado. Elas saem justamente quando
 // a IA está fora, e o Teddy dizia "eu respondo na hora" para depois ignorar o chat.
 const IDLE_PHRASES = [
-  { texto: 'De onde vocês tão assistindo? Comenta aí!' },
-  { texto: 'Quem tá curtindo o baile? Deixa um like!' },
-  { texto: 'Bora animar essa pista! Manda uma rosa pro Teddy!' },
-  { texto: 'Chama a galera pra pista! Compartilha a live que hoje tem baile!' },
-  { texto: 'Manda um oi no chat que eu respondo na hora!', se: respondeChat },
-  { texto: 'Comenta alguma coisa que eu converso com você!', se: respondeChat },
-  { texto: 'Tá afim de ver o moonwalk? Capricha nos likes!', se: () => config.thankLikes },
+  { texto: 'Kalian nonton dari mana? Komentar dong!' },
+  { texto: 'Siapa yang menikmati pestanya? Kasih like dong!' },
+  { texto: 'Ayo ramaikan lantai dansa! Kirim mawar buat Teddy!' },
+  { texto: 'Ajak teman-teman ke sini! Share live-nya, malam ini pesta!' },
+  { texto: 'Kirim halo di chat, langsung aku balas!', se: respondeChat },
+  { texto: 'Komentar sesuatu, nanti aku ngobrol sama kamu!', se: respondeChat },
+  { texto: 'Mau lihat moonwalk? Rajin-rajin kasih like!', se: () => config.thankLikes },
 ];
 
 /** O Teddy está respondendo comentários agora? (a fala e o banner do overlay só prometem se sim) */
@@ -66,42 +66,42 @@ export function respondeChat() {
 }
 
 const MILESTONE_PHRASES = [
-  'Uhul! Já somos {total} na pista! Bora animar esse baile!',
-  '{total} pessoas no baile! Aumenta o brilho desse globo!',
-  'Olha isso: {total} na pista! O Teddy tá emocionado!',
-  'A pista tá enchendo! Já são {total} com a gente!',
-  '{total} na festa! Hoje ninguém fica parado!',
+  'Hore! Kita sudah {total} orang! Ayo ramaikan!',
+  '{total} orang di pesta! Bola diskonya makin bersinar!',
+  'Lihat ini: {total} orang! Teddy terharu!',
+  'Lantai dansanya makin penuh! Sudah {total} orang!',
+  '{total} orang di pesta! Malam ini nggak ada yang diam!',
 ];
 
 // Boas-vindas coletivas (diretor automático): para quem chegou em rajada, sem nomes.
 const COLETIVA_PHRASES = [
-  'Chegou muita gente nova na pista! Sejam bem-vindos ao baile do Teddy! Comenta aí de onde você tá vendo!',
-  'A pista encheu! Boas-vindas pra todo mundo que acabou de chegar! Manda um oi no chat!',
-  'Olha quanta gente chegando! Bem-vindos à festa! Quem é novo por aqui? Comenta aí!',
+  'Banyak teman baru datang! Selamat datang di pesta Teddy! Komentar kalian nonton dari mana!',
+  'Lantai dansanya penuh! Selamat datang buat yang baru datang! Kirim halo di chat!',
+  'Lihat banyak yang datang! Selamat datang di pesta! Siapa yang baru di sini? Komentar dong!',
 ];
 
 // Memória de espectadores. Nomes e títulos neutros de gênero ("noite" é que concorda).
 const RETORNO_PHRASES = [
-  'Olha quem voltou: {nome}! Já é a {noite} noite na pista!',
-  '{nome} de volta ao baile! É a {noite} noite com o Teddy!',
-  'Ei, {nome}, você voltou! Essa já é a {noite} noite!',
+  'Lihat siapa yang kembali: {nome}! Ini malam ke-{noite} di sini!',
+  '{nome} kembali ke pesta! Ini malam ke-{noite} bareng Teddy!',
+  'Hei, {nome}, kamu kembali! Ini sudah malam ke-{noite}!',
 ];
 const MEMORIA_PHRASES = {
-  aderiu: 'Anotado, {nome}! Na próxima live eu lembro de você. Mudou de ideia? Manda !esquecer.',
-  ja_aderido: 'Já tá anotado, {nome}! O Teddy não esquece quem dança com ele.',
-  esqueceu: 'Pronto, {nome}! Apaguei tudo, pista limpa.',
+  aderiu: 'Dicatat, {nome}! Live berikutnya aku ingat kamu. Berubah pikiran? Kirim !lupa.',
+  ja_aderido: 'Sudah dicatat, {nome}! Teddy nggak lupa yang dansa bareng dia.',
+  esqueceu: 'Beres, {nome}! Semua kuhapus, bersih lagi.',
 };
-const ORDINAIS = ['', 'primeira', 'segunda', 'terceira', 'quarta', 'quinta', 'sexta', 'sétima', 'oitava', 'nona', 'décima'];
+const ORDINAIS = ['', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'];
 
 /** "terceira", "décima", "12ª" (concorda com "noite"). */
 export function ordinalDaNoite(n) {
-  return ORDINAIS[n] || `${n}ª`;
+  return ORDINAIS[n] || `${n}`;
 }
 
 /** Título por frequência (3+ lives: cadeira cativa; 10+: lenda do globo). */
 export function tituloDaPista(vezes) {
-  if (vezes >= 10) return 'Lenda do Globo de Espelhos!';
-  if (vezes >= 3) return 'Já tem cadeira cativa na pista!';
+  if (vezes >= 10) return 'Legenda Bola Disko!';
+  if (vezes >= 3) return 'Sudah punya kursi tetap di lantai dansa!';
   return '';
 }
 
@@ -119,14 +119,14 @@ const preencher = (template, vars) => template.replace(/\{(\w+)\}/g, (m, k) => (
  * qualquer outro — sem emoji, símbolo ou link, curto e moderado.
  */
 export function nomeDoPresente(raw) {
-  if (!raw || textoBloqueado(String(raw))) return 'presente';
+  if (!raw || textoBloqueado(String(raw))) return 'hadiah';
   const limpo = String(raw)
     .normalize('NFKC')
     .replace(/[^\p{L}\p{N} ]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const curto = Array.from(limpo).slice(0, 30).join('').trim();
-  return curto || 'presente';
+  return curto || 'hadiah';
 }
 
 /**
@@ -202,12 +202,12 @@ export function buildAnnouncement(event) {
   }
 
   if (event.type === 'meta') {
-    const alvoTxt = event.metaTipo === 'coins' ? `${event.alvo} coins` : `${event.alvo} novos seguidores`;
+    const alvoTxt = event.metaTipo === 'coins' ? `${event.alvo} coins` : `${event.alvo} pengikut baru`;
     return {
       type: 'meta',
       big: true,
       count: event.alvo,
-      phrase: `Batemos a meta de ${alvoTxt}! Vocês são demais, valeu pista!`,
+      phrase: `Target ${alvoTxt} tercapai! Kalian luar biasa, makasih semuanya!`,
       celebrationSeconds: 6,
       overlaySeconds: 8,
     };
@@ -230,7 +230,7 @@ export function buildAnnouncement(event) {
       type: 'challenge_win',
       big: true,
       nome,
-      phrase: `Temos um campeão! ${nome} foi o mais rápido da pista! Salve especial pra você!`,
+      phrase: `Kita punya juara! ${nome} yang tercepat! Salam spesial buat kamu!`,
       celebrationSeconds: 5,
       overlaySeconds: 8,
     };
@@ -275,7 +275,7 @@ export function buildAnnouncement(event) {
     return {
       type: 'coletiva',
       big: false,
-      nome: 'galera',
+      nome: 'teman-teman',
       count: event.count,
       phrase: pick(COLETIVA_PHRASES), // pode ser trocada pela IA (sem nomes)
       celebrationSeconds: 0,
@@ -293,7 +293,7 @@ export function buildAnnouncement(event) {
       privado: true,
       nome,
       chaveMemoria: event.chaveMemoria,
-      detalhe: `${vezes}ª noite na pista`,
+      detalhe: `malam ke-${vezes} di lantai dansa`,
       phrase: preencher(pick(RETORNO_PHRASES), { nome, noite: ordinalDaNoite(vezes) }) + (titulo ? ` ${titulo}` : ''),
       celebrationSeconds: 0,
       welcomeSeconds: 4, // cena "boasvindas"; estendida até o fim do áudio

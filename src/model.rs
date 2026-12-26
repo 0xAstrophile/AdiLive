@@ -484,6 +484,29 @@ pub struct Scene {
     pub sources: Vec<Source>,
 }
 
+
+/// One-click Teddy LIVE scene: character video full canvas, disco
+/// music loop, Teddy overlay (localhost:3000) on top.
+pub fn teddy_live_scene(next_id: &mut u64, video_path: &str, music_path: &str) -> Scene {
+    let mut mk = |kind: SourceKind, name: &str| {
+        let mut src = Source::new(*next_id, kind, *next_id as usize);
+        *next_id += 1;
+        src.name = name.into();
+        src.x = 0.0; src.y = 0.0; src.w = 1.0; src.h = 1.0;
+        src
+    };
+    let mut video = mk(SourceKind::Media, "Teddy Karakter");
+    video.media_path = video_path.into();
+    video.media_loop = true; video.media_playing = true; video.media_volume = 0.0;
+    let mut music = mk(SourceKind::Media, "Teddy Musik Disco");
+    music.media_path = music_path.into();
+    music.media_loop = true; music.media_playing = true; music.media_volume = 0.35;
+    music.w = 0.01; music.h = 0.01; music.y = 0.99;
+    let mut overlay = mk(SourceKind::Browser, "Teddy Overlay");
+    overlay.media_path = "http://localhost:3000".into();
+    Scene { name: "Teddy LIVE".into(), sources: vec![video, music, overlay] }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum TransitionKind {
     Cut,
@@ -618,8 +641,10 @@ pub struct Profile {
     #[serde(default)]
     pub reastream_vst_path: String,
     /// UI language: false = English, true = Bahasa Indonesia
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub language_id: bool,
+    #[serde(default)]
+    pub language_default_applied: bool,
     /// UI scale percent (100/110/125/150), Ctrl+0 resets to 100
     #[serde(default = "default_ui_scale_percent")]
     pub ui_scale_percent: u32,
@@ -747,7 +772,8 @@ impl Default for Profile {
             reastream_enabled: false,
             reastream_identifier: default_reastream_identifier(),
             reastream_vst_path: String::new(),
-            language_id: false,
+            language_id: true,
+            language_default_applied: true,
             ui_scale_percent: 100,
             memory_guard_enabled: true,
             skipped_update_version: String::new(),

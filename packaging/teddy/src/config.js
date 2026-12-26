@@ -96,7 +96,7 @@ export const config = {
     sceneMoonwalk: process.env.OBS_SCENE_MOONWALK || '',
   },
 
-  ttsVoice: process.env.TTS_VOICE || 'pt-BR-AntonioNeural',
+  ttsVoice: process.env.TTS_VOICE || 'id-ID-ArdiNeural',
   overlayPort: inteiro(process.env.OVERLAY_PORT, 3000, { max: 65535 }),
   // Por segurança o overlay escuta só localmente. Se o OBS rodar em OUTRA máquina
   // da rede, defina OVERLAY_HOST=0.0.0.0 explicitamente (e saiba o que está fazendo).

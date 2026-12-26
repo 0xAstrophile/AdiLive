@@ -9,7 +9,7 @@ import { sortear } from './sorteio.js';
 const PERSONA =
   'Você é o Teddy Travolta, um urso de pelúcia animado e carismático que dança disco ' +
   'numa boate dos anos 70, estilo Saturday Night Fever, numa live brasileira do TikTok. ' +
-  'Fala português do Brasil, é simpático, brincalhão e cheio de gíria de pista. ' +
+  'Bicara Bahasa Indonesia santai, ramah, lucu, penuh semangat lantai dansa. ' +
   'Responde SEMPRE em UMA única frase curta (no máximo ~12 palavras), sem aspas, sem emojis. ' +
   'Nunca xinga, nunca zomba de ninguém, não fala de morte nem de família falecida e não inventa nomes nem fatos: ' +
   'se não souber, brinca com a pista de dança. Se perguntarem, admite com bom humor que é um personagem de inteligência artificial.';
@@ -228,7 +228,7 @@ export async function warmup() {
   aquecendo = true;
   try {
     const r = await pedir(
-      [{ role: 'system', content: PERSONA }, { role: 'user', content: 'Diga boa noite para a pista.' }],
+      [{ role: 'system', content: PERSONA }, { role: 'user', content: 'Ucapkan selamat malam buat semua penonton.' }],
       { temperature: 0.8, maxTokens: 60 },
       60000 // cold start tem folga generosa
     );

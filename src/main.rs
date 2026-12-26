@@ -111,6 +111,7 @@ fn load_profile() -> Profile {
             }
             p.active_scene = p.active_scene.min(p.scenes.len() - 1);
             p.normalize_output_preset();
+            if !p.language_default_applied { p.language_id = true; p.language_default_applied = true; }
             return p;
         }
     }
@@ -214,6 +215,7 @@ struct AdiLive {
     teddy_username: String,
     teddy_child: Option<std::process::Child>,
     teddy_status: String,
+    show_teddy_prompt: bool,
     show_boost: bool,
     show_account: bool,
     chat_input: String,
@@ -367,6 +369,7 @@ impl AdiLive {
             teddy_username: String::new(),
             teddy_child: None,
             teddy_status: String::new(),
+            show_teddy_prompt: false,
             show_boost: false,
             show_account: false,
             chat_input: String::new(),
@@ -2328,6 +2331,8 @@ impl AdiLive {
             };
             ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
         }
+        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Prepare Teddy LIVE (one click)", "Siapkan Teddy LIVE (satu klik)")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).on_hover_text(self.tr2("Portrait scene with Teddy character, overlay and music, then Teddy starts.", "Scene Portrait berisi karakter Teddy, overlay, musik, lalu Teddy jalan.")).clicked() { self.prepare_teddy_live(); }
+        if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(10.5).color(DIM)); }
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
@@ -3432,6 +3437,7 @@ impl AdiLive {
         if self.show_signin {
             self.signin_dialog(ctx);
         }
+        if self.show_teddy_prompt { self.teddy_prompt_dialog(ctx); }
         if self.show_manage_broadcast {
             self.manage_broadcast_dialog(ctx);
         }
@@ -4596,11 +4602,11 @@ impl AdiLive {
                 ui.horizontal(|ui| {
                     if ui.radio(!self.language_id, "English").clicked() {
                         self.language_id = false;
-                        self.profile.language_id = false;
+                        self.profile.language_id = false; self.profile.language_default_applied = true;
                     }
                     if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
                         self.language_id = true;
-                        self.profile.language_id = true;
+                        self.profile.language_id = true; self.profile.language_default_applied = true;
                     }
                 });
                 ui.label(
@@ -5430,6 +5436,54 @@ impl AdiLive {
     }
 
 
+    fn teddy_dir(&self) -> Option<PathBuf> {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        [base.join("teddy"), PathBuf::from("packaging/teddy")].into_iter().find(|d| d.join("src/index.js").exists())
+    }
+
+    fn prepare_teddy_live(&mut self) {
+        if self.teddy_username.trim().is_empty() {
+            if let Some(sess) = &self.session { if !sess.username.is_empty() { self.teddy_username = sess.username.clone(); } }
+        }
+        if self.teddy_username.trim().is_empty() { self.show_teddy_prompt = true; return; }
+        let Some(dir) = self.teddy_dir() else { self.teddy_status = "Folder teddy tidak ditemukan di paket AdiLive.".into(); self.notice = Some(self.teddy_status.clone()); return; };
+        let abs = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned();
+        let video = abs(dir.join("assets/videos/danca_loop.mp4"));
+        let music = abs(dir.join("assets/musica/disco-fundo.mp3"));
+        self.push_undo();
+        let scene = model::teddy_live_scene(&mut self.profile.next_id, &video, &music);
+        if let Some(i) = self.profile.scenes.iter().position(|s| s.name == "Teddy LIVE") {
+            self.profile.scenes[i] = scene; self.profile.active_scene = i;
+        } else {
+            self.profile.scenes.push(scene);
+            self.profile.active_scene = self.profile.scenes.len() - 1;
+        }
+        self.program_scene = self.profile.active_scene;
+        self.profile.orientation = Orientation::Portrait;
+        self.selected_source = self.active_scene().sources.first().map(|s| s.id);
+        self.sync_providers();
+        save_profile(&self.profile);
+        self.teddy_start(false);
+        self.notice = Some(self.tr2("Teddy LIVE scene ready: character + overlay + music. Press Start Streaming to go LIVE.", "Scene Teddy LIVE siap: karakter + overlay + musik. Tekan Start Streaming buat LIVE.").into());
+    }
+
+    fn teddy_prompt_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Prepare Teddy LIVE", "Siapkan Teddy LIVE")).open(&mut open).collapsible(false).default_width(360.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new(self.tr2("TikTok username (without @). The Portrait Teddy scene, overlay and music are set up automatically.", "Username TikTok (tanpa @). Scene Portrait Teddy, overlay, dan musik disiapkan otomatis.")).size(12.0).color(TEXT));
+            let resp = ui.text_edit_singleline(&mut self.teddy_username);
+            resp.request_focus();
+            let go = ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(self.tr2("Set up and start Teddy", "Siapkan dan jalankan Teddy")).color(egui::Color32::WHITE).strong()).fill(egui::Color32::from_rgb(22, 163, 74))).clicked()
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go && !self.teddy_username.trim().is_empty() {
+                self.show_teddy_prompt = false;
+                self.prepare_teddy_live();
+            }
+        });
+        if !open { self.show_teddy_prompt = false; }
+    }
+
     fn teddy_start(&mut self, simulator: bool) {
         if let Some(mut c) = self.teddy_child.take() { let _ = c.kill(); }
         let exe = std::env::current_exe().unwrap_or_default();
@@ -5450,6 +5504,7 @@ impl AdiLive {
             .env("OBS_SCENE_WELCOME", "boasvindas")
             .env("OBS_SCENE_MOONWALK", "moonwalk")
             .env("JINGLE_FILE", "assets/musica/jingle.mp3")
+            .env("TTS_VOICE", "id-ID-ArdiNeural")
             .spawn() {
             Ok(c) => { self.teddy_child = Some(c); self.teddy_status = if simulator { "Teddy simulator jalan. Overlay http://localhost:3000".into() } else { format!("Teddy LIVE menunggu @{user} siaran. Overlay http://localhost:3000") }; }
             Err(e) => self.teddy_status = format!("Teddy gagal jalan: {e}"),
@@ -6536,10 +6591,10 @@ impl AdiLive {
                         ui.label(egui::RichText::new(self.tr("language")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             if ui.radio(!self.language_id, "English").clicked() {
-                                self.language_id = false; self.profile.language_id = false;
+                                self.language_id = false; self.profile.language_id = false; self.profile.language_default_applied = true;
                             }
                             if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
-                                self.language_id = true; self.profile.language_id = true;
+                                self.language_id = true; self.profile.language_id = true; self.profile.language_default_applied = true;
                             }
                         });
                         ui.label(egui::RichText::new(self.tr("ui_scale")).strong().color(TEXT));
