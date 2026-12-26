@@ -1,25 +1,9 @@
-# AdiLive
-/target/
-dist/
-*.exe
-*.zip
-*.sha256
-*.md5
-release-notes.md
-*.log
-
-# TikTok MediaSDK / session data must never be committed or redistributed.
-# (AdiLive v1.0.0 does not bundle or download it.)
-/mediasdk/
-/runtime/
-*.session
-profile-export*.json
-
-# Local app data / portable test output
-AdiLive/
-portable.txt
-data/
-
-__pycache__/
-*.pyc
-.DS_Store
+/target
+/vcam/target
+/release-*/
+/dist
+/AdiLive-Setup.exe
+packaging/scrcpy/*.exe
+packaging/scrcpy/*.dll
+packaging/scrcpy/scrcpy-server
+packaging/scrcpy/*.png

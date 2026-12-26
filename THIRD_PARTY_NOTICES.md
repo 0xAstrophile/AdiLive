@@ -1,59 +1,135 @@
-# Third-Party Notices — AdiLive
+# Third-party notices
 
-AdiLive's own code is MIT-licensed (see [LICENSE](LICENSE)). The
-components below keep their own licenses. This file ships with the
-installer and the portable ZIP; keep it in sync when dependencies
-change.
+AdiLive is MIT-licensed (see LICENSE). It uses these components:
 
-## TikTok MediaSDK (not bundled, not connected)
+- **OpenH264** (Cisco Systems) via the `openh264` / `openh264-sys2`
+  crates — BSD-2-Clause. H.264 patent licensing is separate from the
+  BSD copyright license; distributors should review their obligations.
+- **soundkit-aac / soundkit-aac-lc** — MIT. Pure-Rust AAC-LC encoder
+  (the optional FDK feature is disabled).
+- **egui / eframe** — MIT OR Apache-2.0.
+- **windows-capture** — MIT. **wasapi** — MIT. **windows** crate —
+  MIT OR Apache-2.0.
+- **nokhwa** — Apache-2.0. **cpal** — Apache-2.0.
+- **rustls / webpki-roots** — Apache-2.0 / ISC / MIT and MPL-2.0
+  (root store data) respectively.
+- **image, serde, serde_json, ab_glyph, x11rb** — MIT OR Apache-2.0.
+- **DejaVu Sans / DejaVu Sans Bold** fonts in `assets/` — DejaVu Fonts
+  License (permissive, attribution retained here).
 
-- **Owner:** TikTok / ByteDance. **License:** proprietary.
-- AdiLive does **not** bundle, download, redistribute, or
-  connect to the MediaSDK, and has no TikTok login. LIVE sessions in
-  this release run locally only.
-- AdiLive is unofficial software and is not affiliated with or
-  endorsed by TikTok or ByteDance.
+Full dependency license audit is part of the release process; all
+dependencies are permissive (MIT / Apache-2.0 / BSD / ISC / Zlib /
+Unlicense / Unicode). No GPL code is included.
 
-## Linked Rust crates (versions in Cargo.lock)
+- qrcode (QR login code rendering): MIT OR Apache-2.0.
 
-| Component | Version | Used for | License |
-| --- | --- | --- | --- |
-| egui / eframe | 0.32.3 | Native UI (glow/OpenGL) | MIT OR Apache-2.0 |
-| serde | 1.0.230 | Settings/profile serialization | MIT OR Apache-2.0 |
-| serde_json | 1.0.157 | JSON persistence, OBS import | MIT OR Apache-2.0 |
-| image | 0.25.10 | Image source, icon, and screenshot handling | MIT OR Apache-2.0 |
-| qrcode | 0.14.1 | Remote-control QR code | MIT OR Apache-2.0 |
-| embed-resource | 3.x (build only) | Windows resource fallback at build time | MIT OR Apache-2.0 |
+## 1.0.2 additions (materials checked one by one)
 
-Transitive dependencies of the crates above keep their own licenses
-(mostly MIT OR Apache-2.0); see `Cargo.lock` for the exact set.
+- **Face AR**: own classical detector, no model bundled. Materials
+  reviewed: rustface (BSD-2-Clause), YuNet model (MIT) + tract
+  (MIT OR Apache-2.0), MediaPipe (Apache-2.0) — none bundled, to keep
+  the low-spec laptop budget; limits stated in-app.
+- **scrcpy** (Genymobile) — Apache-2.0. Not bundled; AdiLive only
+  launches a user-installed copy (or one placed next to AdiLive).
+  If bundled later, Apache-2.0 NOTICE + adb/FFmpeg/SDL licenses in
+  the release zip must be included.
+- **AirPlay receivers** (UxPlay / RPiPlay) — GPL-3.0. Never bundled
+  or linked; only launched if the user installed one themselves.
+- **ReaStream** (Cockos) — proprietary freeware, packet format/port
+  not publicly documented. No Cockos binary bundled; receiver is an
+  own UDP implementation with limits stated in-app.
+- **Windows SAPI / Media Foundation** — operating-system APIs via the
+  `windows` crate (MIT OR Apache-2.0); no third-party code bundled.
+- **OBS / Streamlabs import** — own parsers for their JSON scene
+  formats (facts only; OBS GPL-2.0+ code not copied).
+- No GPL/AGPL code or assets from the reference/upstream projects
+  are included; they were observed for features/screenshots only.
 
-## Bundled runtime tools
+## 1.0.3 additions
 
-| Component | Used for | License |
-| --- | --- | --- |
-| FFmpeg 9.1 essentials (`ffmpeg.exe`, `ffplay.exe`) | DirectShow/gdigrab capture, microphone/audio capture, monitor playback, recording | GPL v3 |
-| Chromium headless shell 131.0.6778.33 (`runtime/browser/`) | Browser source page rendering via CDP screencast | BSD-style Chromium licenses; see bundled `LICENSE.headless_shell` |
-| curl | GitHub update check (system curl / curl.exe) | curl license (MIT/X11-style) |
+- **scrcpy v5.2 bundled** (official unmodified win64 release,
+  SHA256 f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa)
+  as a separate subprocess in `scrcpy/`: scrcpy Apache-2.0; bundled adb is Android platform-tools 37.0.4, Apache-2.0
+  (LICENSE.txt + NOTICE-platform-tools.txt included), FFmpeg 9.1
+  and libusb LGPL-2.1-or-later DLLs (LGPL-2.1.txt included,
+  corresponding source at ffmpeg.org/releases and
+  github.com/libusb/libusb, DLLs replaceable by the user), SDL3
+  zlib, dav1d BSD-2-Clause, zlib. See
+  `scrcpy/NOTICE-AdiLive.txt`. No GPL/AGPL component bundled.
+- **ReaStream VST host**: AdiLive-VstHost loads the user's own
+  installed ReaStream VST2 DLL (ReaPlugs). No Cockos or Steinberg
+  code/binaries are bundled or copied; ABI definitions are own
+  functional-interface code.
+- **TTS fallback voice**: own formant synthesizer, no model/engine
+  bundled. Windows SAPI / espeak-ng used when present.
 
-The Windows Setup and Portable packages bundle FFmpeg, ffplay, and the
-Chromium headless shell in `runtime/`; users do not need to install
-FFmpeg or a browser, or add anything to PATH.
-Build: `9.1-essentials_build-www.gyan.dev` from
-https://www.gyan.dev/ffmpeg/builds/ (archive SHA-256
-`b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`).
-Corresponding FFmpeg source:
-https://github.com/FFmpeg/FFmpeg/commit/74e4393595
-The bundled `runtime/FFMPEG-LICENSE.txt` and
-`runtime/FFMPEG-README.txt` are copied from that build. FFmpeg runs as
-a separate process; AdiLive's own code remains MIT-licensed.
+- **YuNet face detection model** (`face_detection_yunet_2026may.onnx`,
+  229,738 bytes, SHA256 ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0)
+  — MIT License, Copyright (c) 2020 Shiqi Yu, via OpenCV Zoo;
+  full text in `assets/YUNET_LICENSE.txt`. Inference via **tract**
+  0.23.12 (MIT OR Apache-2.0), pure Rust, no native ML runtime.
 
-Chromium headless shell build: Chrome for Testing
-`131.0.6778.33` win64 from
-https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.33/win64/chrome-headless-shell-win64.zip
-(archive SHA-256
-`279dbb854378d942e9cec813eca2873eeca738acfa7e556ced281e230c4f8bfc`).
-Only the English and Indonesian locale packs are shipped. The bundled
-`runtime/browser/LICENSE.headless_shell` and `runtime/browser/ABOUT`
-files are retained. Chromium runs as a separate process; AdiLive's own
-code remains MIT-licensed.
+## 1.0.4 additions (materials checked one by one, RESEARCH_104_PLATFORM.md)
+
+- **ReaStream native receiver**: own implementation from the
+  publicly documented wire-format facts (spec attributed to
+  1014.org / Justin Frankel, Cockos: UDP 58710, MRSR/mRSR,
+  47-byte header, planar f32). Clean-license references checked:
+  tluijken/scythe (MIT OR Apache-2.0), niusounds/dart_reastream
+  (MIT). No Cockos code/binary bundled or copied; "ReaStream"
+  used nominatively. The official VST host (user's own ReaPlugs
+  DLL) remains available.
+- **LIVE Goal endpoints**: payload facts only from
+  HadesVks/Projecto-9x (MIT) — webcast/goal/commit|pin|get
+  shapes. None of that repo's multi-account/stealth code or
+  behaviour is used; AdiLive acts only on the user's own
+  account/session, stored locally.
+- **Mid-live title**: endpoint fact from PedroZamecki/streamerz
+  (MIT) — POST webcast/room/update_room/ {title, room_id}.
+  Live acceptance unverified until tested on the user's LIVE.
+- **LIVE Studio panel handoff**: protocol facts from
+  dannguyen9x/tiktok-live-studio-mcp (MIT) — localhost Stream
+  Deck Socket.IO channel (subprotocol streamdeck_ttls_v1,
+  join_room/action_emit, code 0/-1). Own minimal WebSocket +
+  Socket.IO client; no code copied. Panels open in the user's
+  own official LIVE Studio; no session leaves the PC.
+- **Signing**: no signer added. X-Bogus/X-Gnarly ports are
+  deobfuscation-derived and were not copied; the session is
+  never sent to a third-party signer. Only the user's own
+  session msToken/verifyFp are attached, only to TikTok hosts.
+
+## 1.0.4 additions
+
+- No new third-party dependencies. Bilingual UI strings, Memory
+  Guard, verified updater (own SHA-256 implementation), bindable
+  hotkeys, auto-trim, capture-card detection and broadcast-loudness
+  makeup are AdiLive's own Rust code. Bundled adb version aligned
+  everywhere as Android platform-tools 37.0.4 (see
+  `scrcpy/NOTICE-AdiLive.txt`).
+
+## 1.0.6 additions
+
+- **aes-gcm** (RustCrypto, MIT OR Apache-2.0) and **base64**
+  (MIT OR Apache-2.0): decrypt the user's own Chromium browser
+  cookie values locally for Login Otomatis dari Browser.
+- QR login flow facts (endpoint/field names) observed from public
+  open-source references; no code copied.
+
+## 1.0.9 additions
+
+- **idevice** =0.1.68 (Jackson Coxson, MIT): pure-Rust iOS services
+  client used for iPhone USB CoreDevice display stream (usbmux,
+  pairing, tunnel, RSD, displayservice, RTP/HEVC depacketizer).
+  Copyright (c) Jackson Coxson. Permission is hereby granted, free
+  of charge, to any person obtaining a copy of this software and
+  associated documentation files, to deal in the Software without
+  restriction, including without limitation the rights to use,
+  copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, subject to including this notice.
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+- **tokio** (MIT), **uuid** (MIT OR Apache-2.0), **futures**
+  (MIT OR Apache-2.0), **jktcp** (MIT), **plist** (MIT) and their
+  transitive dependencies (all MIT/Apache-2.0/BSD/ISC/Zlib/CC0/
+  Unicode; audited 2026-12-26, no copyleft-required packages).
+- Apple Mobile Device Service / Apple Devices is user-installed
+  Apple software; AdiLive does not bundle Apple binaries.

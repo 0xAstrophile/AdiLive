@@ -1,618 +1,3823 @@
-//! Perilaku aman hasil bedah referensi (clean-room, ditulis sendiri):
-//! diagnostik jujur, impor profil OBS JSON, remote control lokal + QR,
-//! status virtual camera, dan parsing hotkey. Tidak ada MediaSDK yang
-//! dibundel dan tidak ada branding pihak lain yang dipakai.
+//! Phase 1.0.2 inventory extras, all own implementations from public
+//! format facts / lawful open-source material (licenses in
+//! THIRD_PARTY_NOTICES.md): Face AR, pro-audio DSP + ducking,
+//! native ReaStream UDP DAW receiver, replay buffer, auto-scene
+//! switcher, plugins, TTS, pin comment + viewer list, CSS presets,
+//! chatbox/counter state, OBS/Streamlabs/.ttls import, scrcpy/AirPlay
+//! launchers, multi-guest local feed, YouTube double-stream config.
 
-use crate::model::{AppState, Scene, Source, SourceKind};
-use std::io::{Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use crate::compose::Frame;
+use crate::model::{Profile, Scene, Source, SourceKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-// ------------------------------------------------------------- diagnostik
+// ================= Face AR =================
+// Own detector: YCbCr skin segmentation + largest connected component
+// + dark eye-band search. No model weights, no copied code. Materials
+// checked: rustface (BSD-2, SeetaFace model), YuNet (MIT model),
+// MediaPipe (Apache-2.0) — heavier than the potato-laptop budget, so
+// the shipped detector is classical and its limits are stated in UI.
 
-/// Baca (idle, total) jiffies dari /proc/stat (Linux). None di OS lain /
-/// bila tidak terbaca — UI menampilkan "—", bukan angka karangan.
-pub fn read_cpu_times() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/stat").ok()?;
-    let line = text.lines().next()?;
-    let nums: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    if nums.len() < 5 {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub eye_y: f32,
+    pub confidence: f32,
+    /// Landmarks normalized 0..1: left eye, right eye, nose, mouth.
+    /// Classical detector estimates them from the eye band; the ML
+    /// detector (when bundled) fills the same fields from YuNet.
+    pub landmarks: [(f32, f32); 4],
+}
+
+fn is_skin(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    (77.0..=127.0).contains(&cb) && (133.0..=173.0).contains(&cr) && r > 60.0
+}
+
+/// Detect the largest frontal face-like skin region. Coordinates are
+/// normalized 0..1. Returns None when no plausible face is present.
+
+/// YuNet face detection (MIT, Shiqi Yu / OpenCV Zoo) via tract
+/// (MIT OR Apache-2.0). Model 229,738 bytes embedded. Letterbox to
+/// 320 long side, BGR 0-255, decode cls/obj/bbox/kps per stride
+/// 8/16/32, score=sqrt(cls*obj), NMS IoU 0.3, conf >= 0.85.
+/// Falls back to the classical detector when ML finds nothing or
+/// the model fails to load (never crashes the LIVE).
+const YUNET_MODEL: &[u8] = include_bytes!("../assets/face_detection_yunet_2026may.onnx");
+
+pub fn detect_face(frame: &Frame) -> Option<FaceBox> {
+    // Throttle ML to every 3rd call; FaceTracker holds/smooths.
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static LAST: std::cell::RefCell<Option<(u64, FaceBox)>> = const { std::cell::RefCell::new(None) };
+    }
+    // Cheap sampled hash so a cached box is only reused for a
+    // near-identical frame (never across scene cuts / blank frames).
+    let mut hash: u64 = (frame.width as u64) << 32 | frame.height as u64;
+    let step = (frame.rgba.len() / 256).max(4) & !3;
+    let mut i = 0;
+    while i + 3 < frame.rgba.len() {
+        hash = hash.wrapping_mul(1099511628211)
+            ^ ((frame.rgba[i] as u64) << 16
+                | (frame.rgba[i + 1] as u64) << 8
+                | frame.rgba[i + 2] as u64);
+        i += step;
+    }
+    let n = CALLS.with(|c| {
+        let v = c.get() + 1;
+        c.set(v);
+        v
+    });
+    if n % 3 != 1 {
+        if let Some((h, f)) = LAST.with(|l| *l.borrow()) {
+            if h == hash {
+                return Some(f);
+            }
+        }
+    }
+    let found = detect_face_ml(frame).or_else(|| detect_face_classical(frame));
+    LAST.with(|l| *l.borrow_mut() = found.map(|f| (hash, f)));
+    found
+}
+
+fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
+    use tract::prelude::*;
+    let (sw, sh) = (frame.width as f32, frame.height as f32);
+    if sw < 40.0 || sh < 40.0 {
         return None;
     }
-    let idle = nums[3] + nums[4]; // idle + iowait
-    let total: u64 = nums.iter().sum();
-    Some((idle, total))
-}
-
-pub fn cpu_percent(prev: (u64, u64), cur: (u64, u64)) -> Option<f32> {
-    let total_delta = cur.1.checked_sub(prev.1)?;
-    let idle_delta = cur.0.checked_sub(prev.0)?;
-    if total_delta == 0 {
+    // Letterbox dims: long side 320, multiples of 32.
+    let scale0 = 320.0 / sw.max(sh);
+    let tw = (((sw * scale0) / 32.0).round() as usize * 32).clamp(160, 320);
+    let th = (((sh * scale0) / 32.0).round() as usize * 32).clamp(160, 320);
+    let scale = (tw as f32 / sw).min(th as f32 / sh);
+    let nw = (sw * scale).round() as usize;
+    let nh = (sh * scale).round() as usize;
+    let pad_x = (tw - nw) / 2;
+    let pad_y = (th - nh) / 2;
+    // BGR f32 NCHW, pad 114, bilinear nearest-sample resize.
+    let mut data = vec![114f32; 3 * tw * th];
+    for y in 0..nh {
+        let sy = ((y as f32 + 0.5) / scale) as usize;
+        let sy = sy.min(frame.height as usize - 1);
+        for x in 0..nw {
+            let sx = ((x as f32 + 0.5) / scale) as usize;
+            let sx = sx.min(frame.width as usize - 1);
+            let i = (sy * frame.width as usize + sx) * 4;
+            let (r, g, b) = (
+                frame.rgba[i] as f32,
+                frame.rgba[i + 1] as f32,
+                frame.rgba[i + 2] as f32,
+            );
+            let o = (y + pad_y) * tw + (x + pad_x);
+            data[o] = b;
+            data[tw * th + o] = g;
+            data[2 * tw * th + o] = r;
+        }
+    }
+    thread_local! {
+        static RUNNABLE: std::cell::RefCell<Option<(usize, usize, tract::prelude::Runnable)>> =
+            const { std::cell::RefCell::new(None) };
+        static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if FAILED.with(|f| f.get()) {
         return None;
     }
-    Some((1.0 - idle_delta as f32 / total_delta as f32) * 100.0)
-}
-
-/// (terpakai MB, total MB) dari /proc/meminfo.
-pub fn read_memory_mb() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let get = |key: &str| -> Option<u64> {
-        text.lines()
-            .find(|l| l.starts_with(key))?
-            .split_whitespace()
-            .nth(1)?
-            .parse()
-            .ok()
-    };
-    let total_kb = get("MemTotal:")?;
-    let avail_kb = get("MemAvailable:")?;
-    Some(((total_kb - avail_kb) / 1024, total_kb / 1024))
-}
-
-pub fn ffmpeg_version() -> Option<String> {
-    let ffmpeg = crate::recording::find_ffmpeg()?;
-    let out = std::process::Command::new(ffmpeg)
-        .arg("-version")
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().next().map(|l| l.trim().to_string())
-}
-
-pub fn diag_report(
-    cpu: Option<f32>,
-    ui_fps: f32,
-    encoder_fps: Option<f32>,
-    live: &str,
-    recording: bool,
-) -> String {
-    let cpu_s = cpu.map(|c| format!("{c:.0}%")).unwrap_or_else(|| "—".into());
-    let mem_s = read_memory_mb()
-        .map(|(used, total)| format!("{used} / {total} MB"))
-        .unwrap_or_else(|| "—".into());
-    let enc_s = encoder_fps
-        .map(|f| format!("{f:.0}"))
-        .unwrap_or_else(|| "—".into());
-    format!(
-        "AdiLive {} — laporan diagnostik\n\
-         OS: {} ({})\n\
-         CPU: {} · GPU: — · RAM sistem: {}\n\
-         FPS UI: {:.0} · Encoder: {}\n\
-         Status LIVE: {} · Rekaman: {}\n\
-         ffmpeg: {}\n\
-         TikTok MediaSDK: belum terhubung (tidak dibundel AdiLive)\n",
-        crate::model::VERSION,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        cpu_s,
-        mem_s,
-        ui_fps,
-        enc_s,
-        live,
-        if recording { "jalan" } else { "mati" },
-        ffmpeg_version().unwrap_or_else(|| "tidak ditemukan".into()),
-    )
-}
-
-// ------------------------------------------------------- virtual camera
-
-#[derive(Clone, Debug)]
-pub struct VirtualCamStatus {
-    pub available: bool,
-    pub detail: String,
-}
-
-/// Status jujur: AdiLive belum punya driver virtual camera sendiri.
-/// Di Linux dicek keberadaan v4l2loopback + /dev/video*; di OS lain
-/// dilaporkan belum terhubung, bukan diklaim jalan.
-pub fn virtual_cam_status() -> VirtualCamStatus {
-    #[cfg(target_os = "linux")]
-    {
-        let loopback = std::path::Path::new("/sys/module/v4l2loopback").exists();
-        let mut devices: Vec<String> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/dev") {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with("video") {
-                    devices.push(format!("/dev/{name}"));
+    let outputs = RUNNABLE.with(|cell| -> Option<Vec<(Vec<usize>, Vec<f32>)>> {
+        let mut slot = cell.borrow_mut();
+        let need = match &*slot {
+            Some((w, h, _)) => *w != tw || *h != th,
+            None => true,
+        };
+        if need {
+            let built = (|| -> Option<Runnable> {
+                let mut m = tract::onnx().ok()?.load_buffer(YUNET_MODEL).ok()?;
+                m.set_input_fact(0, format!("1,3,{th},{tw},f32").as_str())
+                    .ok()?;
+                m.into_model().ok()?.into_runnable().ok()
+            })();
+            match built {
+                Some(r) => *slot = Some((tw, th, r)),
+                None => {
+                    FAILED.with(|f| f.set(true));
+                    return None;
                 }
             }
         }
-        devices.sort();
-        if loopback {
-            VirtualCamStatus {
-                available: true,
-                detail: format!(
-                    "v4l2loopback terdeteksi ({}). Output AdiLive ke virtual camera belum dihubungkan.",
-                    if devices.is_empty() {
-                        "belum ada /dev/video*".to_string()
-                    } else {
-                        devices.join(", ")
-                    }
-                ),
+        let (_, _, runnable) = slot.as_ref()?;
+        let tensor = Tensor::from_slice(&[1, 3, th, tw], &data).ok()?;
+        let outs = runnable.run(vec![tensor]).ok()?;
+        let mut result = Vec::new();
+        for o in outs.iter() {
+            let (shape, slice) = o.as_shape_and_slice::<f32>().ok()?;
+            result.push((shape.to_vec(), slice.to_vec()));
+        }
+        Some(result)
+    })?;
+    if outputs.len() != 12 {
+        return None;
+    }
+    #[derive(Clone)]
+    struct Det {
+        score: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        kps: [(f32, f32); 5],
+    }
+    let mut dets: Vec<Det> = Vec::new();
+    for (si, stride) in [8usize, 16, 32].iter().enumerate() {
+        let s = *stride as f32;
+        let fw = tw / stride;
+        let cls = &outputs[si].1;
+        let obj = &outputs[3 + si].1;
+        let bbox = &outputs[6 + si].1;
+        let kps = &outputs[9 + si].1;
+        // Validate tensor lengths once: unexpected model shape must
+        // return None, never panic the render thread.
+        if obj.len() < cls.len() || bbox.len() < cls.len() * 4 || kps.len() < cls.len() * 10 {
+            return None;
+        }
+        for idx in 0..cls.len() {
+            let score = (cls[idx].max(0.0) * obj[idx].max(0.0)).sqrt();
+            if score < 0.85 {
+                continue;
             }
-        } else {
-            VirtualCamStatus {
-                available: false,
-                detail: format!(
-                    "Belum tersedia: modul v4l2loopback tidak terdeteksi{}. Pasang v4l2loopback untuk virtual camera di Linux.",
-                    if devices.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (perangkat video ada: {})", devices.join(", "))
-                    }
-                ),
+            let gx = (idx % fw) as f32;
+            let gy = (idx / fw) as f32;
+            let cx = (bbox[idx * 4] + gx) * s;
+            let cy = (bbox[idx * 4 + 1] + gy) * s;
+            let w = bbox[idx * 4 + 2].exp() * s;
+            let h = bbox[idx * 4 + 3].exp() * s;
+            let mut pts = [(0f32, 0f32); 5];
+            for k in 0..5 {
+                pts[k] = (
+                    (kps[idx * 10 + k * 2] + gx) * s,
+                    (kps[idx * 10 + k * 2 + 1] + gy) * s,
+                );
             }
+            dets.push(Det {
+                score,
+                x: cx - w / 2.0,
+                y: cy - h / 2.0,
+                w,
+                h,
+                kps: pts,
+            });
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        VirtualCamStatus {
-            available: false,
-            detail: "Belum terhubung: AdiLive belum memasang driver virtual camera di OS ini."
-                .to_string(),
+    dets.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut kept: Vec<Det> = Vec::new();
+    for d in dets {
+        let suppressed = kept.iter().any(|k: &Det| {
+            let x1 = d.x.max(k.x);
+            let y1 = d.y.max(k.y);
+            let x2 = (d.x + d.w).min(k.x + k.w);
+            let y2 = (d.y + d.h).min(k.y + k.h);
+            let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+            let uni = d.w * d.h + k.w * k.h - inter;
+            uni > 0.0 && inter / uni >= 0.3
+        });
+        if !suppressed {
+            kept.push(d);
         }
     }
-}
-
-// ------------------------------------------------------------ impor OBS
-
-#[derive(Clone, Debug, Default)]
-pub struct ObsImportReport {
-    pub scenes: usize,
-    pub sources: usize,
-    pub skipped: usize,
-    pub collection_name: String,
-}
-
-fn obs_kind(id: &str) -> Option<SourceKind> {
-    let id = id.to_ascii_lowercase();
-    if id.contains("dshow") || id.contains("v4l2") || id.contains("av_capture") || id == "camera" {
-        Some(SourceKind::Camera)
-    } else if id.contains("game_capture") {
-        Some(SourceKind::GameCapture)
-    } else if id.contains("window_capture") {
-        Some(SourceKind::WindowCapture)
-    } else if id.contains("monitor_capture") || id.contains("display") || id.contains("xcomposite") {
-        Some(SourceKind::DisplayCapture)
-    } else if id.contains("browser") {
-        Some(SourceKind::Browser)
-    } else if id.contains("text") {
-        Some(SourceKind::Text)
-    } else if id.contains("image") || id.contains("slideshow") {
-        Some(SourceKind::Image)
-    } else if id.contains("color") {
-        Some(SourceKind::Color)
-    } else if id.contains("ffmpeg") || id.contains("media") {
-        Some(SourceKind::CaptureCard)
+    let d = kept.into_iter().next()?;
+    let map_x = |v: f32| ((v - pad_x as f32) / scale / sw).clamp(0.0, 1.0);
+    let map_y = |v: f32| ((v - pad_y as f32) / scale / sh).clamp(0.0, 1.0);
+    let x = map_x(d.x);
+    let y = map_y(d.y);
+    let w = (d.w / scale / sw).clamp(0.0, 1.0);
+    let h = (d.h / scale / sh).clamp(0.0, 1.0);
+    // YuNet kps: right eye, left eye, nose, right mouth, left mouth.
+    let landmarks = [
+        (map_x(d.kps[1].0), map_y(d.kps[1].1)),
+        (map_x(d.kps[0].0), map_y(d.kps[0].1)),
+        (map_x(d.kps[2].0), map_y(d.kps[2].1)),
+        (
+            (map_x(d.kps[3].0) + map_x(d.kps[4].0)) / 2.0,
+            (map_y(d.kps[3].1) + map_y(d.kps[4].1)) / 2.0,
+        ),
+    ];
+    let eye_y = if h > 0.0 {
+        (((landmarks[0].1 + landmarks[1].1) / 2.0 - y) / h).clamp(0.0, 1.0)
     } else {
-        None
-    }
+        0.38
+    };
+    Some(FaceBox {
+        x,
+        y,
+        w,
+        h,
+        eye_y,
+        landmarks,
+        confidence: d.score,
+    })
 }
 
-/// Impor scene collection OBS (JSON) ke state AdiLive. Scene hasil impor
-/// DITAMBAHKAN (profil lama tidak ditimpa). Transform OBS (pos/scale pada
-/// canvas 1920x1080) dipetakan kasar ke koordinat ternormalisasi.
-pub fn import_obs_collection(
-    json: &str,
-    state: &mut AppState,
-) -> Result<ObsImportReport, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("JSON OBS tidak valid: {e}"))?;
-    let sources_arr = v
-        .get("sources")
-        .and_then(|s| s.as_array())
-        .ok_or("file ini tidak punya daftar 'sources' khas scene collection OBS")?;
-    let mut report = ObsImportReport {
-        collection_name: v
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("(tanpa nama)")
-            .to_string(),
-        ..Default::default()
-    };
-    // Peta nama source OBS -> definisinya.
-    let mut defs: std::collections::HashMap<String, &serde_json::Value> =
-        std::collections::HashMap::new();
-    for s in sources_arr {
-        if let Some(name) = s.get("name").and_then(|n| n.as_str()) {
-            defs.insert(name.to_string(), s);
+pub fn detect_face_classical(frame: &Frame) -> Option<FaceBox> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w < 40 || h < 40 {
+        return None;
+    }
+    // downsample mask to at most 160 wide for speed
+    let step = (w / 160).max(1);
+    let mw = w / step;
+    let mh = h / step;
+    let mut mask = vec![false; mw * mh];
+    for my in 0..mh {
+        for mx in 0..mw {
+            let x = mx * step;
+            let y = my * step;
+            let i = (y * w + x) * 4;
+            mask[my * mw + mx] = is_skin(frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]);
         }
     }
-    let mut first_imported: Option<u64> = None;
-    for s in sources_arr {
-        let id = s.get("id").and_then(|i| i.as_str()).unwrap_or("");
-        if id != "scene" {
+    // largest connected component (BFS)
+    let mut seen = vec![false; mw * mh];
+    let mut best: Option<(usize, usize, usize, usize, usize)> = None; // count,x0,y0,x1,y1
+    for start in 0..mw * mh {
+        if !mask[start] || seen[start] {
             continue;
         }
-        let scene_name = s
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("Scene OBS")
-            .to_string();
-        let scene_id = state.alloc_id();
-        let mut scene = Scene {
-            id: scene_id,
-            name: format!("{scene_name} (OBS)"),
-            sources: Vec::new(),
+        let mut stack = vec![start];
+        seen[start] = true;
+        let (mut count, mut x0, mut y0, mut x1, mut y1) =
+            (0usize, usize::MAX, usize::MAX, 0usize, 0usize);
+        while let Some(p) = stack.pop() {
+            count += 1;
+            let (px, py) = (p % mw, p / mw);
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+            for (nx, ny) in [
+                (px.wrapping_sub(1), py),
+                (px + 1, py),
+                (px, py.wrapping_sub(1)),
+                (px, py + 1),
+            ] {
+                if nx < mw && ny < mh {
+                    let n = ny * mw + nx;
+                    if mask[n] && !seen[n] {
+                        seen[n] = true;
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        if best.map(|b| count > b.0).unwrap_or(true) {
+            best = Some((count, x0, y0, x1, y1));
+        }
+    }
+    let (count, x0, y0, x1, y1) = best?;
+    let bw = (x1 - x0 + 1) as f32;
+    let bh = (y1 - y0 + 1) as f32;
+    let fill = count as f32 / (bw * bh);
+    let aspect = bw / bh;
+    // face-like: decent fill, roughly oval aspect, not tiny/huge
+    if fill < 0.45 || !(0.45..=1.35).contains(&aspect) || bw < mw as f32 * 0.06 {
+        return None;
+    }
+    // eye band: darkest horizontal strip in upper-middle of the box
+    let mut eye_y = 0.38f32;
+    let mut darkest = f32::MAX;
+    for row in 0..20 {
+        let fy = 0.22 + row as f32 * 0.02;
+        let yy = ((y0 as f32 + fy * bh) as usize).min(mh - 1);
+        let mut sum = 0f32;
+        let mut n = 0usize;
+        for xx in x0..=x1 {
+            let x = (xx * step).min(w - 1);
+            let y = (yy * step).min(h - 1);
+            let i = (y * w + x) * 4;
+            sum +=
+                (frame.rgba[i] as f32 + frame.rgba[i + 1] as f32 + frame.rgba[i + 2] as f32) / 3.0;
+            n += 1;
+        }
+        let avg = sum / n.max(1) as f32;
+        if avg < darkest {
+            darkest = avg;
+            eye_y = fy;
+        }
+    }
+    let (nx, ny, nw, nh) = (
+        x0 as f32 / mw as f32,
+        y0 as f32 / mh as f32,
+        bw / mw as f32,
+        bh / mh as f32,
+    );
+    Some(FaceBox {
+        x: nx,
+        y: ny,
+        w: nw,
+        h: nh,
+        eye_y,
+        confidence: fill,
+        landmarks: [
+            (nx + nw * 0.32, ny + nh * eye_y),
+            (nx + nw * 0.68, ny + nh * eye_y),
+            (nx + nw * 0.50, ny + nh * (eye_y + 0.22)),
+            (nx + nw * 0.50, ny + nh * (eye_y + 0.42)),
+        ],
+    })
+}
+
+/// Exponential smoothing tracker so AR overlays follow the face
+/// without jitter and survive brief detection dropouts.
+#[derive(Default)]
+pub struct FaceTracker {
+    last: Option<FaceBox>,
+    missed: u32,
+}
+impl FaceTracker {
+    pub fn update(&mut self, found: Option<FaceBox>) -> Option<FaceBox> {
+        match (self.last, found) {
+            (Some(prev), Some(new)) => {
+                let a = 0.45f32; // new-frame weight
+                let mix = |p: f32, n: f32| p + (n - p) * a;
+                let mut landmarks = prev.landmarks;
+                for i in 0..4 {
+                    landmarks[i] = (
+                        mix(prev.landmarks[i].0, new.landmarks[i].0),
+                        mix(prev.landmarks[i].1, new.landmarks[i].1),
+                    );
+                }
+                let smoothed = FaceBox {
+                    x: mix(prev.x, new.x),
+                    y: mix(prev.y, new.y),
+                    w: mix(prev.w, new.w),
+                    h: mix(prev.h, new.h),
+                    eye_y: mix(prev.eye_y, new.eye_y),
+                    confidence: new.confidence,
+                    landmarks,
+                };
+                self.last = Some(smoothed);
+                self.missed = 0;
+                Some(smoothed)
+            }
+            (Some(prev), None) => {
+                self.missed += 1;
+                if self.missed <= 6 {
+                    Some(prev) // hold through brief dropout
+                } else {
+                    self.last = None;
+                    None
+                }
+            }
+            (None, found) => {
+                self.last = found;
+                self.missed = 0;
+                found
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum FaceArStyle {
+    #[default]
+    Off,
+    Glow,
+    Glasses,
+    Sticker,
+    Elongate,
+}
+impl FaceArStyle {
+    pub fn all() -> [FaceArStyle; 5] {
+        [
+            FaceArStyle::Off,
+            FaceArStyle::Glow,
+            FaceArStyle::Glasses,
+            FaceArStyle::Sticker,
+            FaceArStyle::Elongate,
+        ]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FaceArStyle::Off => "Off",
+            FaceArStyle::Glow => "Lighting Glow",
+            FaceArStyle::Glasses => "Glasses",
+            FaceArStyle::Sticker => "Sticker",
+            FaceArStyle::Elongate => "Elongate (Muka Lonjong)",
+        }
+    }
+}
+
+/// Apply Face AR onto a source frame in place. Returns the face found.
+pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
+    if style == FaceArStyle::Off {
+        return None;
+    }
+    thread_local! {
+        static TRACKER: std::cell::RefCell<FaceTracker> =
+            std::cell::RefCell::new(FaceTracker::default());
+    }
+    let face = TRACKER.with(|t| t.borrow_mut().update(detect_face(frame)))?;
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let (fx, fy, fw, fh) = (face.x * w, face.y * h, face.w * w, face.h * h);
+    match style {
+        FaceArStyle::Off => {}
+        FaceArStyle::Glow => {
+            // radial warm glow centered on the face
+            let (cx, cy) = (fx + fw / 2.0, fy + fh / 2.0);
+            let radius = fw.max(fh) * 0.9;
+            for y in 0..frame.height {
+                for x in 0..frame.width {
+                    let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                    if d < radius {
+                        let t = (1.0 - d / radius) * 0.35;
+                        let i = ((y * frame.width + x) * 4) as usize;
+                        frame.rgba[i] =
+                            (frame.rgba[i] as f32 + (255.0 - frame.rgba[i] as f32) * t) as u8;
+                        frame.rgba[i + 1] = (frame.rgba[i + 1] as f32
+                            + (220.0 - frame.rgba[i + 1] as f32) * t)
+                            as u8;
+                        frame.rgba[i + 2] = (frame.rgba[i + 2] as f32
+                            + (180.0 - frame.rgba[i + 2] as f32) * t * 0.6)
+                            as u8;
+                    }
+                }
+            }
+        }
+        FaceArStyle::Glasses => {
+            let eye_y = face.landmarks[0].1 * h;
+            let lens_w = fw * 0.34;
+            let lens_h = fh * 0.20;
+            let thick = (fw * 0.03).max(2.0);
+            for side in 0..2 {
+                let lx = fx + fw * 0.10 + side as f32 * fw * 0.46;
+                draw_rect_outline(
+                    frame,
+                    lx,
+                    eye_y - lens_h / 2.0,
+                    lens_w,
+                    lens_h,
+                    thick,
+                    [20, 20, 24, 255],
+                );
+            }
+            // bridge
+            draw_rect_outline(
+                frame,
+                fx + fw * 0.44,
+                eye_y - thick / 2.0,
+                fw * 0.12,
+                thick,
+                thick,
+                [20, 20, 24, 255],
+            );
+        }
+        FaceArStyle::Sticker => {
+            // star sticker above the forehead, drawn procedurally
+            let (cx, cy) = (fx + fw / 2.0, fy - fh * 0.05);
+            let r = fw * 0.16;
+            for y in 0..frame.height {
+                for x in 0..frame.width {
+                    let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let ang = dy.atan2(dx);
+                    let star_r = r * (0.62 + 0.38 * (5.0 * ang).cos().abs());
+                    if d < star_r {
+                        let i = ((y * frame.width + x) * 4) as usize;
+                        frame.rgba[i] = 250;
+                        frame.rgba[i + 1] = 204;
+                        frame.rgba[i + 2] = 21;
+                        frame.rgba[i + 3] = 255;
+                    }
+                }
+            }
+        }
+        FaceArStyle::Elongate => {
+            // vertical warp inside the face box: sample stretched
+            let orig = frame.rgba.clone();
+            let x0 = fx.max(0.0) as u32;
+            let x1 = ((fx + fw) as u32).min(frame.width);
+            let y0 = fy.max(0.0) as u32;
+            let y1 = ((fy + fh) as u32).min(frame.height);
+            for y in y0..y1 {
+                let t = (y as f32 - fy) / fh.max(1.0);
+                let src_t = (t / 1.18).clamp(0.0, 1.0);
+                let sy = ((fy + src_t * fh) as u32).min(frame.height - 1);
+                for x in x0..x1 {
+                    let di = ((y * frame.width + x) * 4) as usize;
+                    let si = ((sy * frame.width + x) * 4) as usize;
+                    frame.rgba[di..di + 4].copy_from_slice(&orig[si..si + 4]);
+                }
+            }
+        }
+    }
+    Some(face)
+}
+
+fn draw_rect_outline(f: &mut Frame, x: f32, y: f32, w: f32, h: f32, thick: f32, c: [u8; 4]) {
+    for yy in 0..f.height {
+        for xx in 0..f.width {
+            let (px, py) = (xx as f32, yy as f32);
+            let inside = px >= x && px < x + w && py >= y && py < y + h;
+            let inner =
+                px >= x + thick && px < x + w - thick && py >= y + thick && py < y + h - thick;
+            if inside && !inner {
+                let i = ((yy * f.width + xx) * 4) as usize;
+                f.rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    }
+}
+
+// ================= Pro-audio DSP + ducking =================
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
+pub struct ProAudio {
+    pub enabled: bool,
+    pub gain_db: f32, // -30..+30
+    pub gate_threshold_db: f32,
+    pub gate_attack_ms: f32,
+    pub gate_hold_ms: f32,
+    pub gate_release_ms: f32,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_makeup_db: f32,
+    pub limiter_ceiling_db: f32,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub ducking_enabled: bool,
+    pub ducking_amount_db: f32, // how much desktop ducks under mic
+    pub ducking_threshold_db: f32,
+    /// broadcast loudness: auto makeup gain toward target RMS
+    #[serde(default)]
+    pub auto_makeup_enabled: bool,
+    #[serde(default = "default_target_rms_db")]
+    pub target_rms_db: f32,
+}
+pub fn default_target_rms_db() -> f32 {
+    -14.0
+}
+impl Default for ProAudio {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gain_db: 0.0,
+            gate_threshold_db: -45.0,
+            gate_attack_ms: 2.0,
+            gate_hold_ms: 120.0,
+            gate_release_ms: 180.0,
+            comp_threshold_db: -18.0,
+            comp_ratio: 3.0,
+            comp_attack_ms: 10.0,
+            comp_release_ms: 160.0,
+            comp_makeup_db: 3.0,
+            limiter_ceiling_db: -1.5,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            ducking_enabled: false,
+            ducking_amount_db: -12.0,
+            ducking_threshold_db: -35.0,
+            auto_makeup_enabled: false,
+            target_rms_db: -14.0,
+        }
+    }
+}
+
+pub fn db_to_lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+pub fn lin_to_db(lin: f32) -> f32 {
+    20.0 * lin.max(1e-9).log10()
+}
+
+#[derive(Default)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: [f32; 2],
+    x2: [f32; 2],
+    y1: [f32; 2],
+    y2: [f32; 2],
+}
+impl Biquad {
+    fn peaking(freq: f32, q: f32, gain_db: f32, sr: f32) -> Self {
+        let a = db_to_lin(gain_db / 2.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sr;
+        let alpha = w0.sin() / (2.0 * q);
+        let (b0, b1, b2) = (1.0 + alpha * a, -2.0 * w0.cos(), 1.0 - alpha * a);
+        let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * w0.cos(), 1.0 - alpha / a);
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            ..Default::default()
+        }
+    }
+    fn shelf(freq: f32, gain_db: f32, sr: f32, low: bool) -> Self {
+        let a = db_to_lin(gain_db / 2.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sr;
+        let alpha = w0.sin() / 2.0 * (2.0f32).sqrt();
+        let (cw, sq) = (w0.cos(), 2.0 * a.sqrt() * alpha);
+        let (b0, b1, b2, a0, a1, a2) = if low {
+            (
+                a * ((a + 1.0) - (a - 1.0) * cw + sq),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cw),
+                a * ((a + 1.0) - (a - 1.0) * cw - sq),
+                (a + 1.0) + (a - 1.0) * cw + sq,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cw),
+                (a + 1.0) + (a - 1.0) * cw - sq,
+            )
+        } else {
+            (
+                a * ((a + 1.0) + (a - 1.0) * cw + sq),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cw),
+                a * ((a + 1.0) + (a - 1.0) * cw - sq),
+                (a + 1.0) - (a - 1.0) * cw + sq,
+                2.0 * ((a - 1.0) - (a + 1.0) * cw),
+                (a + 1.0) - (a - 1.0) * cw - sq,
+            )
         };
-        let items = s
-            .pointer("/settings/items")
-            .and_then(|i| i.as_array())
-            .cloned()
-            .unwrap_or_default();
-        // OBS menyimpan item dari bawah ke atas; AdiLive menggambar urut
-        // daftar, jadi urutan dipertahankan apa adanya.
-        for item in &items {
-            let item_name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let Some(def) = defs.get(item_name) else {
-                report.skipped += 1;
-                continue;
-            };
-            let def_id = def
-                .get("versioned_id")
-                .or_else(|| def.get("id"))
-                .and_then(|i| i.as_str())
-                .unwrap_or("");
-            let Some(kind) = obs_kind(def_id) else {
-                report.skipped += 1;
-                continue;
-            };
-            let src_id = state.alloc_id();
-            let mut src = Source::new(kind, src_id, scene.sources.len());
-            src.name = item_name.to_string();
-            src.visible = item.get("visible").and_then(|b| b.as_bool()).unwrap_or(true);
-            src.locked = item.get("locked").and_then(|b| b.as_bool()).unwrap_or(false);
-            if let Some(pos) = item.get("pos") {
-                if let Some(x) = pos.get("x").and_then(|n| n.as_f64()) {
-                    src.x = (x as f32 / 1920.0).clamp(0.0, 0.98);
-                }
-                if let Some(y) = pos.get("y").and_then(|n| n.as_f64()) {
-                    src.y = (y as f32 / 1080.0).clamp(0.0, 0.98);
-                }
-            }
-            if let Some(scale) = item.get("scale") {
-                if let Some(sx) = scale.get("x").and_then(|n| n.as_f64()) {
-                    src.w = (0.35 * sx as f32).clamp(0.05, 1.0);
-                }
-                if let Some(sy) = scale.get("y").and_then(|n| n.as_f64()) {
-                    src.h = (0.35 * sy as f32).clamp(0.05, 1.0);
-                }
-            }
-            if let Some(settings) = def.get("settings") {
-                if let Some(t) = settings.get("text").and_then(|t| t.as_str()) {
-                    src.text = t.to_string();
-                }
-                if let Some(u) = settings.get("url").and_then(|u| u.as_str()) {
-                    src.url = u.to_string();
-                }
-                if let Some(f) = settings
-                    .get("file")
-                    .or_else(|| settings.get("local_file"))
-                    .and_then(|f| f.as_str())
-                {
-                    src.path = f.to_string();
-                }
-            }
-            scene.sources.push(src);
-            report.sources += 1;
-        }
-        state.scenes.push(scene);
-        report.scenes += 1;
-        if first_imported.is_none() {
-            first_imported = Some(scene_id);
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            ..Default::default()
         }
     }
-    if report.scenes == 0 {
-        return Err("tidak ada scene yang bisa diimpor dari file OBS ini".to_string());
+    fn process(&mut self, x: f32, ch: usize) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1[ch] + self.b2 * self.x2[ch]
+            - self.a1 * self.y1[ch]
+            - self.a2 * self.y2[ch];
+        self.x2[ch] = self.x1[ch];
+        self.x1[ch] = x;
+        self.y2[ch] = self.y1[ch];
+        self.y1[ch] = y;
+        y
     }
-    if let Some(id) = first_imported {
-        state.preview_scene_id = id;
-    }
-    state.ensure_valid();
-    Ok(report)
 }
 
-// ---------------------------------------------------------------- hotkey
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hotkey {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    pub key: egui::Key,
+/// Stateful pro-audio chain for one stereo bus + sidechain ducking of
+/// the desktop bus under the mic bus. Own DSP from textbook formulas.
+pub struct ProChain {
+    pub cfg: ProAudio,
+    gate_env: f32,
+    gate_hold_left: usize,
+    comp_env: f32,
+    pub gain_reduction_db: f32,
+    duck_gain: f32,
+    eq_low: Biquad,
+    eq_mid: Biquad,
+    eq_high: Biquad,
+    eq_cfg: (f32, f32, f32),
+    makeup_gain: f32,
+}
+impl ProChain {
+    pub fn new(cfg: ProAudio) -> Self {
+        Self {
+            cfg,
+            gate_env: 0.0,
+            gate_hold_left: 0,
+            comp_env: 0.0,
+            gain_reduction_db: 0.0,
+            duck_gain: 1.0,
+            eq_low: Biquad::shelf(120.0, cfg.eq_low_db, 48000.0, true),
+            eq_mid: Biquad::peaking(1000.0, 0.9, cfg.eq_mid_db, 48000.0),
+            eq_high: Biquad::shelf(6000.0, cfg.eq_high_db, 48000.0, false),
+            eq_cfg: (cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db),
+            makeup_gain: 1.0,
+        }
+    }
+    fn refresh_eq(&mut self) {
+        let now = (self.cfg.eq_low_db, self.cfg.eq_mid_db, self.cfg.eq_high_db);
+        if now != self.eq_cfg {
+            self.eq_low = Biquad::shelf(120.0, now.0, 48000.0, true);
+            self.eq_mid = Biquad::peaking(1000.0, 0.9, now.1, 48000.0);
+            self.eq_high = Biquad::shelf(6000.0, now.2, 48000.0, false);
+            self.eq_cfg = now;
+        }
+    }
+    /// Process mic bus in place: gain -> gate -> EQ -> compressor ->
+    /// limiter. Returns mic peak (for ducking sidechain).
+    pub fn process_mic(&mut self, pcm: &mut [f32]) -> f32 {
+        if !self.cfg.enabled {
+            return pcm.iter().fold(0f32, |a, s| a.max(s.abs()));
+        }
+        self.refresh_eq();
+        let cfg = self.cfg;
+        let gain = db_to_lin(cfg.gain_db.clamp(-30.0, 30.0));
+        let gate_thr = db_to_lin(cfg.gate_threshold_db);
+        let comp_thr = db_to_lin(cfg.comp_threshold_db);
+        let makeup = db_to_lin(cfg.comp_makeup_db);
+        let ceiling = db_to_lin(cfg.limiter_ceiling_db.min(0.0));
+        let atk = 1.0 - (-1.0 / (cfg.comp_attack_ms.max(0.1) * 48.0)).exp();
+        let rel = 1.0 - (-1.0 / (cfg.comp_release_ms.max(1.0) * 48.0)).exp();
+        let gate_rel = 1.0 - (-1.0 / (cfg.gate_release_ms.max(1.0) * 48.0)).exp();
+        let mut peak = 0f32;
+        let mut gr = 0f32;
+        for frame in pcm.chunks_exact_mut(2) {
+            let level = frame[0].abs().max(frame[1].abs()) * gain;
+            // gate envelope with hold
+            if level > gate_thr {
+                self.gate_env = 1.0;
+                self.gate_hold_left = (cfg.gate_hold_ms * 48.0) as usize;
+            } else if self.gate_hold_left > 0 {
+                self.gate_hold_left -= 1;
+            } else {
+                self.gate_env += (0.0 - self.gate_env) * gate_rel;
+            }
+            // compressor envelope
+            let coeff = if level > self.comp_env { atk } else { rel };
+            self.comp_env += (level - self.comp_env) * coeff;
+            let comp_gain = if self.comp_env > comp_thr && cfg.comp_ratio > 1.0 {
+                let over_db = lin_to_db(self.comp_env / comp_thr);
+                let reduced = over_db * (1.0 - 1.0 / cfg.comp_ratio);
+                gr = gr.max(reduced);
+                db_to_lin(-reduced) * makeup
+            } else {
+                makeup
+            };
+            for (ch, s) in frame.iter_mut().enumerate() {
+                let mut v = *s * gain * self.gate_env;
+                v = self.eq_low.process(v, ch);
+                v = self.eq_mid.process(v, ch);
+                v = self.eq_high.process(v, ch);
+                v *= comp_gain;
+                // soft limiter to ceiling
+                if v.abs() > ceiling {
+                    v = ceiling * (v / ceiling).tanh();
+                }
+                *s = v.clamp(-1.0, 1.0);
+                peak = peak.max(s.abs());
+            }
+        }
+        if cfg.auto_makeup_enabled {
+            // Smooth auto makeup toward target RMS (broadcast loudness),
+            // clamped to +18 dB headroom and never above the limiter.
+            let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+            if rms > 1e-5 {
+                let want = db_to_lin(cfg.target_rms_db) / rms;
+                let want = want.clamp(0.25, db_to_lin(18.0));
+                self.makeup_gain += (want - self.makeup_gain) * 0.05;
+            }
+            let g = self.makeup_gain;
+            let ceiling = db_to_lin(cfg.limiter_ceiling_db.min(0.0));
+            peak = 0.0;
+            for s in pcm.iter_mut() {
+                *s = (*s * g).clamp(-ceiling, ceiling);
+                peak = peak.max(s.abs());
+            }
+        }
+        self.gain_reduction_db = gr;
+        peak
+    }
+    /// Duck desktop bus when mic sidechain peak exceeds threshold.
+    pub fn duck_desktop(&mut self, desktop: &mut [f32], mic_peak: f32) {
+        if !self.cfg.ducking_enabled {
+            self.duck_gain = 1.0;
+            return;
+        }
+        let target = if lin_to_db(mic_peak) > self.cfg.ducking_threshold_db {
+            db_to_lin(self.cfg.ducking_amount_db.min(0.0))
+        } else {
+            1.0
+        };
+        // smooth ~80 ms
+        let coeff = 1.0f32 - (-1.0f32 / (80.0 * 48.0)).exp();
+        for frame in desktop.chunks_exact_mut(2) {
+            self.duck_gain += (target - self.duck_gain) * coeff;
+            frame[0] *= self.duck_gain;
+            frame[1] *= self.duck_gain;
+        }
+    }
+    pub fn duck_gain_db(&self) -> f32 {
+        lin_to_db(self.duck_gain)
+    }
 }
 
-/// Parse "Ctrl+Shift+L" / "F9" / "Alt+R". None bila tidak dikenal.
-pub fn parse_hotkey(s: &str) -> Option<Hotkey> {
-    let mut hk = Hotkey {
-        ctrl: false,
-        shift: false,
-        alt: false,
-        key: egui::Key::L,
+// ================= ReaStream DAW receiver (UDP, native) =================
+// Native receiver for the publicly documented ReaStream wire format
+// (spec attributed to 1014.org / Justin Frankel, Cockos; clean-license
+// references checked: tluijken/scythe MIT-OR-Apache-2.0,
+// niusounds/dart_reastream MIT -- see THIRD_PARTY_NOTICES.md). This is
+// an own implementation from the format facts; no Cockos binary/code
+// is bundled or copied. "ReaStream" is used nominatively.
+//
+// Wire format (little-endian, UDP 58710):
+//   audio: magic "MRSR", u32 size, identifier 32 bytes NUL-padded
+//          (default "default", max 31 chars), u8 channels,
+//          u32 sample rate, u16 sblocklen (samples per channel in
+//          this packet, max 1200), then f32 planar samples
+//          (all of channel 0, then channel 1, ...). Header = 47 B.
+//   MIDI:  magic "mRSR", u32 size, identifier 32 bytes, then raw
+//          MIDI event bytes. AdiLive counts/displays received
+//          MIDI packets; it does not synthesize them into the mix.
+// There is no sequence number/timestamp/FEC in the format, so loss
+// or reordering on the LAN is audible as-is; a small jitter buffer
+// smooths burst arrival before samples enter the 48 kHz mixer.
+
+pub const REASTREAM_PORT: u16 = 58710;
+pub const REASTREAM_HEADER_LEN: usize = 47;
+pub const REASTREAM_MAX_BLOCK: usize = 1200;
+pub const REASTREAM_DEFAULT_IDENTIFIER: &str = "default";
+
+/// Normalize a user identifier: empty means the DAW default
+/// ("default"); truncated to 31 chars so it always fits the
+/// 32-byte NUL-padded wire field.
+pub fn normalize_reastream_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return REASTREAM_DEFAULT_IDENTIFIER.into();
+    }
+    trimmed.chars().take(31).collect()
+}
+
+fn reastream_identifier_field(data: &[u8]) -> String {
+    // bytes 8..40, NUL-padded
+    let field = &data[8..40];
+    let end = field.iter().position(|b| *b == 0).unwrap_or(32);
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReaStreamAudioPacket {
+    pub identifier: String,
+    pub channels: u8,
+    pub sample_rate: u32,
+    /// samples per channel carried by this packet (sblocklen)
+    pub block_len: usize,
+    /// interleaved stereo f32 at `sample_rate` (first two channels;
+    /// mono duplicated). Extra channels are dropped for the stereo
+    /// mixer, which is stated in the UI.
+    pub stereo: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReaStreamDatagram {
+    Audio(ReaStreamAudioPacket),
+    Midi {
+        identifier: String,
+        payload: Vec<u8>,
+    },
+    /// Identifier did not match ours: another DAW stream on the LAN.
+    IgnoredIdentifier(String),
+    Invalid(String),
+}
+
+/// Parse one UDP datagram. `want_identifier` is matched exactly
+/// (after normalization); mismatches are ignored, never mixed.
+pub fn parse_reastream_datagram(data: &[u8], want_identifier: &str) -> ReaStreamDatagram {
+    let want = normalize_reastream_identifier(want_identifier);
+    if data.len() < 40 {
+        return ReaStreamDatagram::Invalid(format!("datagram too short ({} bytes)", data.len()));
+    }
+    let magic = &data[0..4];
+    if magic != b"MRSR" && magic != b"mRSR" {
+        return ReaStreamDatagram::Invalid("not a ReaStream packet (bad magic)".into());
+    }
+    // u32 size: senders variously report total datagram size or the
+    // size after the size field; accept either, reject nonsense.
+    let declared = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    if declared > 65536 {
+        return ReaStreamDatagram::Invalid(format!("declared size {declared} implausible"));
+    }
+    let identifier = reastream_identifier_field(data);
+    if identifier != want {
+        return ReaStreamDatagram::IgnoredIdentifier(identifier);
+    }
+    if magic == b"mRSR" {
+        return ReaStreamDatagram::Midi {
+            identifier,
+            payload: data[40..].to_vec(),
+        };
+    }
+    if data.len() < REASTREAM_HEADER_LEN {
+        return ReaStreamDatagram::Invalid("audio header truncated".into());
+    }
+    let channels = data[40];
+    let sample_rate = u32::from_le_bytes(data[41..45].try_into().unwrap());
+    let block_len = u16::from_le_bytes(data[45..47].try_into().unwrap()) as usize;
+    if channels == 0 || channels > 32 {
+        return ReaStreamDatagram::Invalid(format!("channel count {channels} implausible"));
+    }
+    if !(8000..=192000).contains(&sample_rate) {
+        return ReaStreamDatagram::Invalid(format!("sample rate {sample_rate} implausible"));
+    }
+    if block_len == 0 || block_len > REASTREAM_MAX_BLOCK {
+        return ReaStreamDatagram::Invalid(format!(
+            "sblocklen {block_len} outside 1..={REASTREAM_MAX_BLOCK}"
+        ));
+    }
+    let need = REASTREAM_HEADER_LEN + channels as usize * block_len * 4;
+    if data.len() < need {
+        return ReaStreamDatagram::Invalid(format!(
+            "payload truncated: {} bytes, need {need}",
+            data.len()
+        ));
+    }
+    // planar f32 -> interleaved stereo (ch0, ch1 or ch0 duplicated)
+    let sample = |ch: usize, i: usize| -> f32 {
+        let off = REASTREAM_HEADER_LEN + (ch * block_len + i) * 4;
+        let v = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        if v.is_finite() {
+            v.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        }
     };
-    let mut found_key = false;
-    for part in s.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        match p.as_str() {
-            "ctrl" | "control" => hk.ctrl = true,
-            "shift" => hk.shift = true,
-            "alt" => hk.alt = true,
-            "cmd" | "command" | "meta" | "super" => hk.ctrl = true,
-            "" => return None,
-            other => {
-                hk.key = key_from_name(other)?;
-                found_key = true;
-            }
+    let mut stereo = Vec::with_capacity(block_len * 2);
+    for i in 0..block_len {
+        let l = sample(0, i);
+        let r = if channels > 1 { sample(1, i) } else { l };
+        stereo.push(l);
+        stereo.push(r);
+    }
+    ReaStreamDatagram::Audio(ReaStreamAudioPacket {
+        identifier,
+        channels,
+        sample_rate,
+        block_len,
+        stereo,
+    })
+}
+
+/// Build an MRSR audio datagram (own sender for tests/diagnostics;
+/// planar layout, exactly as a DAW would emit it).
+pub fn build_reastream_audio_datagram(
+    identifier: &str,
+    channels: u8,
+    sample_rate: u32,
+    planar: &[Vec<f32>],
+) -> Vec<u8> {
+    let block_len = planar.first().map(|c| c.len()).unwrap_or(0);
+    let total = REASTREAM_HEADER_LEN + channels as usize * block_len * 4;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"MRSR");
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    let id = normalize_reastream_identifier(identifier);
+    let mut field = [0u8; 32];
+    field[..id.len().min(31)].copy_from_slice(&id.as_bytes()[..id.len().min(31)]);
+    out.extend_from_slice(&field);
+    out.push(channels);
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(block_len as u16).to_le_bytes());
+    for ch in 0..channels as usize {
+        for i in 0..block_len {
+            let v = planar
+                .get(ch)
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    if found_key {
-        Some(hk)
-    } else {
-        None
+    out
+}
+
+/// Small jitter buffer between bursty UDP arrival and the mixer:
+/// holds 48 kHz stereo, primes at ~40 ms, caps at 500 ms (dropping
+/// oldest) so a stalled DAW cannot build up seconds of latency.
+pub struct ReaStreamJitter {
+    queue: VecDeque<f32>,
+    primed: bool,
+}
+impl Default for ReaStreamJitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ReaStreamJitter {
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            primed: false,
+        }
+    }
+    pub fn push_stereo_48k(&mut self, stereo: &[f32]) {
+        self.queue.extend(stereo.iter().copied());
+        let cap = 48000usize; // 500 ms stereo
+        while self.queue.len() > cap {
+            self.queue.pop_front();
+        }
+        if self.queue.len() >= 1920 * 2 {
+            self.primed = true; // >= 40 ms buffered
+        }
+    }
+    pub fn buffered_frames(&self) -> usize {
+        self.queue.len() / 2
+    }
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+    /// Drain up to `frames` stereo frames once primed; before priming
+    /// (or on underrun) returns what is available / empty so the
+    /// mixer pads silence instead of repeating stale audio.
+    pub fn drain_frames(&mut self, frames: usize) -> Vec<f32> {
+        if !self.primed {
+            return Vec::new();
+        }
+        let take = self.buffered_frames().min(frames);
+        let out: Vec<f32> = self.queue.drain(..take * 2).collect();
+        if self.queue.is_empty() {
+            self.primed = false; // re-prime after a gap
+        }
+        out
     }
 }
 
-fn key_from_name(name: &str) -> Option<egui::Key> {
-    use egui::Key::*;
-    Some(match name {
-        "a" => A, "b" => B, "c" => C, "d" => D, "e" => E, "f" => F, "g" => G,
-        "h" => H, "i" => I, "j" => J, "k" => K, "l" => L, "m" => M, "n" => N,
-        "o" => O, "p" => P, "q" => Q, "r" => R, "s" => S, "t" => T, "u" => U,
-        "v" => V, "w" => W, "x" => X, "y" => Y, "z" => Z,
-        "0" => Num0, "1" => Num1, "2" => Num2, "3" => Num3, "4" => Num4,
-        "5" => Num5, "6" => Num6, "7" => Num7, "8" => Num8, "9" => Num9,
-        "f1" => F1, "f2" => F2, "f3" => F3, "f4" => F4, "f5" => F5, "f6" => F6,
-        "f7" => F7, "f8" => F8, "f9" => F9, "f10" => F10, "f11" => F11, "f12" => F12,
-        "space" => Space,
-        "enter" => Enter,
-        "esc" | "escape" => Escape,
+#[derive(Clone, Debug, Default)]
+pub struct ReaStreamStats {
+    pub audio_packets: u64,
+    pub midi_packets: u64,
+    pub ignored_packets: u64,
+    pub invalid_packets: u64,
+    pub last_channels: u8,
+    pub last_sample_rate: u32,
+    pub last_midi_bytes: usize,
+}
+
+/// Feed one datagram through parse + resample + jitter. This is the
+/// exact path the UDP thread uses; factored out so it is testable
+/// in-process (sandboxed CI may forbid UDP send).
+pub fn handle_reastream_datagram(
+    data: &[u8],
+    identifier: &str,
+    jitter: &mut ReaStreamJitter,
+    stats: &mut ReaStreamStats,
+) {
+    match parse_reastream_datagram(data, identifier) {
+        ReaStreamDatagram::Audio(pkt) => {
+            stats.audio_packets += 1;
+            stats.last_channels = pkt.channels;
+            stats.last_sample_rate = pkt.sample_rate;
+            let stereo48 = crate::audio::resample_stereo(
+                &pkt.stereo,
+                pkt.sample_rate,
+                crate::audio::SAMPLE_RATE,
+            );
+            jitter.push_stereo_48k(&stereo48);
+        }
+        ReaStreamDatagram::Midi { payload, .. } => {
+            stats.midi_packets += 1;
+            stats.last_midi_bytes = payload.len();
+        }
+        ReaStreamDatagram::IgnoredIdentifier(_) => stats.ignored_packets += 1,
+        ReaStreamDatagram::Invalid(_) => stats.invalid_packets += 1,
+    }
+}
+
+pub struct ReaStreamReceiver {
+    stop: Arc<AtomicBool>,
+    pub stats: Arc<Mutex<ReaStreamStats>>,
+    pub port: u16,
+    pub identifier: String,
+}
+impl ReaStreamReceiver {
+    pub fn start(
+        port: u16,
+        identifier: String,
+        audio: crate::audio::SharedAudio,
+    ) -> Result<Self, String> {
+        let identifier = normalize_reastream_identifier(&identifier);
+        let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
+            format!(
+                "ReaStream: could not bind UDP {port}: {e}. Another receiver (REAPER / ReaStream plug-in) may already use port {port}, or Windows Firewall is blocking AdiLive - allow AdiLive for UDP {port}, close the other receiver, then re-enable."
+            )
+        })?;
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_millis(5)))
+            .ok();
+        let port = socket.local_addr().map(|a| a.port()).unwrap_or(port);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(ReaStreamStats::default()));
+        {
+            let stop = stop.clone();
+            let stats = stats.clone();
+            let identifier = identifier.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                let mut jitter = ReaStreamJitter::new();
+                let mut local_stats = ReaStreamStats::default();
+                let mut last_drain = std::time::Instant::now();
+                while !stop.load(Ordering::SeqCst) {
+                    match socket.recv(&mut buf) {
+                        Ok(n) => {
+                            handle_reastream_datagram(
+                                &buf[..n],
+                                &identifier,
+                                &mut jitter,
+                                &mut local_stats,
+                            );
+                            *stats.lock().unwrap() = local_stats.clone();
+                        }
+                        Err(_) => {} // timeout: fall through to pacing
+                    }
+                    // Pace jitter -> mixer at real time (10 ms ticks).
+                    let elapsed = last_drain.elapsed();
+                    if elapsed >= std::time::Duration::from_millis(10) {
+                        last_drain = std::time::Instant::now();
+                        let frames =
+                            (elapsed.as_secs_f64() * crate::audio::SAMPLE_RATE as f64) as usize;
+                        let out = jitter.drain_frames(frames.min(4800));
+                        if !out.is_empty() {
+                            crate::audio::push_reastream_audio(&audio, &out);
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            stop,
+            stats,
+            port,
+            identifier,
+        })
+    }
+    pub fn packets(&self) -> u64 {
+        self.stats.lock().unwrap().audio_packets
+    }
+    pub fn status_line(&self) -> String {
+        let st = self.stats.lock().unwrap();
+        if st.audio_packets == 0 && st.midi_packets == 0 {
+            format!(
+                "Listening on UDP {} for identifier '{}' - set the same identifier in your DAW (Send, not Receive). Ignored {} packet(s) with another identifier.",
+                self.port, self.identifier, st.ignored_packets
+            )
+        } else {
+            format!(
+                "Receiving '{}' on UDP {}: {} audio packet(s) ({} ch, {} Hz -> 48 kHz mix), {} MIDI packet(s) counted (not synthesized), {} ignored (other identifier).",
+                self.identifier,
+                self.port,
+                st.audio_packets,
+                st.last_channels,
+                st.last_sample_rate,
+                st.midi_packets,
+                st.ignored_packets
+            )
+        }
+    }
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+// ================= Replay buffer =================
+
+#[derive(Clone)]
+pub struct ReplaySample {
+    pub video_avcc: Vec<u8>,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    pub keyframe: bool,
+    pub audio_aac: Vec<Vec<u8>>,
+    pub pts_ms: u64,
+}
+
+/// Circular buffer of encoded samples; save last N seconds as MP4.
+pub struct ReplayBuffer {
+    pub capacity_secs: u32,
+    samples: VecDeque<ReplaySample>,
+}
+impl ReplayBuffer {
+    pub fn new(capacity_secs: u32) -> Self {
+        Self {
+            capacity_secs: capacity_secs.clamp(5, 300),
+            samples: VecDeque::new(),
+        }
+    }
+    pub fn push(&mut self, sample: ReplaySample) {
+        let newest = sample.pts_ms;
+        self.samples.push_back(sample);
+        let cutoff = newest.saturating_sub(self.capacity_secs as u64 * 1000);
+        // keep from the last keyframe at/before cutoff for decodability
+        while self.samples.len() > 2 {
+            let front_pts = self.samples[0].pts_ms;
+            let next_key = self.samples[1].keyframe;
+            if front_pts < cutoff && next_key {
+                self.samples.pop_front();
+            } else if front_pts + 2000 < cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+    pub fn push_audio(&mut self, aac: Vec<u8>, pts_ms: u64) {
+        if aac.is_empty() {
+            return;
+        }
+        // attach to latest sample if close, else standalone entry
+        if let Some(last) = self.samples.back_mut() {
+            if pts_ms.abs_diff(last.pts_ms) < 100 {
+                last.audio_aac.push(aac);
+                return;
+            }
+        }
+        self.samples.push_back(ReplaySample {
+            video_avcc: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
+            keyframe: false,
+            audio_aac: vec![aac],
+            pts_ms,
+        });
+    }
+
+    pub fn buffered_secs(&self) -> f32 {
+        match (self.samples.front(), self.samples.back()) {
+            (Some(a), Some(b)) => (b.pts_ms.saturating_sub(a.pts_ms)) as f32 / 1000.0,
+            _ => 0.0,
+        }
+    }
+    pub fn save_last(
+        &self,
+        secs: u32,
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        asc: &[u8],
+    ) -> Result<u64, String> {
+        let last = self
+            .samples
+            .back()
+            .ok_or("Replay buffer is empty (start streaming/recording first)")?;
+        let cutoff = last.pts_ms.saturating_sub(secs as u64 * 1000);
+        let start_idx = self
+            .samples
+            .iter()
+            .position(|s| s.pts_ms >= cutoff && s.keyframe)
+            .or_else(|| self.samples.iter().position(|s| s.keyframe))
+            .ok_or("No keyframe in replay buffer yet")?;
+        let first = &self.samples[start_idx];
+        let spool = path.with_extension("mp4.spool");
+        let mut muxer = crate::mp4::Mp4Muxer::new(
+            spool,
+            width,
+            height,
+            fps,
+            first.sps.clone(),
+            first.pps.clone(),
+            asc.to_vec(),
+            48000,
+            2,
+        )
+        .map_err(|e| e.to_string())?;
+        let base = first.pts_ms;
+        let mut audio_pts = 0u64;
+        for s in self.samples.iter().skip(start_idx) {
+            muxer
+                .add_video(&crate::mp4::Sample {
+                    data: s.video_avcc.clone(),
+                    pts_ms: s.pts_ms - base,
+                    keyframe: s.keyframe,
+                })
+                .map_err(|e| e.to_string())?;
+            for au in &s.audio_aac {
+                muxer
+                    .add_audio(&crate::mp4::Sample {
+                        data: au.clone(),
+                        pts_ms: audio_pts,
+                        keyframe: true,
+                    })
+                    .map_err(|e| e.to_string())?;
+                audio_pts += 1024 * 1000 / 48000;
+            }
+        }
+        muxer
+            .finalize(&path.to_path_buf())
+            .map_err(|e| e.to_string())
+    }
+}
+
+// ================= Auto-scene switcher =================
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct AutoSceneRule {
+    pub window_contains: String,
+    pub scene_name: String,
+}
+pub fn auto_scene_match<'a>(rules: &'a [AutoSceneRule], window_title: &str) -> Option<&'a str> {
+    let title = window_title.to_ascii_lowercase();
+    rules
+        .iter()
+        .find(|r| {
+            !r.window_contains.trim().is_empty()
+                && title.contains(&r.window_contains.trim().to_ascii_lowercase())
+        })
+        .map(|r| r.scene_name.as_str())
+}
+
+/// Foreground window title (Windows) / active window (X11 _NET_ACTIVE_WINDOW
+/// is not read here; Linux returns empty and rules simply do not fire).
+pub fn foreground_window_title() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                return String::from_utf16_lossy(&buf[..n as usize]);
+            }
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
+// ================= Plugins =================
+// Local plugins: folder plugins/<name>/plugin.json + overlay.html /
+// theme.css / preset.json. No DLL/EXE, no path traversal, HTML is
+// rendered through the isolated Browser Source engine.
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PluginManifest {
+    /// schema compatible with the reference manifest keys
+    /// (id/name/version/author/description/kind/entry), own implementation
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// overlay.html | theme.css | preset.json relative file
+    #[serde(default)]
+    pub entry: String,
+    #[serde(default)]
+    pub kind: String, // overlay | theme | preset
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginInfo {
+    pub manifest: PluginManifest,
+    pub dir: std::path::PathBuf,
+    pub entry_path: std::path::PathBuf,
+}
+
+pub fn scan_plugins(dir: &std::path::Path) -> Result<Vec<PluginInfo>, String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(out),
+    };
+    for entry in entries.flatten() {
+        let pdir = entry.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        let manifest_path = if pdir.join("plugin.json").exists() {
+            pdir.join("plugin.json")
+        } else {
+            pdir.join("manifest.json")
+        };
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let manifest: PluginManifest =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        // sandbox: entry must stay inside the plugin folder, no binaries
+        let entry_rel = if manifest.entry.is_empty() {
+            "overlay.html".to_string()
+        } else {
+            manifest.entry.clone()
+        };
+        if entry_rel.contains("..")
+            || entry_rel.starts_with('/')
+            || entry_rel.contains(':')
+            || entry_rel.to_ascii_lowercase().ends_with(".dll")
+            || entry_rel.to_ascii_lowercase().ends_with(".exe")
+        {
+            return Err(format!(
+                "Plugin {} rejected: entry must be a relative html/css/json inside its folder",
+                manifest.name
+            ));
+        }
+        let entry_path = pdir.join(&entry_rel);
+        out.push(PluginInfo {
+            manifest,
+            dir: pdir,
+            entry_path,
+        });
+    }
+    out.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    Ok(out)
+}
+
+/// Install the bundled example clock plugin (real, runs as overlay).
+pub fn install_example_plugin(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let pdir = dir.join("example-clock");
+    std::fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        pdir.join("plugin.json"),
+        r#"{"id":"example-clock","name":"Example Clock","version":"1.0.0","author":"AdiLive","description":"Live clock overlay (example plugin)","kind":"overlay","entry":"overlay.html"}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        pdir.join("overlay.html"),
+        "<!doctype html><html><body style=\"margin:0;background:transparent;font-family:sans-serif\">\
+         <div id=\"c\" style=\"color:#fff;font-size:64px;font-weight:700;text-shadow:0 2px 8px #000\"></div>\
+         <script>function t(){document.getElementById('c').textContent=new Date().toLocaleTimeString()}t();setInterval(t,250)</script>\
+         </body></html>",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(pdir)
+}
+
+/// Isolated host for the user's own official ReaStream VST2 plug-in.
+/// Spawns AdiLive-VstHost.exe (separate process; plug-in crash
+/// cannot take the LIVE down), reads interleaved float32 stereo PCM
+/// from its stdout into the ReaStream mixer channel.
+pub struct VstHostProcess {
+    child: std::process::Child,
+    pub status: Arc<Mutex<String>>,
+}
+impl VstHostProcess {
+    pub fn start(plugin_path: &str, audio: crate::audio::SharedAudio) -> Result<Self, String> {
+        if plugin_path.trim().is_empty() {
+            return Err("Set the path to your installed reastream-standalone.dll first (ReaPlugs, free from reaper.fm/reaplugs)".into());
+        }
+        if !std::path::Path::new(plugin_path).exists() {
+            return Err(format!("Plug-in DLL not found: {plugin_path}"));
+        }
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let dir = exe.parent()?.to_path_buf();
+                let cand = dir.join(if cfg!(windows) {
+                    "AdiLive-VstHost.exe"
+                } else {
+                    "AdiLive-VstHost"
+                });
+                if cand.exists() {
+                    Some(cand)
+                } else {
+                    None
+                }
+            })
+            .ok_or("AdiLive-VstHost helper not found next to AdiLive (reinstall)")?;
+        let mut child = std::process::Command::new(&helper)
+            .arg(plugin_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("VST host launch failed: {e}"))?;
+        let status = Arc::new(Mutex::new("VST host starting...".to_string()));
+        if let Some(stderr) = child.stderr.take() {
+            let status = status.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stderr).lines() {
+                    if let Ok(line) = line {
+                        *status.lock().unwrap() = line;
+                    }
+                }
+            });
+        }
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 8192];
+                let mut carry: Vec<u8> = Vec::new();
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            carry.extend_from_slice(&buf[..n]);
+                            let usable = carry.len() / 8 * 8;
+                            if usable > 0 {
+                                let samples: Vec<f32> = carry[..usable]
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                                    .filter(|s| s.is_finite())
+                                    .collect();
+                                crate::audio::push_reastream_audio(&audio, &samples);
+                                carry.drain(..usable);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self { child, status })
+    }
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ================= TTS =================
+
+pub struct TtsQueue {
+    tx: std::sync::mpsc::Sender<String>,
+    pub spoken: Arc<Mutex<u64>>,
+}
+impl TtsQueue {
+    /// Speak into the mix: synthesize to WAV (Windows SAPI via
+    /// PowerShell System.Speech; Linux espeak-ng/espeak when present),
+    /// decode and queue into the TTS audio channel.
+    pub fn start(audio: crate::audio::SharedAudio) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let spoken = Arc::new(Mutex::new(0u64));
+        {
+            let spoken = spoken.clone();
+            std::thread::spawn(move || {
+                while let Ok(text) = rx.recv() {
+                    match synthesize_tts_wav(&text) {
+                        Ok(wav) => {
+                            if let Ok(samples) = crate::audio::parse_wav(&wav) {
+                                crate::audio::push_tts_audio(&audio, &samples);
+                                *spoken.lock().unwrap() += 1;
+                            }
+                        }
+                        Err(_) => {
+                            // honest failure: no fake voice; UI shows
+                            // TTS unavailable when synth returns Err
+                        }
+                    }
+                }
+            });
+        }
+        Self { tx, spoken }
+    }
+    pub fn speak(&self, text: &str) {
+        let clean: String = text.chars().take(220).collect();
+        if !clean.trim().is_empty() {
+            let _ = self.tx.send(clean);
+        }
+    }
+}
+
+/// Built-in fallback voice: own formant synthesizer (no engine, no
+/// download, no license issue). Robotic but intelligible enough for
+/// alert read-aloud when Windows SAPI / espeak-ng is unavailable.
+/// Each character becomes a short voiced segment: vowels use their
+/// first two formants over a 110 Hz sawtooth-ish source, fricatives
+/// are filtered noise, stops are a burst, spaces pause.
+pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
+    const RATE: u32 = 22050;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut noise_state: u32 = 0x1234_5678;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let formants = |c: char| -> Option<(f32, f32)> {
+        Some(match c {
+            'a' => (730.0, 1090.0),
+            'e' => (530.0, 1840.0),
+            'i' => (270.0, 2290.0),
+            'o' => (570.0, 840.0),
+            'u' => (300.0, 870.0),
+            'y' => (235.0, 2100.0),
+            _ => return None,
+        })
+    };
+    for raw in text.chars().take(220) {
+        let c = raw.to_ascii_lowercase();
+        let (dur_ms, kind) = if c == ' ' {
+            (70, 0)
+        } else if formants(c).is_some() {
+            (95, 1)
+        } else if "szfvh".contains(c) {
+            (80, 2)
+        } else if "ptkbdg".contains(c) {
+            (55, 3)
+        } else if c.is_ascii_alphanumeric() {
+            (70, 1)
+        } else {
+            (40, 0)
+        };
+        let n = (RATE as usize * dur_ms) / 1000;
+        let (f1, f2) = formants(c).unwrap_or((500.0, 1500.0));
+        // crude pitch fall across the utterance segment
+        let f0 = 115.0;
+        let mut lp1 = 0.0f32;
+        let mut lp2 = 0.0f32;
+        for i in 0..n {
+            let t = i as f32 / RATE as f32;
+            let env = (i as f32 / n as f32 * std::f32::consts::PI).sin().max(0.0);
+            let v = match kind {
+                0 => 0.0,
+                2 => {
+                    let w = noise();
+                    lp1 += 0.35 * (w - lp1);
+                    (w - lp1) * 0.5
+                }
+                3 => {
+                    if i < n / 3 {
+                        noise() * 0.35
+                    } else {
+                        let src = (2.0 * std::f32::consts::PI * f0 * t).sin();
+                        src * 0.25
+                    }
+                }
+                _ => {
+                    // harmonic source shaped by two formant resonances
+                    let mut src = 0.0;
+                    for h in 1..=12 {
+                        let fh = f0 * h as f32;
+                        let g = (-((fh - f1) / 180.0).powi(2)).exp()
+                            + 0.7 * (-((fh - f2) / 260.0).powi(2)).exp()
+                            + 0.08;
+                        src += g / h as f32 * (2.0 * std::f32::consts::PI * fh * t).sin();
+                    }
+                    lp2 += 0.5 * (src - lp2);
+                    lp2 * 0.55
+                }
+            };
+            samples.push((v * env * 0.8).clamp(-0.95, 0.95));
+        }
+    }
+    if samples.is_empty() {
+        samples = vec![0.0; RATE as usize / 10];
+    }
+    // 16-bit mono WAV
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+    }
+    wav
+}
+
+pub fn tts_available() -> bool {
+    true // SAPI/espeak when present, built-in fallback voice otherwise
+}
+
+pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("adilive-tts-{}.wav", std::process::id()));
+    #[cfg(windows)]
+    {
+        // Windows SAPI through the built-in System.Speech assembly.
+        // Text travels via a temp file, never interpolated into code.
+        let txt = std::env::temp_dir().join(format!("adilive-tts-{}.txt", std::process::id()));
+        std::fs::write(&txt, text).map_err(|e| e.to_string())?;
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; \
+             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             $s.SetOutputToWaveFile('{}'); \
+             $s.Speak([IO.File]::ReadAllText('{}')); $s.Dispose()",
+            tmp.display(),
+            txt.display()
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("SAPI launch failed: {e}"))?;
+        let _ = std::fs::remove_file(&txt);
+        if !out.status.success() {
+            return Ok(synthesize_tts_fallback_wav(text));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut done = false;
+        for bin in ["espeak-ng", "espeak"] {
+            if let Ok(out) = std::process::Command::new(bin)
+                .args(["-w", &tmp.display().to_string(), text])
+                .output()
+            {
+                if out.status.success() {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done {
+            return Ok(synthesize_tts_fallback_wav(text));
+        }
+    }
+    let wav = std::fs::read(&tmp).map_err(|e| format!("TTS output missing: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(wav)
+}
+
+// ================= Pin comment + viewer list + CSS presets =================
+
+#[derive(Default, Clone)]
+pub struct LiveExtras {
+    pub pinned: Option<(String, String)>, // user, text (local pin)
+    pub viewers_seen: Vec<String>,        // up to 20 recent join names
+}
+impl LiveExtras {
+    pub fn observe(&mut self, kind: &str, user: &str) {
+        if (kind == "join" || kind == "chat") && !user.is_empty() {
+            if let Some(pos) = self.viewers_seen.iter().position(|u| u == user) {
+                self.viewers_seen.remove(pos);
+            }
+            self.viewers_seen.push(user.to_string());
+            while self.viewers_seen.len() > 20 {
+                self.viewers_seen.remove(0);
+            }
+        }
+    }
+    pub fn pin(&mut self, user: &str, text: &str) {
+        self.pinned = Some((user.to_string(), text.to_string()));
+    }
+    pub fn unpin(&mut self) {
+        self.pinned = None;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum CssPreset {
+    #[default]
+    Default,
+    ComicPop,
+    RoyalGold,
+    SignalHud,
+}
+impl CssPreset {
+    pub fn all() -> [CssPreset; 4] {
+        [
+            CssPreset::Default,
+            CssPreset::ComicPop,
+            CssPreset::RoyalGold,
+            CssPreset::SignalHud,
+        ]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            CssPreset::Default => "Default",
+            CssPreset::ComicPop => "Comic Pop",
+            CssPreset::RoyalGold => "Royal Gold",
+            CssPreset::SignalHud => "Signal HUD",
+        }
+    }
+    /// (card bg, name color, text color, accent) RGBA
+    pub fn colors(self) -> ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) {
+        match self {
+            CssPreset::Default => (
+                [22, 27, 38, 220],
+                [147, 197, 253, 255],
+                [226, 232, 240, 255],
+                [37, 99, 235, 255],
+            ),
+            CssPreset::ComicPop => (
+                [255, 241, 118, 235],
+                [213, 0, 249, 255],
+                [33, 33, 33, 255],
+                [255, 64, 129, 255],
+            ),
+            CssPreset::RoyalGold => (
+                [32, 26, 12, 230],
+                [250, 204, 21, 255],
+                [254, 243, 199, 255],
+                [217, 119, 6, 255],
+            ),
+            CssPreset::SignalHud => (
+                [4, 20, 24, 215],
+                [45, 212, 191, 255],
+                [204, 251, 241, 255],
+                [20, 184, 166, 255],
+            ),
+        }
+    }
+    /// CSS variables for browser/chatbox widgets using this preset.
+    pub fn css(self) -> String {
+        let (bg, name, text, accent) = self.colors();
+        let rgba = |c: [u8; 4]| {
+            format!(
+                "rgba({},{},{},{:.2})",
+                c[0],
+                c[1],
+                c[2],
+                c[3] as f32 / 255.0
+            )
+        };
+        format!(
+            ":root{{--adi-card:{};--adi-name:{};--adi-text:{};--adi-accent:{}}}\
+             .adi-chat{{background:var(--adi-card);border-left:4px solid var(--adi-accent);\
+             padding:6px 10px;margin:4px 0;border-radius:8px;font-family:sans-serif}}\
+             .adi-name{{color:var(--adi-name);font-weight:700}}\
+             .adi-text{{color:var(--adi-text)}}",
+            rgba(bg),
+            rgba(name),
+            rgba(text),
+            rgba(accent)
+        )
+    }
+}
+
+// Chatbox/counter live snapshot shared with the compositor.
+#[derive(Default, Clone)]
+pub struct LiveSnapshot {
+    pub chat: Vec<(String, String)>, // user, text (latest last)
+    pub viewers: u64,
+    pub likes: u64,
+    pub gifts: u64,
+    pub pinned: Option<(String, String)>,
+    pub counter_value: i64,
+    pub counter_label: String,
+    pub timer_started: Option<std::time::Instant>,
+    pub timer_label: String,
+}
+static LIVE_SNAPSHOT: Mutex<Option<LiveSnapshot>> = Mutex::new(None);
+pub fn set_live_snapshot(snap: LiveSnapshot) {
+    *LIVE_SNAPSHOT.lock().unwrap() = Some(snap);
+}
+pub fn live_snapshot() -> LiveSnapshot {
+    LIVE_SNAPSHOT.lock().unwrap().clone().unwrap_or_default()
+}
+
+// ================= Import OBS / Streamlabs / .ttls =================
+
+fn obs_color(v: i64) -> [u8; 3] {
+    // OBS colors are ABGR integers
+    [
+        (v & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        ((v >> 16) & 0xff) as u8,
+    ]
+}
+
+fn map_source_type(t: &str) -> Option<SourceKind> {
+    let t = t.to_ascii_lowercase();
+    Some(match t.as_str() {
+        "color_source" | "color_source_v2" | "color_source_v3" | "color" => SourceKind::Color,
+        "text_gdiplus" | "text_gdiplus_v2" | "text_ft2_source" | "text" => SourceKind::Text,
+        "image_source" | "image" => SourceKind::Image,
+        "slideshow" | "image_slideshow" => SourceKind::ImageSlideshow,
+        "monitor_capture" | "display_capture" | "screen_capture" => SourceKind::DisplayCapture,
+        "window_capture" => SourceKind::WindowCapture,
+        "game_capture" => SourceKind::GameCapture,
+        "dshow_input" | "video_capture_device" | "v4l2_input" | "av_capture_input" => {
+            SourceKind::Camera
+        }
+        "ffmpeg_source" | "media_source" | "vlc_source" => SourceKind::Media,
+        "browser_source" | "browser" => SourceKind::Browser,
+        "scene" => SourceKind::NestedScene,
+        "group" => SourceKind::Group,
         _ => return None,
     })
 }
 
-impl Hotkey {
-    pub fn pressed(&self, ctx: &egui::Context) -> bool {
-        ctx.input(|i| {
-            i.modifiers.ctrl == self.ctrl
-                && i.modifiers.shift == self.shift
-                && i.modifiers.alt == self.alt
-                && i.key_pressed(self.key)
-        })
+fn apply_settings(src: &mut Source, settings: &serde_json::Value) {
+    if let Some(c) = settings.get("color").and_then(|v| v.as_i64()) {
+        src.color = obs_color(c);
+    }
+    if let Some(t) = settings.get("text").and_then(|v| v.as_str()) {
+        src.text = t.to_string();
+    }
+    if let Some(f) = settings.get("file").and_then(|v| v.as_str()) {
+        src.image_path = f.to_string();
+        src.media_path = f.to_string();
+    }
+    if let Some(u) = settings.get("url").and_then(|v| v.as_str()) {
+        src.image_path = u.to_string(); // browser URL stored here like main UI
+    }
+    if let Some(w) = settings.get("window").and_then(|v| v.as_str()) {
+        src.device_name = w.to_string();
     }
 }
 
-// -------------------------------------------------------- remote control
-
-pub struct RemoteServer {
-    pub url: String,
-    pub token: String,
-    stop: Arc<AtomicBool>,
-    pub actions: Receiver<String>,
+/// Import an OBS scene-collection JSON (sources[] with id/settings,
+/// scene sources carry settings.items[] with pos/scale/crop).
+/// Canvas assumed 1920x1080 unless collection carries base dims.
+pub fn import_obs(json: &str, next_id: &mut u64) -> Result<Vec<Scene>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("OBS JSON parse: {e}"))?;
+    let sources = root
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .ok_or("OBS collection has no sources[]")?;
+    let canvas_w = root
+        .get("base_width")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1920.0);
+    let canvas_h = root
+        .get("base_height")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1080.0);
+    let mut by_name: HashMap<String, Source> = HashMap::new();
+    let mut scene_defs: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    for entry in sources {
+        let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Source")
+            .to_string();
+        let settings = entry.get("settings").cloned().unwrap_or_default();
+        if id == "scene" {
+            let items = settings
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            scene_defs.push((name, items));
+            continue;
+        }
+        let Some(kind) = map_source_type(id) else {
+            continue;
+        };
+        *next_id += 1;
+        let mut src = Source::new(*next_id, kind, *next_id as usize);
+        src.name = name.clone();
+        apply_settings(&mut src, &settings);
+        by_name.insert(name, src);
+    }
+    if scene_defs.is_empty() {
+        return Err("OBS collection has no scenes".into());
+    }
+    let mut scenes = Vec::new();
+    for (name, items) in scene_defs {
+        let mut scene = Scene {
+            name,
+            sources: Vec::new(),
+        };
+        for item in items {
+            let item_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(base) = by_name.get(item_name) else {
+                continue;
+            };
+            let mut src = base.clone();
+            *next_id += 1;
+            src.id = *next_id;
+            let pos = item.get("pos");
+            let scale = item.get("scale");
+            let px = pos
+                .and_then(|p| p.get("x"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let py = pos
+                .and_then(|p| p.get("y"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let sx = scale
+                .and_then(|s| s.get("x"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let sy = scale
+                .and_then(|s| s.get("y"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            src.x = (px / canvas_w) as f32;
+            src.y = (py / canvas_h) as f32;
+            // bounds when present, else scale of a nominal full-canvas source
+            if let Some(bounds) = item.get("bounds") {
+                let bw = bounds.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let bh = bounds.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if bw > 0.0 && bh > 0.0 {
+                    src.w = (bw / canvas_w) as f32;
+                    src.h = (bh / canvas_h) as f32;
+                }
+            } else {
+                src.w = sx as f32;
+                src.h = sy as f32;
+            }
+            src.visible = item
+                .get("visible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            src.locked = item
+                .get("locked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            scene.sources.push(src);
+        }
+        scenes.push(scene);
+    }
+    Ok(scenes)
 }
 
-impl RemoteServer {
-    /// Server HTTP lokal sederhana (std TcpListener) untuk remote dari HP
-    /// di jaringan yang sama. Dilindungi token acak di URL (QR).
-    pub fn start(port: u32) -> Result<RemoteServer, String> {
-        let listener = TcpListener::bind(("0.0.0.0", port as u16))
-            .map_err(|e| format!("gagal membuka port remote {port}: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("gagal set nonblocking: {e}"))?;
-        let token = make_token();
-        let ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-        let url = format!("http://{ip}:{port}/?token={token}");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let (tx, rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel();
-        let token_thread = token.clone();
-        std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-                        let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        let first = req.lines().next().unwrap_or("");
-                        let path = first.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, body) = handle_remote_path(path, &token_thread, &tx);
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(80));
-                    }
-                    Err(_) => break,
+/// Import Streamlabs Desktop scene-collection JSON (schemaVersion 4:
+/// sources with type/settings, scenes with sceneItems sourceId +
+/// transform position/scale/crop).
+pub fn import_streamlabs(json: &str, next_id: &mut u64) -> Result<Vec<Scene>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("Streamlabs JSON parse: {e}"))?;
+    // Streamlabs exports nest under "data" in some versions
+    let root = root.get("data").cloned().unwrap_or(root);
+    let sources = root
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .ok_or("Streamlabs collection has no sources[]")?;
+    let mut by_id: HashMap<String, Source> = HashMap::new();
+    for entry in sources {
+        let sid = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let t = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(kind) = map_source_type(t) else {
+            continue;
+        };
+        *next_id += 1;
+        let mut src = Source::new(*next_id, kind, *next_id as usize);
+        src.name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Source")
+            .to_string();
+        if let Some(settings) = entry.get("settings") {
+            apply_settings(&mut src, settings);
+        }
+        by_id.insert(sid.to_string(), src);
+    }
+    let scenes_json = root
+        .get("scenes")
+        .and_then(|v| v.as_array())
+        .ok_or("Streamlabs collection has no scenes[]")?;
+    let mut scenes = Vec::new();
+    for s in scenes_json {
+        let mut scene = Scene {
+            name: s
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Scene")
+                .to_string(),
+            sources: Vec::new(),
+        };
+        let items = s
+            .get("sceneItems")
+            .or_else(|| s.get("nodes"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in items {
+            let sid = item.get("sourceId").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(base) = by_id.get(sid) else { continue };
+            let mut src = base.clone();
+            *next_id += 1;
+            src.id = *next_id;
+            if let Some(tr) = item.get("transform") {
+                let px = tr
+                    .get("position")
+                    .and_then(|p| p.get("x"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let py = tr
+                    .get("position")
+                    .and_then(|p| p.get("y"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let sx = tr
+                    .get("scale")
+                    .and_then(|p| p.get("x"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let sy = tr
+                    .get("scale")
+                    .and_then(|p| p.get("y"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                src.x = (px / 1920.0) as f32;
+                src.y = (py / 1080.0) as f32;
+                src.w = sx as f32;
+                src.h = sy as f32;
+            }
+            src.visible = item
+                .get("visible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            scene.sources.push(src);
+        }
+        scenes.push(scene);
+    }
+    if scenes.is_empty() {
+        return Err("Streamlabs collection has no scenes".into());
+    }
+    Ok(scenes)
+}
+
+/// .ttls portable bundle: JSON {format:"ttls", scenes:[...], media:[...]}
+/// as produced by the reference family. AdiLive scenes deserialize
+/// directly when present; otherwise fall back to OBS mapping.
+pub fn import_ttls(json: &str, next_id: &mut u64) -> Result<Vec<Scene>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!(".ttls parse: {e}"))?;
+    if let Some(scenes) = root.get("scenes") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<Scene>>(scenes.clone()) {
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+    if let Some(profile) = root.get("profile") {
+        if let Ok(p) = serde_json::from_value::<Profile>(profile.clone()) {
+            return Ok(p.scenes);
+        }
+    }
+    import_obs(json, next_id).or_else(|_| import_streamlabs(json, next_id))
+}
+
+/// Detect + import any supported collection file by content.
+pub fn import_collection(path: &str, next_id: &mut u64) -> Result<(Vec<Scene>, String), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Read {path}: {e}"))?;
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".ttls") {
+        return Ok((import_ttls(&text, next_id)?, ".ttls bundle".into()));
+    }
+    // Streamlabs carries schemaVersion; OBS carries sources with id=scene
+    if text.contains("\"schemaVersion\"") {
+        if let Ok(s) = import_streamlabs(&text, next_id) {
+            return Ok((s, "Streamlabs".into()));
+        }
+    }
+    if let Ok(s) = import_obs(&text, next_id) {
+        return Ok((s, "OBS".into()));
+    }
+    if let Ok(s) = import_streamlabs(&text, next_id) {
+        return Ok((s, "Streamlabs".into()));
+    }
+    import_ttls(&text, next_id).map(|s| (s, ".ttls/JSON".into()))
+}
+
+// ================= Mobile cast: scrcpy / AirPlay =================
+
+/// iPhone USB preflight (1.0.8 research): CoreDevice display stream
+/// (iOS 17.4+) goes through Apple Mobile Device Service usbmux at
+/// 127.0.0.1:27015 on Windows. This checks reachability only; the
+/// HEVC display stream itself is not wired yet and must be proven on
+/// a real iPhone/laptop before it is claimed (RESEARCH_108_PLATFORM).
+pub fn iphone_usb_preflight_at(addr: std::net::SocketAddr) -> (bool, String) {
+    use std::net::TcpStream;
+    match TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600)) {
+        Ok(_) => (
+            true,
+            "Apple Mobile Device Service (usbmux 127.0.0.1:27015) reachable. Next: iPhone iOS 17.4+, Developer Mode on, Trust This Computer.".into(),
+        ),
+        Err(e) => (
+            false,
+            format!(
+                "Apple Mobile Device Service not reachable at 127.0.0.1:27015 ({e}). Install Apple Devices/iTunes yourself, connect the iPhone by USB, tap Trust, enable Developer Mode (iOS 17.4+)."
+            ),
+        ),
+    }
+}
+pub fn iphone_usb_preflight() -> (bool, String) {
+    iphone_usb_preflight_at("127.0.0.1:27015".parse().unwrap())
+}
+
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CastKind {
+    AndroidUsb,
+    AndroidWifi,
+    AndroidUsbWebcam,
+    IphoneUsb,
+    IphoneAirPlay,
+}
+impl CastKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CastKind::AndroidUsb => "Android USB (scrcpy)",
+            CastKind::AndroidWifi => "Android Wi-Fi (scrcpy)",
+            CastKind::AndroidUsbWebcam => "Direct USB Webcam (Android 14+)",
+            CastKind::IphoneUsb => "iPhone USB",
+            CastKind::IphoneAirPlay => "iPhone AirPlay",
+        }
+    }
+}
+
+fn find_binary(names: &[&str]) -> Option<String> {
+    for name in names {
+        #[cfg(windows)]
+        let exe = format!("{name}.exe");
+        #[cfg(not(windows))]
+        let exe = name.to_string();
+        // next to AdiLive first (bundled), then PATH
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                let cand = dir.join(&exe);
+                if cand.exists() {
+                    return Some(cand.display().to_string());
+                }
+                let cand2 = dir.join("tools").join(&exe);
+                if cand2.exists() {
+                    return Some(cand2.display().to_string());
+                }
+                // bundled scrcpy folder (installer ships packaging/scrcpy)
+                let cand3 = dir.join("scrcpy").join(&exe);
+                if cand3.exists() {
+                    return Some(cand3.display().to_string());
                 }
             }
-        });
-        Ok(RemoteServer {
-            url,
-            token,
-            stop,
-            actions: rx,
-        })
+        }
+        if std::process::Command::new(&exe)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
+            .unwrap_or(false)
+        {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+pub fn scrcpy_available() -> Option<String> {
+    find_binary(&["scrcpy"])
+}
+
+/// Health check for the bundled scrcpy: run `--version` and map the
+/// known failure shapes to honest guidance (missing DLL exits with
+/// no output; adb failures mention the adb server).
+pub fn scrcpy_health_check() -> Result<String, String> {
+    let exe =
+        scrcpy_available().ok_or("scrcpy not found (bundled copy missing and none on PATH)")?;
+    let out = std::process::Command::new(&exe)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("scrcpy launch failed: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() && text.contains("scrcpy") {
+        Ok(text.lines().next().unwrap_or("scrcpy").trim().to_string())
+    } else if text.trim().is_empty() {
+        Err(
+            "scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiLive"
+                .into(),
+        )
+    } else {
+        Err(format!("scrcpy --version failed: {}", text.trim()))
+    }
+}
+pub fn airplay_receiver_available() -> Option<String> {
+    // UxPlay is GPL-3.0: never bundled into AdiLive; only launched
+    // when the user installed it themselves. Same for RPiPlay (GPL).
+    find_binary(&["uxplay", "rpiplay"])
+}
+
+/// Options for the Direct USB Webcam popup (scrcpy camera source).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastOptions {
+    pub camera_back: bool,
+    pub rotation: u32, // 0/90/180/270
+    pub mic: bool,
+}
+impl Default for CastOptions {
+    fn default() -> Self {
+        Self { camera_back: true, rotation: 0, mic: false }
     }
 }
 
-impl Drop for RemoteServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+/// Pure scrcpy argument builder (unit-tested; no process spawned).
+pub fn cast_args(kind: CastKind, wifi_addr: &str, opts: CastOptions) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = vec![
+        "--window-title".into(),
+        "AdiLive Phone Cast".into(),
+        "--stay-awake".into(),
+    ];
+    match kind {
+        CastKind::AndroidUsb => {
+            args.push("--audio-source=output".into());
+        }
+        CastKind::AndroidWifi => {
+            if wifi_addr.trim().is_empty() {
+                return Err("Enter the phone IP:port for Wi-Fi cast (adb tcpip first)".into());
+            }
+            args.push("--audio-source=output".into());
+            args.push(format!("--tcpip={}", wifi_addr.trim()));
+        }
+        CastKind::AndroidUsbWebcam => {
+            // scrcpy camera source (Android 14+): phone acts as webcam.
+            args.push("--video-source=camera".into());
+            args.push(format!(
+                "--camera-facing={}",
+                if opts.camera_back { "back" } else { "front" }
+            ));
+            if opts.rotation % 360 != 0 {
+                args.push(format!("--orientation={}", opts.rotation % 360));
+            }
+            if opts.mic {
+                args.push("--audio-source=mic".into());
+            } else {
+                args.push("--no-audio".into());
+            }
+        }
+        CastKind::IphoneAirPlay | CastKind::IphoneUsb => {
+            return Err("not a scrcpy cast kind".into());
+        }
+    }
+    Ok(args)
+}
+
+/// Parse `sc query "Bonjour Service"` output (pure, unit-tested).
+pub fn parse_bonjour_sc_query(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.to_ascii_uppercase();
+        l.contains("STATE") && l.contains("RUNNING")
+    })
+}
+
+/// Bonjour is required for AirPlay discovery on Windows. Returns
+/// (running, human status). Never installs anything.
+pub fn bonjour_status() -> (bool, String) {
+    #[cfg(windows)]
+    {
+        match std::process::Command::new("sc")
+            .args(["query", "Bonjour Service"])
+            .output()
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if parse_bonjour_sc_query(&text) {
+                    (true, "Bonjour Service is running.".into())
+                } else if text.contains("1060") || text.to_ascii_lowercase().contains("does not exist") {
+                    (false, "Bonjour Service is not installed. Install Apple Bonjour (comes with iTunes / Bonjour Print Services), then retry AirPlay.".into())
+                } else {
+                    (false, "Bonjour Service is installed but not running. Start it in Windows Services, then retry AirPlay.".into())
+                }
+            }
+            Err(e) => (false, format!("Could not check Bonjour Service: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (false, "Bonjour check is Windows-only; on this OS use your system mDNS/Avahi service for AirPlay discovery.".into())
     }
 }
 
-fn handle_remote_path(path: &str, token: &str, tx: &Sender<String>) -> (&'static str, String) {
-    let (route, query) = match path.split_once('?') {
-        Some((r, q)) => (r, q),
-        None => (path, ""),
-    };
-    let token_ok = query
-        .split('&')
-        .any(|kv| kv.strip_prefix("token=") == Some(token));
-    if !token_ok {
-        return (
-            "403 Forbidden",
-            "<h1>403</h1><p>Token remote salah. Pindai QR dari AdiLive.</p>".to_string(),
+/// Live Feed filter predicate: all | chat | gifts | activity.
+pub fn live_feed_filter_matches(filter: &str, kind: &str, show_join: bool) -> bool {
+    if kind == "join" && !show_join {
+        return false;
+    }
+    match filter {
+        "chat" => kind == "chat",
+        "gifts" => kind == "gift",
+        "activity" => matches!(kind, "follow" | "join" | "like" | "share" | "system"),
+        _ => true, // "all" and unknown values show everything
+    }
+}
+
+/// TTS banned-words/users list: comma-separated, case-insensitive.
+pub fn tts_user_blocked(blocked_csv: &str, user: &str) -> bool {
+    let user = user.trim().to_ascii_lowercase();
+    !user.is_empty()
+        && blocked_csv
+            .split(',')
+            .any(|b| b.trim().to_ascii_lowercase() == user)
+}
+
+/// Extension Hub component status (pure from detected facts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionComponent {
+    pub name: &'static str,
+    pub status: String,
+    pub ready: bool,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ExtensionFacts {
+    pub scrcpy: bool,
+    pub cameras: usize,
+    pub face_model: bool,
+    pub browser_engine: bool,
+    pub plugins: usize,
+    pub airplay_receiver: bool,
+    pub bonjour: bool,
+    pub virtual_camera: bool,
+}
+pub fn extension_components(f: ExtensionFacts) -> Vec<ExtensionComponent> {
+    let c = |name, ready, status: String| ExtensionComponent { name, ready, status };
+    vec![
+        c("Mobile Casting (Android USB/Wi-Fi)", f.scrcpy,
+          if f.scrcpy { "Bundled scrcpy ready. No restart needed.".into() }
+          else { "Bundled scrcpy missing; reinstall AdiLive or install scrcpy yourself.".into() }),
+        c("Direct USB Webcam (Android 14+)", f.scrcpy,
+          if f.scrcpy { "Uses bundled scrcpy camera source.".into() }
+          else { "Needs scrcpy (see Mobile Casting).".into() }),
+        c("iPhone AirPlay", f.airplay_receiver && f.bonjour,
+          match (f.airplay_receiver, f.bonjour) {
+              (true, true) => "Receiver + Bonjour ready.".into(),
+              (true, false) => "Receiver found; Bonjour not running (needed for discovery).".into(),
+              (false, _) => "No receiver installed. AirPlay receivers are GPL and cannot be bundled; install UxPlay yourself.".into(),
+          }),
+        c("Camera / Capture Card Support", f.cameras > 0,
+          format!("{} camera/capture device(s) detected.", f.cameras)),
+        c("Face AR Pack (YuNet)", f.face_model,
+          if f.face_model { "Bundled YuNet model ready.".into() }
+          else { "Face model missing from install; reinstall AdiLive.".into() }),
+        c("Viewer Wishes", true,
+          "Local standings from real gifts + official panel handoff. No official gift-bar endpoint exists.".into()),
+        c("Browser Source Engine", f.browser_engine,
+          if f.browser_engine { "System Edge/Chrome found for Browser Source.".into() }
+          else { "No Edge/Chrome found; Browser Source needs one installed.".into() }),
+        c("Plugins", true,
+          format!("{} local plugin(s) installed (sandboxed).", f.plugins)),
+        c("Virtual Camera (Windows 11)", f.virtual_camera,
+          if f.virtual_camera { "Enabled in Controls.".into() }
+          else { "Off. Start it from Controls (Windows 11).".into() }),
+    ]
+}
+
+/// Launch phone cast and return the child so the UI can offer a real
+/// Disconnect (Putuskan) that stops exactly this process.
+/// scrcpy (Apache-2.0) opens its own window which AdiLive then
+/// captures as a Window/Game source.
+pub fn launch_cast_child(
+    kind: CastKind,
+    wifi_addr: &str,
+    opts: CastOptions,
+) -> Result<(std::process::Child, String), String> {
+    match kind {
+        CastKind::AndroidUsb | CastKind::AndroidWifi | CastKind::AndroidUsbWebcam => {
+            let scrcpy = scrcpy_available().ok_or(
+                "scrcpy not found. Reinstall AdiLive (scrcpy is bundled) or install \
+                 scrcpy (Apache-2.0, github.com/Genymobile/scrcpy), enable USB \
+                 debugging on the phone, then retry.",
+            )?;
+            let args = cast_args(kind, wifi_addr, opts)?;
+            let child = std::process::Command::new(&scrcpy)
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("scrcpy launch failed: {e}"))?;
+            Ok((
+                child,
+                "scrcpy window opened. Add it as Window Capture / Game Capture source; \
+                 phone audio plays to desktop output and is captured by Desktop Audio."
+                    .into(),
+            ))
+        }
+        CastKind::IphoneAirPlay => {
+            let rx = airplay_receiver_available().ok_or(
+                "No AirPlay receiver found. AirPlay receivers (UxPlay/RPiPlay) are GPL and \
+                 cannot be bundled into AdiLive; install UxPlay yourself, then retry. \
+                 Or use Mobile Cast RTMP from a phone app.",
+            )?;
+            let child = std::process::Command::new(&rx)
+                .args(["-n", "AdiLive"])
+                .spawn()
+                .map_err(|e| format!("AirPlay receiver launch failed: {e}"))?;
+            Ok((
+                child,
+                "AirPlay receiver started as 'AdiLive'. On iPhone: Control Center > \
+                 Screen Mirroring > AdiLive. Capture its window as a source."
+                    .into(),
+            ))
+        }
+        CastKind::IphoneUsb => Err(
+            "iPhone USB mirroring needs Apple's proprietary usbmux/QuickTime protocol; \
+             use AirPlay or Mobile Cast RTMP instead."
+                .into(),
+        ),
+    }
+}
+
+pub fn launch_cast(kind: CastKind, wifi_addr: &str) -> Result<String, String> {
+    launch_cast_child(kind, wifi_addr, CastOptions::default()).map(|(_, msg)| msg)
+}
+
+// ================= Multi-guest + YouTube double =================
+
+/// Local guest feed: guest publishes RTMP to AdiLive ingest on a
+/// guest port; shown as Guest source. Platform co-host invite is
+/// attempted separately in platform.rs with honest errors.
+pub const GUEST_RTMP_PORT: u16 = 1936;
+pub fn guest_invite_text(pc_ip: &str) -> String {
+    format!(
+        "Guest: publish RTMP to rtmp://{pc_ip}:{GUEST_RTMP_PORT}/live/guest \
+         (OBS/phone app, H.264+AAC). Your feed appears as the Guest source."
+    )
+}
+
+pub fn youtube_rtmp_url() -> &'static str {
+    "rtmp://a.rtmp.youtube.com/live2"
+}
+pub fn validate_youtube_key(key: &str) -> Result<(), String> {
+    let k = key.trim();
+    if k.len() < 10 || k.contains(char::is_whitespace) {
+        return Err(
+            "YouTube stream key looks invalid (copy it from YouTube Studio > Go Live)".into(),
         );
     }
-    let action = match route {
-        "/" => None,
-        "/api/live" => Some("live"),
-        "/api/record" => Some("record"),
-        "/api/pause" => Some("pause"),
-        "/api/scene-next" => Some("scene-next"),
-        "/api/transition" => Some("transition"),
-        "/api/replay" => Some("replay"),
-        _ => {
-            return (
-                "404 Not Found",
-                "<h1>404</h1><p>Halaman tidak ada.</p>".to_string(),
-            )
-        }
-    };
-    if let Some(a) = action {
-        let _ = tx.send(a.to_string());
-    }
-    let page = format!(
-        "<!doctype html><html lang=\"id\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>Remote AdiLive</title><body style=\"font-family:sans-serif;background:#07090c;color:#eee;text-align:center;padding:24px\">\
-         <h2>Remote AdiLive</h2>{}\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#5d1c23;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/live?token={token}\">Mulai / Akhiri LIVE lokal</a></p>\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#122148;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/record?token={token}\">Rekam / Stop</a></p>\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#122148;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/pause?token={token}\">Pause / Lanjutkan LIVE</a></p>\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#122148;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/scene-next?token={token}\">Scene berikutnya</a></p>\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#122148;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/transition?token={token}\">Transition</a></p>\
-         <p><a style=\"display:block;margin:10px;padding:16px;background:#122148;color:#fff;border-radius:10px;text-decoration:none\" href=\"/api/replay?token={token}\">Simpan klip replay</a></p>\
-         </body></html>",
-        if action.is_some() {
-            "<p style=\"color:#7ee2a8\">Perintah terkirim ke AdiLive.</p>"
-        } else {
-            ""
-        }
-    );
-    ("200 OK", page)
+    Ok(())
 }
 
-fn make_token() -> String {
+pub fn local_ip() -> String {
+    // UDP connect trick, no traffic sent
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".into()
+}
+
+// ================= LIVE Studio panel handoff (Stream Deck localhost) =================
+// Opens official panels (Promote / Viewer Wishes / Co-host /
+// Multi-Guest / LIVE Goal) in the user's OWN running TikTok LIVE
+// Studio via its localhost Stream Deck Socket.IO channel, so
+// eligibility/payment/guest choice stay inside the official app
+// and no session ever leaves this PC. Protocol facts from
+// dannguyen9x/tiktok-live-studio-mcp (MIT, verified against LIVE
+// Studio 1.33.2; see THIRD_PARTY_NOTICES.md): endpoint
+// ws://127.0.0.1:<process-owned-port>, path /socket.io/,
+// subprotocol streamdeck_ttls_v1, join stream_deck/join_room
+// once, state stream_deck/sync_settings, action
+// stream_deck/action_emit with one JSON string
+// {action, context, payload:{settings:{}}}, result on
+// stream_deck/<context> as JSON string {"code":0|-1}; code -1 =
+// action not available in current LIVE/account/eligibility/panel
+// state. Own minimal WebSocket + Engine.IO/Socket.IO client
+// implementation from those facts; no code copied.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioPanel {
+    Promote,
+    ViewerWishes,
+    CoHost,
+    MultiGuest,
+    LiveGoal,
+}
+impl StudioPanel {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Promote,
+            Self::ViewerWishes,
+            Self::CoHost,
+            Self::MultiGuest,
+            Self::LiveGoal,
+        ]
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Promote => "Promote / Boost panel",
+            Self::ViewerWishes => "Viewer Wishes panel",
+            Self::CoHost => "Co-host panel",
+            Self::MultiGuest => "Multi-Guest panel",
+            Self::LiveGoal => "LIVE Goal panel",
+        }
+    }
+    pub fn action_id(&self) -> &'static str {
+        match self {
+            Self::Promote => "com.tiktok.livestudio.promote",
+            Self::ViewerWishes => "com.tiktok.livestudio.viewerwishes",
+            Self::CoHost => "com.tiktok.livestudio.cohost",
+            Self::MultiGuest => "com.tiktok.livestudio.multiguest",
+            Self::LiveGoal => "com.tiktok.livestudio.livegoal",
+        }
+    }
+}
+
+/// Known fallback ports from published/installed sources; runtime
+/// process ownership takes precedence (discovery below).
+pub const STUDIO_KNOWN_PORTS: [u16; 7] = [28189, 39728, 34246, 42205, 38534, 40825, 40622];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioDiscovery {
+    pub running: bool,
+    pub pids: Vec<u32>,
+    pub listening_ports: Vec<u16>,
+}
+
+/// Parse the JSON emitted by the Windows discovery probe
+/// (Get-Process 'TikTok LIVE Studio' + Get-NetTCPConnection
+/// OwningProcess). Pure/offline-testable.
+pub fn parse_studio_discovery_json(text: &str) -> Result<StudioDiscovery, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("discovery probe: {e}"))?;
+    let mut pids = Vec::new();
+    match &json["processes"] {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(pid) = item["pid"].as_u64() {
+                    pids.push(pid as u32);
+                }
+            }
+        }
+        serde_json::Value::Object(_) => {
+            if let Some(pid) = json["processes"]["pid"].as_u64() {
+                pids.push(pid as u32);
+            }
+        }
+        _ => {}
+    }
+    let mut ports = Vec::new();
+    match &json["listeningPorts"] {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(port) = item.as_u64() {
+                    if port > 0 && port <= 65535 {
+                        ports.push(port as u16);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(port) = n.as_u64() {
+                if port > 0 && port <= 65535 {
+                    ports.push(port as u16);
+                }
+            }
+        }
+        _ => {}
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(StudioDiscovery {
+        running: json["running"].as_bool().unwrap_or(!pids.is_empty()),
+        pids,
+        listening_ports: ports,
+    })
+}
+
+/// Discover a running official LIVE Studio on this PC. Windows:
+/// PowerShell process + owned-listening-port probe (same facts as
+/// the MIT reference). Elsewhere / not running: honest error.
+pub fn discover_live_studio() -> Result<StudioDiscovery, String> {
+    #[cfg(windows)]
+    {
+        // Own probe script from the protocol facts: process name +
+        // listening ports owned by those pids, JSON out.
+        const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; $procs=@(Get-Process -Name 'TikTok LIVE Studio' | ForEach-Object { [pscustomobject]@{pid=$_.Id; name=$_.ProcessName} }); $pids=@($procs | ForEach-Object { $_.pid }); $ports=@(); if ($pids.Count -gt 0) { $ports=@(Get-NetTCPConnection -State Listen | Where-Object { $pids -contains $_.OwningProcess } | Select-Object -ExpandProperty LocalPort -Unique | Sort-Object) }; [pscustomobject]@{running=($procs.Count -gt 0); processes=$procs; listeningPorts=$ports} | ConvertTo-Json -Depth 4 -Compress";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .output()
+            .map_err(|e| format!("Could not run LIVE Studio discovery probe: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if text.trim().is_empty() {
+            return Err(
+                "TikTok LIVE Studio does not appear to be running. Open the official LIVE Studio, sign in there, then try again."
+                    .into(),
+            );
+        }
+        let found = parse_studio_discovery_json(&text)?;
+        if !found.running {
+            return Err(
+                "TikTok LIVE Studio is not running. Open the official LIVE Studio, sign in there, then try again - AdiLive only triggers its panel locally, it cannot replace it."
+                    .into(),
+            );
+        }
+        Ok(found)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(
+            "Official LIVE Studio panel handoff needs TikTok LIVE Studio running on this Windows PC; it is not available here."
+                .into(),
+        )
+    }
+}
+
+/// Candidate ports: process-owned first, known fallbacks after.
+pub fn studio_candidate_ports(discovered: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for port in discovered.iter().copied().chain(STUDIO_KNOWN_PORTS) {
+        if !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    out
+}
+
+// ----- Socket.IO / Engine.IO wire helpers (pure, testable) -----
+
+/// Encode one Socket.IO event as an Engine.IO message packet:
+/// `42["event"]` or `42["event",<json>]`.
+pub fn socketio_encode_event(event: &str, payload_json: Option<&str>) -> String {
+    match payload_json {
+        Some(payload) => format!(
+            "42[{},{}]",
+            serde_json::Value::String(event.to_owned()),
+            payload
+        ),
+        None => format!("42[{}]", serde_json::Value::String(event.to_owned())),
+    }
+}
+
+/// The action_emit envelope is ONE JSON string argument:
+/// {"action":..,"context":..,"payload":{"settings":{}}}
+pub fn studio_action_envelope_json(action_id: &str, context: &str) -> String {
+    serde_json::json!({
+        "action": action_id,
+        "context": context,
+        "payload": { "settings": {} }
+    })
+    .to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketIoPacket {
+    EngineOpen,
+    NamespaceConnected,
+    Ping,
+    Event {
+        name: String,
+        args: Vec<serde_json::Value>,
+    },
+    Other(String),
+}
+
+pub fn socketio_decode_packet(text: &str) -> SocketIoPacket {
+    if text.starts_with('0') {
+        return SocketIoPacket::EngineOpen;
+    }
+    if text == "2" {
+        return SocketIoPacket::Ping;
+    }
+    if let Some(rest) = text.strip_prefix("40") {
+        if rest.is_empty() || rest.starts_with('{') {
+            return SocketIoPacket::NamespaceConnected;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("42") {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(rest)
+        {
+            if let Some(name) = items.first().and_then(|v| v.as_str()) {
+                return SocketIoPacket::Event {
+                    name: name.to_owned(),
+                    args: items[1..].to_vec(),
+                };
+            }
+        }
+    }
+    SocketIoPacket::Other(text.to_owned())
+}
+
+/// Interpret an action result payload: {"code":0} accepted,
+/// {"code":-1} not available in current LIVE/account/eligibility/
+/// panel state. Payload may arrive as JSON string or object.
+pub fn parse_studio_action_result(args: &[serde_json::Value]) -> Result<(), String> {
+    let first = args.first().cloned().unwrap_or(serde_json::Value::Null);
+    let obj = match &first {
+        serde_json::Value::String(text) => {
+            serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null)
+        }
+        other => other.clone(),
+    };
+    match obj["code"].as_i64() {
+        Some(0) => Ok(()),
+        Some(-1) => Err(
+            "LIVE Studio refused the panel (code -1): the action is not available in the current LIVE, account, eligibility, or panel state. Check you are LIVE in the official Studio and eligible for this feature; AdiLive cannot bypass that."
+                .into(),
+        ),
+        Some(code) => Err(format!("LIVE Studio returned unexpected code {code}.")),
+        None => Err(format!(
+            "LIVE Studio sent an unreadable action result: {first}"
+        )),
+    }
+}
+
+// ----- minimal WebSocket client (RFC 6455, client-masked) -----
+
+fn ws_encode_text_frame(text: &str, mask: [u8; 4]) -> Vec<u8> {
+    let payload = text.as_bytes();
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x81); // FIN + text
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+/// Decode one server frame from `buf`; returns (opcode, payload,
+/// bytes consumed) or None when more bytes are needed.
+fn ws_decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = (buf[1] & 0x7f) as usize;
+    let mut pos = 2usize;
+    if len == 126 {
+        if buf.len() < pos + 2 {
+            return None;
+        }
+        len = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+    } else if len == 127 {
+        if buf.len() < pos + 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+    }
+    let mask = if masked {
+        if buf.len() < pos + 4 {
+            return None;
+        }
+        let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        pos += 4;
+        Some(m)
+    } else {
+        None
+    };
+    if buf.len() < pos + len {
+        return None;
+    }
+    let mut payload = buf[pos..pos + len].to_vec();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Some((opcode, payload, pos + len))
+}
+
+fn pseudo_random_bytes(n: usize) -> Vec<u8> {
+    // Localhost handshake key / frame mask only; not a secret.
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
-    format!("{:08x}", (seed ^ (seed >> 32)) as u32)
+        .unwrap_or(0x9e3779b97f4a7c15)
+        ^ (std::process::id() as u64).wrapping_mul(0x2545f4914f6cdd1d);
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
 }
 
-/// IP LAN utama (trik socket UDP, tidak benar-benar mengirim paket).
-pub fn lan_ip() -> Option<String> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    Some(socket.local_addr().ok()?.ip().to_string())
-}
-
-/// Matriks QR (true = modul gelap) untuk digambar di UI.
-pub fn qr_modules(text: &str) -> Option<Vec<Vec<bool>>> {
-    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
-    let width = code.width();
-    let colors = code.to_colors();
-    let mut rows = Vec::with_capacity(width);
-    for y in 0..width {
-        let mut row = Vec::with_capacity(width);
-        for x in 0..width {
-            row.push(colors[y * width + x] == qrcode::Color::Dark);
+/// Trigger one parameterless panel action on a specific localhost
+/// port. Split from discovery so it is testable against a mock
+/// Socket.IO server on loopback TCP.
+pub fn trigger_studio_panel_on_port(
+    port: u16,
+    panel: StudioPanel,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("Could not connect to LIVE Studio on 127.0.0.1:{port}: {e}"))?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let key = crate::platform::base64_encode(&pseudo_random_bytes(16));
+    let request = format!(
+        "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: streamdeck_ttls_v1\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("LIVE Studio handshake write failed: {e}"))?;
+    // Read HTTP upgrade response headers; keep any frame bytes that
+    // arrived in the same segment.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
-        rows.push(row);
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("LIVE Studio handshake read failed: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "Port {port} closed the connection during the Socket.IO handshake; it may not be LIVE Studio's Stream Deck channel."
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 65536 {
+            return Err("LIVE Studio handshake response too large.".into());
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    if !head.contains("101") {
+        let status = head.lines().next().unwrap_or("").to_owned();
+        return Err(format!(
+            "LIVE Studio refused the WebSocket upgrade on port {port} ({status}). The Stream Deck channel may be busy or the Studio version changed."
+        ));
     }
-    Some(rows)
+    buf.drain(..header_end);
+
+    let mask = |stream: &mut std::net::TcpStream, text: &str| -> Result<(), String> {
+        let m: [u8; 4] = pseudo_random_bytes(4).try_into().unwrap();
+        stream
+            .write_all(&ws_encode_text_frame(text, m))
+            .map_err(|e| format!("LIVE Studio send failed: {e}"))
+    };
+
+    let context = format!(
+        "adilive_{}",
+        pseudo_random_bytes(8)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let result_event = format!("stream_deck/{context}");
+    let deadline = std::time::Instant::now() + timeout;
+    let mut joined = false;
+    let mut action_sent = false;
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "Timed out waiting for LIVE Studio to acknowledge the {} (port {port}). The panel may still have opened; check LIVE Studio. AdiLive did not retry.",
+                panel.label()
+            ));
+        }
+        // Drain complete frames already buffered.
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            if let Some((opcode, payload, consumed)) = ws_decode_frame(&buf) {
+                buf.drain(..consumed);
+                progressed = true;
+                match opcode {
+                    0x1 | 0x2 => {
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        match socketio_decode_packet(&text) {
+                            SocketIoPacket::EngineOpen => {
+                                mask(&mut stream, "40")?; // connect namespace /
+                            }
+                            SocketIoPacket::Ping => {
+                                mask(&mut stream, "3")?; // pong
+                            }
+                            SocketIoPacket::NamespaceConnected => {
+                                if !joined {
+                                    joined = true;
+                                    mask(
+                                        &mut stream,
+                                        &socketio_encode_event("stream_deck/join_room", None),
+                                    )?;
+                                    let envelope =
+                                        studio_action_envelope_json(panel.action_id(), &context);
+                                    let arg = serde_json::Value::String(envelope).to_string();
+                                    mask(
+                                        &mut stream,
+                                        &socketio_encode_event(
+                                            "stream_deck/action_emit",
+                                            Some(&arg),
+                                        ),
+                                    )?;
+                                    action_sent = true;
+                                }
+                            }
+                            SocketIoPacket::Event { name, args } => {
+                                if name == result_event {
+                                    parse_studio_action_result(&args)?;
+                                    return Ok(format!(
+                                        "{} opened in official LIVE Studio (127.0.0.1:{port}). Continue there - eligibility/payment/guest choice stay in the official app.",
+                                        panel.label()
+                                    ));
+                                }
+                            }
+                            SocketIoPacket::Other(_) => {}
+                        }
+                    }
+                    0x9 => {
+                        // WS ping -> pong frame
+                        let m: [u8; 4] = pseudo_random_bytes(4).try_into().unwrap();
+                        let mut frame = vec![0x8a, 0x80 | (payload.len().min(125) as u8)];
+                        frame.extend_from_slice(&m);
+                        for (i, b) in payload.iter().take(125).enumerate() {
+                            frame.push(b ^ m[i % 4]);
+                        }
+                        let _ = stream.write_all(&frame);
+                    }
+                    0x8 => {
+                        return Err(
+                            "LIVE Studio closed the Stream Deck connection before acknowledging the panel."
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(if action_sent {
+                    "LIVE Studio closed the connection after the panel action was sent; check whether the panel opened there.".into()
+                } else {
+                    "LIVE Studio closed the Stream Deck connection before the panel action could be sent.".into()
+                });
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("LIVE Studio connection failed: {e}")),
+        }
+    }
+}
+
+/// Full handoff: discover running LIVE Studio, then trigger the
+/// panel on its process-owned port (known fallbacks after).
+pub fn open_studio_panel(panel: StudioPanel) -> Result<String, String> {
+    let found = discover_live_studio()?;
+    let mut last_err = String::new();
+    for port in studio_candidate_ports(&found.listening_ports) {
+        match trigger_studio_panel_on_port(port, panel, std::time::Duration::from_millis(2500)) {
+            Ok(msg) => return Ok(msg),
+            Err(e) => {
+                // A definitive eligibility refusal (code -1) is the
+                // answer; do not spray other ports after it.
+                if e.contains("code -1") {
+                    return Err(e);
+                }
+                last_err = e;
+            }
+        }
+    }
+    Err(format!(
+        "LIVE Studio is running (pid {}) but its Stream Deck channel did not accept the {} on any candidate port. Last error: {last_err}",
+        found
+            .pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        panel.label()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn cpu_percent_calc() {
-        // idle naik 50 dari total 100 -> 50% sibuk
-        assert_eq!(cpu_percent((100, 200), (150, 300)), Some(50.0));
-        assert_eq!(cpu_percent((0, 0), (0, 0)), None);
+    fn face_frame() -> Frame {
+        // synthetic face: skin oval on dark bg with dark eye band
+        let mut f = Frame::solid(320, 240, [16, 18, 28, 255]);
+        for y in 0..240 {
+            for x in 0..320 {
+                let dx = (x as f32 - 160.0) / 62.0;
+                let dy = (y as f32 - 118.0) / 82.0;
+                if dx * dx + dy * dy < 1.0 {
+                    let i = ((y * 320 + x) * 4) as usize;
+                    f.rgba[i] = 222;
+                    f.rgba[i + 1] = 172;
+                    f.rgba[i + 2] = 138;
+                }
+            }
+        }
+        for y in 92..104 {
+            for x in 118..202 {
+                let i = ((y * 320 + x) * 4) as usize;
+                f.rgba[i] = 40;
+                f.rgba[i + 1] = 32;
+                f.rgba[i + 2] = 30;
+            }
+        }
+        f
     }
 
     #[test]
-    fn hotkey_parse() {
-        let hk = parse_hotkey("Ctrl+Shift+L").unwrap();
-        assert!(hk.ctrl && hk.shift && !hk.alt);
-        assert_eq!(hk.key, egui::Key::L);
-        assert_eq!(parse_hotkey("F9").unwrap().key, egui::Key::F9);
-        assert!(parse_hotkey("Ctrl+").is_none());
-        assert!(parse_hotkey("bukan-tombol").is_none());
+    #[ignore = "portrait fixture not in repo"]
+    fn yunet_ml_detects_real_pd_portrait() {
+        // Public-domain portrait (Emma Albani 1899, Wikimedia).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/portrait_pd.jpg");
+        let img = image::open(path).expect("pd portrait fixture").to_rgba8();
+        let (w, h) = img.dimensions();
+        let frame = Frame {
+            width: w,
+            height: h,
+            rgba: img.into_raw(),
+        };
+        let face = detect_face_ml(&frame).expect("YuNet must find the portrait face");
+        assert!(face.confidence >= 0.85, "{face:?}");
+        assert!(face.w > 0.05 && face.h > 0.05, "{face:?}");
+        // Landmarks inside/near box, eyes above nose above mouth.
+        assert!(face.landmarks[0].1 < face.landmarks[2].1, "{face:?}");
+        assert!(face.landmarks[2].1 < face.landmarks[3].1, "{face:?}");
     }
 
     #[test]
-    fn obs_import_maps_scenes() {
-        let json = r#"{
-          "name": "Koleksi Tes",
-          "sources": [
-            {"name":"Scene 1","id":"scene","settings":{"items":[
-              {"name":"Webcam","visible":true,"locked":false,"pos":{"x":960,"y":540},"scale":{"x":1.0,"y":1.0}},
-              {"name":"Judul","visible":true,"pos":{"x":0,"y":0},"scale":{"x":2.0,"y":1.0}},
-              {"name":"Audio Aneh","visible":true}
-            ]}},
-            {"name":"Webcam","id":"dshow_input","versioned_id":"dshow_input","settings":{}},
-            {"name":"Judul","id":"text_gdiplus","versioned_id":"text_gdiplus_v2","settings":{"text":"Halo"}},
-            {"name":"Audio Aneh","id":"wasapi_input_capture","settings":{}}
-          ]
-        }"#;
-        let mut st = AppState::new_default();
-        let before = st.scenes.len();
-        let report = import_obs_collection(json, &mut st).unwrap();
-        assert_eq!(report.scenes, 1);
-        assert_eq!(report.sources, 2);
-        assert_eq!(report.skipped, 1);
-        assert_eq!(st.scenes.len(), before + 1);
-        let imported = st.scenes.last().unwrap();
-        assert_eq!(imported.name, "Scene 1 (OBS)");
-        assert_eq!(imported.sources[0].kind, SourceKind::Camera);
-        assert!((imported.sources[0].x - 0.5).abs() < 0.01);
-        assert_eq!(imported.sources[1].text, "Halo");
-        assert!(import_obs_collection("{}", &mut st).is_err());
-        assert!(import_obs_collection("bukan json", &mut st).is_err());
+    fn face_detect_and_ar_styles() {
+        let f = face_frame();
+        let face = detect_face(&f).expect("synthetic face must be detected");
+        assert!(face.w > 0.2 && face.h > 0.4, "{face:?}");
+        for style in [
+            FaceArStyle::Glow,
+            FaceArStyle::Glasses,
+            FaceArStyle::Sticker,
+            FaceArStyle::Elongate,
+        ] {
+            let mut g = face_frame();
+            let before = g.rgba.clone();
+            assert!(apply_face_ar(&mut g, style).is_some());
+            assert_ne!(before, g.rgba, "{style:?} must change pixels");
+        }
+        let blank = Frame::solid(320, 240, [16, 18, 28, 255]);
+        assert!(detect_face(&blank).is_none());
     }
 
     #[test]
-    fn qr_modules_square() {
-        let m = qr_modules("http://192.168.1.2:8765/?token=abcd1234").unwrap();
-        assert!(m.len() >= 21);
-        assert_eq!(m.len(), m[0].len());
-        // finder pattern pojok kiri-atas gelap
-        assert!(m[0][0] && m[0][6] && m[6][0]);
+    fn pro_audio_gate_comp_limiter_ducking() {
+        let cfg = ProAudio {
+            enabled: true,
+            ducking_enabled: true,
+            ..Default::default()
+        };
+        let mut chain = ProChain::new(cfg);
+        // loud mic sine -> compressor reduces, limiter caps at -1.5dB
+        let mut mic: Vec<f32> = (0..48000)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.05).sin() * 0.95;
+                [s, s]
+            })
+            .collect();
+        let peak = chain.process_mic(&mut mic);
+        assert!(peak <= db_to_lin(-1.5) + 0.02, "peak {peak}");
+        assert!(
+            chain.gain_reduction_db > 1.0,
+            "GR {}",
+            chain.gain_reduction_db
+        );
+        // ducking: desktop 0.8 constant ducks under loud mic
+        let mut desktop = vec![0.8f32; 48000 * 2];
+        chain.duck_desktop(&mut desktop, 0.9);
+        let tail = desktop[desktop.len() - 2];
+        assert!(tail < 0.35, "ducked tail {tail}");
+        assert!(chain.duck_gain_db() < -6.0);
+        // gate: silence-ish noise below threshold is attenuated
+        let mut quiet = vec![0.001f32; 48000 * 2];
+        let qpeak = chain.process_mic(&mut quiet);
+        assert!(qpeak < 0.001, "gate peak {qpeak}");
     }
 
     #[test]
-    fn remote_token_guard() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (status, _) = handle_remote_path("/api/live?token=salah", "benar", &tx);
-        assert!(status.starts_with("403"));
-        assert!(rx.try_recv().is_err());
-        let (status, _) = handle_remote_path("/api/live?token=benar", "benar", &tx);
-        assert!(status.starts_with("200"));
-        assert_eq!(rx.try_recv().unwrap(), "live");
+    fn reastream_header_parse_planar_and_identifier() {
+        // stereo planar: L block then R block, 44.1 kHz DAW rate
+        let pkt = build_reastream_audio_datagram(
+            "default",
+            2,
+            44100,
+            &[vec![0.5, 0.25], vec![-0.5, -0.25]],
+        );
+        assert_eq!(&pkt[0..4], b"MRSR");
+        assert_eq!(pkt.len(), REASTREAM_HEADER_LEN + 16);
+        match parse_reastream_datagram(&pkt, "default") {
+            ReaStreamDatagram::Audio(p) => {
+                assert_eq!(p.channels, 2);
+                assert_eq!(p.sample_rate, 44100);
+                assert_eq!(p.block_len, 2);
+                // planar de-interleaved to stereo L,R,L,R
+                assert_eq!(p.stereo, vec![0.5, -0.5, 0.25, -0.25]);
+            }
+            other => panic!("expected audio, got {other:?}"),
+        }
+        // identifier mismatch ignored, empty identifier = "default"
+        assert!(matches!(
+            parse_reastream_datagram(&pkt, "OTHER"),
+            ReaStreamDatagram::IgnoredIdentifier(_)
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&pkt, ""),
+            ReaStreamDatagram::Audio(_)
+        ));
+        assert_eq!(normalize_reastream_identifier(""), "default");
+        assert_eq!(normalize_reastream_identifier(&"x".repeat(40)).len(), 31);
+        // mono duplicated; bad magic / truncated / oversize block invalid
+        let mono = build_reastream_audio_datagram("ADI", 1, 48000, &[vec![0.5, 0.5]]);
+        match parse_reastream_datagram(&mono, "ADI") {
+            ReaStreamDatagram::Audio(p) => assert_eq!(p.stereo, vec![0.5, 0.5, 0.5, 0.5]),
+            other => panic!("mono: {other:?}"),
+        }
+        assert!(matches!(
+            parse_reastream_datagram(b"XXXX....", "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&pkt[..50], "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        let mut big = pkt.clone();
+        big[45..47].copy_from_slice(&1201u16.to_le_bytes());
+        assert!(matches!(
+            parse_reastream_datagram(&big, "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        // MIDI mRSR: counted, identifier-checked
+        let mut midi = Vec::new();
+        midi.extend_from_slice(b"mRSR");
+        midi.extend_from_slice(&43u32.to_le_bytes());
+        let mut field = [0u8; 32];
+        field[..7].copy_from_slice(b"default");
+        midi.extend_from_slice(&field);
+        midi.extend_from_slice(&[0x90, 60, 100]);
+        assert!(matches!(
+            parse_reastream_datagram(&midi, "default"),
+            ReaStreamDatagram::Midi { .. }
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&midi, "OTHER"),
+            ReaStreamDatagram::IgnoredIdentifier(_)
+        ));
     }
 
     #[test]
-    fn diag_report_honest_dashes() {
-        let r = diag_report(None, 60.0, None, "Offline", false);
-        assert!(r.contains("GPU: —"));
-        assert!(r.contains("Encoder: —"));
-        assert!(r.contains("belum terhubung"));
+    fn reastream_datagrams_into_mixer_via_jitter() {
+        // Same path the UDP thread runs (handle -> jitter -> mixer
+        // channel), fed with self-built MRSR datagrams: matching
+        // identifier in split blocks reaches the mix at 48 kHz,
+        // mismatched identifier does not.
+        let audio = crate::audio::new_shared();
+        let mut jitter = ReaStreamJitter::new();
+        let mut stats = ReaStreamStats::default();
+        // wrong identifier first: ignored
+        let wrong =
+            build_reastream_audio_datagram("OTHER", 2, 48000, &[vec![0.9; 1200], vec![0.9; 1200]]);
+        handle_reastream_datagram(&wrong, "default", &mut jitter, &mut stats);
+        assert_eq!(stats.ignored_packets, 1);
+        assert_eq!(jitter.buffered_frames(), 0);
+        // matching stereo blocks (split, DAW block size 1200 max),
+        // 44.1 kHz source resampled to mixer 48 kHz
+        for _ in 0..4 {
+            let pkt = build_reastream_audio_datagram(
+                "default",
+                2,
+                44100,
+                &[vec![0.5; 1200], vec![0.25; 1200]],
+            );
+            handle_reastream_datagram(&pkt, "default", &mut jitter, &mut stats);
+        }
+        assert_eq!(stats.audio_packets, 4);
+        assert!(jitter.is_primed());
+        let out = jitter.drain_frames(4800);
+        assert!(out.len() >= 4800, "drained {}", out.len());
+        crate::audio::push_reastream_audio(&audio, &out);
+        let peak = audio.lock().unwrap().reastream.peak;
+        assert!(peak > 0.4, "peak into mixer channel {peak}");
+        let mixed = crate::audio::drain_mixed(&audio, 480, 1.0, true, 1.0, true);
+        let mix_peak = mixed.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(mix_peak > 0.4, "peak in final mix {mix_peak}");
+        // L/R preserved (planar, not interleaved-garbled)
+        assert!((mixed[0] - 0.5).abs() < 0.05, "L {}", mixed[0]);
+        assert!((mixed[1] - 0.25).abs() < 0.05, "R {}", mixed[1]);
+    }
+
+    #[test]
+    fn reastream_bind_error_is_honest() {
+        let audio = crate::audio::new_shared();
+        let rx = ReaStreamReceiver::start(0, "default".into(), audio.clone()).unwrap();
+        let port = rx.port;
+        assert!(rx.status_line().contains("Listening"));
+        // second bind on the same port must fail with guidance
+        let err = ReaStreamReceiver::start(port, "default".into(), audio)
+            .err()
+            .expect("second bind must fail");
+        assert!(err.contains("Firewall"), "{err}");
+        rx.stop();
+    }
+
+    #[test]
+    fn auto_scene_and_plugins_and_pin() {
+        let rules = vec![AutoSceneRule {
+            window_contains: "Roblox".into(),
+            scene_name: "Game".into(),
+        }];
+        assert_eq!(auto_scene_match(&rules, "Roblox - Bloxburg"), Some("Game"));
+        assert_eq!(auto_scene_match(&rules, "Chrome"), None);
+        let dir = std::env::temp_dir().join(format!("adi-plugins-{}", std::process::id()));
+        install_example_plugin(&dir).unwrap();
+        let plugins = scan_plugins(&dir).unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.name, "Example Clock");
+        assert!(plugins[0].entry_path.exists());
+        let mut extras = LiveExtras::default();
+        for i in 0..25 {
+            extras.observe("join", &format!("user{i}"));
+        }
+        assert_eq!(extras.viewers_seen.len(), 20);
+        extras.pin("ani", "halo");
+        assert_eq!(extras.pinned.as_ref().unwrap().0, "ani");
+    }
+
+    #[test]
+    fn import_obs_streamlabs_ttls() {
+        let obs = r#"{"sources":[
+          {"id":"scene","name":"Main","settings":{"items":[
+            {"name":"Cam","pos":{"x":960,"y":540},"scale":{"x":0.5,"y":0.5},"visible":true},
+            {"name":"Title","pos":{"x":0,"y":900},"bounds":{"x":1920,"y":120}}]}},
+          {"id":"dshow_input","name":"Cam","settings":{}},
+          {"id":"text_gdiplus","name":"Title","settings":{"text":"Halo"}}
+        ]}"#;
+        let mut id = 100;
+        let scenes = import_obs(obs, &mut id).unwrap();
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].sources.len(), 2);
+        assert!((scenes[0].sources[0].x - 0.5).abs() < 0.01);
+        assert_eq!(scenes[0].sources[1].text, "Halo");
+
+        let slobs = r#"{"schemaVersion":4,
+          "sources":[{"id":"image_source_1","name":"Logo","type":"image_source","settings":{"file":"C:/logo.png"}}],
+          "scenes":[{"name":"S1","sceneItems":[{"sourceId":"image_source_1","visible":true,
+            "transform":{"position":{"x":192,"y":108},"scale":{"x":0.25,"y":0.25}}}]}]}"#;
+        let scenes = import_streamlabs(slobs, &mut id).unwrap();
+        assert_eq!(scenes[0].sources[0].image_path, "C:/logo.png");
+        assert!((scenes[0].sources[0].x - 0.1).abs() < 0.01);
+
+        let ttls = r#"{"format":"ttls","scenes":[{"name":"Bundled","sources":[]}]}"#;
+        let scenes = import_ttls(ttls, &mut id).unwrap();
+        assert_eq!(scenes[0].name, "Bundled");
+    }
+
+    #[test]
+    #[ignore = "sandbox blocks UDP send (EPERM); run on a normal machine"]
+    fn reastream_udp_loopback_into_mixer() {
+        let audio = crate::audio::new_shared();
+        let rx = ReaStreamReceiver::start(0, "default".into(), audio.clone()).unwrap();
+        let port = rx.port;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..8 {
+            let pkt = build_reastream_audio_datagram(
+                "default",
+                2,
+                48000,
+                &[vec![0.5; 480], vec![0.5; 480]],
+            );
+            sock.send_to(&pkt, ("127.0.0.1", port)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(rx.packets() >= 1);
+        let peak = audio.lock().unwrap().reastream.peak;
+        assert!(peak > 0.4, "peak {peak}");
+        rx.stop();
+    }
+
+    #[test]
+    fn tts_synth_or_honest_unavailable() {
+        // SAPI/espeak when present, built-in fallback voice otherwise:
+        // either way real audio with audible peak, never fake silence.
+        let wav = synthesize_tts_wav("AdiLive test gift").unwrap();
+        let pcm = crate::audio::parse_wav(&wav).unwrap();
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "tts peak {peak}");
+        assert!(tts_available());
+        let fb = synthesize_tts_fallback_wav("hello viewer wishes");
+        let pcm = crate::audio::parse_wav(&fb).unwrap();
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "fallback peak {peak}");
+    }
+
+    #[test]
+    fn css_presets_and_youtube() {
+        for p in CssPreset::all() {
+            assert!(p.css().contains("--adi-accent"));
+        }
+        assert!(validate_youtube_key("abcd-efgh-ijkl-mnop").is_ok());
+        assert!(validate_youtube_key("short").is_err());
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+    #[test]
+    fn auto_makeup_raises_quiet_signal_toward_target() {
+        let mut cfg = ProAudio::default();
+        cfg.enabled = true;
+        cfg.auto_makeup_enabled = true;
+        cfg.gate_threshold_db = -80.0;
+        cfg.comp_threshold_db = 0.0;
+        cfg.comp_makeup_db = 0.0;
+        let mut chain = ProChain::new(cfg);
+        // quiet -34 dB RMS-ish sine, stereo interleaved
+        let mut last_rms = 0.0f32;
+        for _ in 0..200 {
+            let mut pcm: Vec<f32> = (0..960).map(|i| 0.02 * ((i as f32) * 0.1).sin()).collect();
+            chain.process_mic(&mut pcm);
+            last_rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+        }
+        assert!(last_rms > 0.08, "makeup should raise level, rms={last_rms}");
+        assert!(last_rms < 0.6, "makeup must stay bounded, rms={last_rms}");
+    }
+
+    #[test]
+    fn studio_panel_wire_encode_decode() {
+        assert_eq!(
+            StudioPanel::Promote.action_id(),
+            "com.tiktok.livestudio.promote"
+        );
+        assert_eq!(
+            StudioPanel::ViewerWishes.action_id(),
+            "com.tiktok.livestudio.viewerwishes"
+        );
+        assert_eq!(
+            StudioPanel::CoHost.action_id(),
+            "com.tiktok.livestudio.cohost"
+        );
+        assert_eq!(
+            StudioPanel::MultiGuest.action_id(),
+            "com.tiktok.livestudio.multiguest"
+        );
+        assert_eq!(
+            StudioPanel::LiveGoal.action_id(),
+            "com.tiktok.livestudio.livegoal"
+        );
+        assert_eq!(
+            socketio_encode_event("stream_deck/join_room", None),
+            "42[\"stream_deck/join_room\"]"
+        );
+        let envelope = studio_action_envelope_json(StudioPanel::Promote.action_id(), "ctx1");
+        let arg = serde_json::Value::String(envelope.clone()).to_string();
+        let wire = socketio_encode_event("stream_deck/action_emit", Some(&arg));
+        match socketio_decode_packet(&wire) {
+            SocketIoPacket::Event { name, args } => {
+                assert_eq!(name, "stream_deck/action_emit");
+                // one JSON-string argument, parameterless settings
+                let inner: serde_json::Value =
+                    serde_json::from_str(args[0].as_str().unwrap()).unwrap();
+                assert_eq!(inner["action"], "com.tiktok.livestudio.promote");
+                assert_eq!(inner["context"], "ctx1");
+                assert_eq!(inner["payload"]["settings"], serde_json::json!({}));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            socketio_decode_packet("0{\"sid\":\"x\"}"),
+            SocketIoPacket::EngineOpen
+        );
+        assert_eq!(
+            socketio_decode_packet("40{\"sid\":\"x\"}"),
+            SocketIoPacket::NamespaceConnected
+        );
+        assert_eq!(socketio_decode_packet("2"), SocketIoPacket::Ping);
+        // result codes: 0 ok, -1 honest eligibility refusal
+        assert!(parse_studio_action_result(&[serde_json::json!("{\"code\":0}")]).is_ok());
+        let err = parse_studio_action_result(&[serde_json::json!("{\"code\":-1}")]).unwrap_err();
+        assert!(err.contains("code -1") && err.contains("eligibility"));
+        // discovery parse + candidate order (owned first)
+        let found = parse_studio_discovery_json(
+            "{\"running\":true,\"processes\":[{\"pid\":42}],\"listeningPorts\":[39728]}",
+        )
+        .unwrap();
+        assert!(found.running && found.pids == vec![42]);
+        let cands = studio_candidate_ports(&found.listening_ports);
+        assert_eq!(cands[0], 39728);
+        assert_eq!(cands.iter().filter(|p| **p == 39728).count(), 1);
+        // no Studio here: honest error, never fake success
+        #[cfg(not(windows))]
+        {
+            let err = discover_live_studio().unwrap_err();
+            assert!(err.contains("LIVE Studio"), "{err}");
+            assert!(open_studio_panel(StudioPanel::Promote).is_err());
+        }
+    }
+
+    #[test]
+    fn studio_panel_mock_socketio_loopback() {
+        // Mock LIVE Studio Stream Deck channel on loopback TCP:
+        // HTTP upgrade -> engine open -> namespace -> expects
+        // join_room + action_emit -> replies result code by port
+        // behaviour encoded in a shared flag.
+        use std::io::{Read, Write};
+        fn run_mock(result_code: i64) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // read upgrade request
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                assert!(req.contains("streamdeck_ttls_v1"), "{req}");
+                assert!(req.contains("/socket.io/?EIO=4&transport=websocket"));
+                buf.clear();
+                stream
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\nSec-WebSocket-Protocol: streamdeck_ttls_v1\r\n\r\n")
+                    .unwrap();
+                let send_text = |stream: &mut std::net::TcpStream, text: &str| {
+                    // server frame: unmasked
+                    let payload = text.as_bytes();
+                    let mut frame = vec![0x81u8];
+                    if payload.len() < 126 {
+                        frame.push(payload.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(payload);
+                    stream.write_all(&frame).unwrap();
+                };
+                send_text(&mut stream, "0{\"sid\":\"mock\",\"pingInterval\":25000}");
+                let mut context = String::new();
+                let mut joined = false;
+                loop {
+                    if let Some((opcode, payload, consumed)) = ws_decode_frame(&buf) {
+                        buf.drain(..consumed);
+                        if opcode != 0x1 {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        if text == "40" {
+                            send_text(&mut stream, "40{\"sid\":\"mock\"}");
+                        } else if text.contains("join_room") {
+                            joined = true;
+                        } else if text.contains("action_emit") {
+                            assert!(joined, "join_room must come first");
+                            match socketio_decode_packet(&text) {
+                                SocketIoPacket::Event { args, .. } => {
+                                    let inner: serde_json::Value =
+                                        serde_json::from_str(args[0].as_str().unwrap()).unwrap();
+                                    assert_eq!(
+                                        inner["action"],
+                                        "com.tiktok.livestudio.viewerwishes"
+                                    );
+                                    context = inner["context"].as_str().unwrap().to_owned();
+                                }
+                                other => panic!("{other:?}"),
+                            }
+                            let result = format!(
+                                "42[\"stream_deck/{context}\",\"{{\\\"code\\\":{result_code}}}\"]"
+                            );
+                            send_text(&mut stream, &result);
+                            return;
+                        }
+                        continue;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            });
+            port
+        }
+        let ok_port = run_mock(0);
+        let msg = trigger_studio_panel_on_port(
+            ok_port,
+            StudioPanel::ViewerWishes,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(msg.contains("Viewer Wishes"), "{msg}");
+        // eligibility refusal from Studio surfaces honestly
+        let refuse_port = run_mock(-1);
+        let err = trigger_studio_panel_on_port(
+            refuse_port,
+            StudioPanel::ViewerWishes,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("code -1"), "{err}");
+        // nothing listening: honest connect error
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(trigger_studio_panel_on_port(
+            dead_port,
+            StudioPanel::Promote,
+            std::time::Duration::from_millis(500),
+        )
+        .is_err());
+    }
+}
+
+// ================= Bindable hotkeys (24 actions) =================
+pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
+    ("toggle_stream", "Ctrl+Shift+L"),
+    ("toggle_record", "Ctrl+R"),
+    ("toggle_replay_buffer", ""),
+    ("save_replay_clip", ""),
+    ("toggle_studio_mode", ""),
+    ("studio_transition", ""),
+    ("toggle_eco_mode", ""),
+    ("toggle_preview", ""),
+    ("toggle_mute_mic", ""),
+    ("toggle_mute_desktop", ""),
+    ("fill_source", ""),
+    ("toggle_source_visible", ""),
+    ("toggle_source_lock", ""),
+    ("duplicate_source", "Ctrl+D"),
+    ("remove_source", "Delete"),
+    ("rename_scene", ""),
+    ("undo", "Ctrl+Z"),
+    ("redo", "Ctrl+Y"),
+    ("toggle_live_feed_popout_lock", "Ctrl+Shift+K"),
+    ("counter_increment", ""),
+    ("counter_decrement", ""),
+    ("counter_reset", ""),
+    ("timer_toggle", ""),
+    ("soundboard_stop_all", ""),
+];
+pub fn default_hotkey_map() -> std::collections::HashMap<String, String> {
+    HOTKEY_ACTIONS
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+/// Parse "Ctrl+Shift+L" -> (ctrl, alt, shift, key-name). Empty = unbound.
+pub fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, String)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut key = String::new();
+    for part in s.split('+') {
+        match part.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            other => key = other.to_uppercase(),
+        }
+    }
+    if key.is_empty() {
+        None
+    } else {
+        Some((ctrl, alt, shift, key))
+    }
+}
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    #[test]
+    fn twenty_four_actions_and_parse() {
+        assert_eq!(HOTKEY_ACTIONS.len(), 24);
+        assert_eq!(default_hotkey_map().len(), 24);
+        assert_eq!(
+            parse_hotkey("Ctrl+Shift+L"),
+            Some((true, false, true, "L".into()))
+        );
+        assert_eq!(
+            parse_hotkey("Delete"),
+            Some((false, false, false, "DELETE".into()))
+        );
+        assert_eq!(parse_hotkey(""), None);
+    }
+}
+
+#[cfg(test)]
+mod exactness_tests {
+    use super::*;
+
+    
+    #[test]
+    fn iphone_usb_preflight_reachable_and_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ok, msg) = iphone_usb_preflight_at(addr);
+        assert!(ok && msg.contains("reachable"));
+        drop(listener);
+        let (ok2, msg2) = iphone_usb_preflight_at(addr);
+        assert!(!ok2 && msg2.contains("Apple Devices"));
+    }
+
+    #[test]
+    fn cast_args_usb_wifi_webcam() {
+        let usb = cast_args(CastKind::AndroidUsb, "", CastOptions::default()).unwrap();
+        assert!(usb.iter().any(|a| a == "--audio-source=output"));
+        assert!(cast_args(CastKind::AndroidWifi, "  ", CastOptions::default()).is_err());
+        let wifi = cast_args(CastKind::AndroidWifi, "192.168.1.5:5555", CastOptions::default()).unwrap();
+        assert!(wifi.iter().any(|a| a == "--tcpip=192.168.1.5:5555"));
+        let cam = cast_args(
+            CastKind::AndroidUsbWebcam,
+            "",
+            CastOptions { camera_back: false, rotation: 90, mic: true },
+        )
+        .unwrap();
+        assert!(cam.iter().any(|a| a == "--video-source=camera"));
+        assert!(cam.iter().any(|a| a == "--camera-facing=front"));
+        assert!(cam.iter().any(|a| a == "--orientation=90"));
+        assert!(cam.iter().any(|a| a == "--audio-source=mic"));
+        let cam2 = cast_args(CastKind::AndroidUsbWebcam, "", CastOptions::default()).unwrap();
+        assert!(cam2.iter().any(|a| a == "--camera-facing=back"));
+        assert!(cam2.iter().any(|a| a == "--no-audio"));
+        assert!(!cam2.iter().any(|a| a.starts_with("--orientation")));
+        assert!(cast_args(CastKind::IphoneUsb, "", CastOptions::default()).is_err());
+    }
+
+    #[test]
+    fn bonjour_parse_and_live_feed_filter_and_tts_blocked() {
+        assert!(parse_bonjour_sc_query("STATE              : 4  RUNNING"));
+        assert!(!parse_bonjour_sc_query("STATE              : 1  STOPPED"));
+        assert!(!parse_bonjour_sc_query(""));
+        assert!(live_feed_filter_matches("all", "gift", true));
+        assert!(!live_feed_filter_matches("chat", "gift", true));
+        assert!(live_feed_filter_matches("gifts", "gift", true));
+        assert!(live_feed_filter_matches("activity", "follow", true));
+        assert!(!live_feed_filter_matches("activity", "chat", true));
+        assert!(!live_feed_filter_matches("all", "join", false));
+        assert!(tts_user_blocked("spammer, Bot99", "bot99"));
+        assert!(!tts_user_blocked("spammer", "viewer"));
+        assert!(!tts_user_blocked("", "viewer"));
+    }
+
+    #[test]
+    fn extension_components_status_from_facts() {
+        let none = extension_components(ExtensionFacts::default());
+        assert_eq!(none.len(), 9);
+        assert!(!none[0].ready && none[0].status.contains("missing"));
+        assert!(none[5].ready); // Viewer Wishes local always available
+        let all = extension_components(ExtensionFacts {
+            scrcpy: true,
+            cameras: 2,
+            face_model: true,
+            browser_engine: true,
+            plugins: 1,
+            airplay_receiver: true,
+            bonjour: true,
+            virtual_camera: true,
+        });
+        assert!(all.iter().all(|c| c.ready), "{all:?}");
+        let no_bonjour = extension_components(ExtensionFacts {
+            airplay_receiver: true,
+            ..Default::default()
+        });
+        assert!(!no_bonjour[2].ready && no_bonjour[2].status.contains("Bonjour"));
     }
 }

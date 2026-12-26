@@ -1,858 +1,865 @@
-//! Model data AdiLive + persistence JSON.
-//!
-//! Semua state yang bisa diedit user (scenes, sources, mixer, settings,
-//! saldo koin lokal, riwayat Goody Bag) disimpan ke satu file JSON lokal
-//! (`adilive.json` di folder data). Tidak ada data yang dikirim ke mana pun:
-//! integrasi TikTok MediaSDK belum terhubung (lihat README).
-
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
 
-pub const APP_NAME: &str = "AdiLive";
-pub const VERSION: &str = "1.1.2";
-pub const DEFAULT_REPO: &str = "0xAstrophile/AdiLive";
-
-// ---------------------------------------------------------------- sources
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SourceKind {
-    DisplayCapture,
-    Camera,
-    GameCapture,
-    WindowCapture,
-    CaptureCard,
-    Browser,
-    Text,
-    Image,
-    Color,
-    Chatbox,
-    Soundboard,
-    PhoneCast,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Orientation {
+    Portrait,
+    Landscape,
 }
-
-impl SourceKind {
-    pub fn all() -> [SourceKind; 12] {
-        [
-            SourceKind::DisplayCapture,
-            SourceKind::Camera,
-            SourceKind::GameCapture,
-            SourceKind::WindowCapture,
-            SourceKind::CaptureCard,
-            SourceKind::Browser,
-            SourceKind::Text,
-            SourceKind::Image,
-            SourceKind::Color,
-            SourceKind::Chatbox,
-            SourceKind::Soundboard,
-            SourceKind::PhoneCast,
-        ]
+impl Orientation {
+    /// Legacy canvas size: the 720p class. Kept so existing callers keep
+    /// compiling; new code should use `canvas_size_for` with the profile's
+    /// selected `OutputResolution` (see `Profile::canvas_size_for`).
+    pub fn canvas_size(self) -> (u32, u32) {
+        self.canvas_size_for(OutputResolution::P720)
+    }
+    pub fn canvas_size_for(self, resolution: OutputResolution) -> (u32, u32) {
+        resolution.canvas_size(self)
     }
     pub fn label(self) -> &'static str {
         match self {
-            SourceKind::DisplayCapture => "Display / Layar",
-            SourceKind::Camera => "Kamera",
-            SourceKind::GameCapture => "Game Capture",
-            SourceKind::WindowCapture => "Window Capture",
-            SourceKind::CaptureCard => "Capture Card",
-            SourceKind::Browser => "Browser",
-            SourceKind::Text => "Text",
-            SourceKind::Image => "Image",
-            SourceKind::Color => "Color",
-            SourceKind::Chatbox => "Chatbox",
-            SourceKind::Soundboard => "Soundboard",
-            SourceKind::PhoneCast => "Phone Cast",
+            Orientation::Portrait => "Portrait",
+            Orientation::Landscape => "Landscape",
         }
     }
-    /// Badge teks pendek untuk canvas (font bawaan egui tidak selalu punya emoji).
-    pub fn badge(self) -> &'static str {
+    pub fn other(self) -> Orientation {
         match self {
-            SourceKind::DisplayCapture => "DISP",
-            SourceKind::Camera => "CAM",
-            SourceKind::GameCapture => "GAME",
-            SourceKind::WindowCapture => "WIN",
-            SourceKind::CaptureCard => "CARD",
-            SourceKind::Browser => "WEB",
-            SourceKind::Text => "TXT",
-            SourceKind::Image => "IMG",
-            SourceKind::Color => "CLR",
-            SourceKind::Chatbox => "CHAT",
-            SourceKind::Soundboard => "SFX",
-            SourceKind::PhoneCast => "PHONE",
-        }
-    }
-    pub fn default_color(self) -> [u8; 3] {
-        match self {
-            SourceKind::DisplayCapture => [36, 64, 110],
-            SourceKind::Camera => [38, 92, 140],
-            SourceKind::GameCapture => [92, 44, 140],
-            SourceKind::WindowCapture => [44, 110, 92],
-            SourceKind::CaptureCard => [140, 84, 32],
-            SourceKind::Browser => [52, 72, 120],
-            SourceKind::Text => [24, 24, 28],
-            SourceKind::Image => [96, 110, 44],
-            SourceKind::Color => [254, 44, 85], // aksen pink TikTok-ish
-            SourceKind::Chatbox => [20, 24, 32],
-            SourceKind::Soundboard => [120, 52, 96],
-            SourceKind::PhoneCast => [32, 116, 120],
+            Orientation::Landscape => Orientation::Portrait,
+            Orientation::Portrait => Orientation::Landscape,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Output resolution class. The same class drives both orientations, so
+/// dual output encodes e.g. 1920x1080 landscape + 1080x1920 portrait.
+/// Default is 720p: the lightweight setting for low-spec laptops.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum OutputResolution {
+    #[default]
+    P720,
+    P1080,
+}
+impl OutputResolution {
+    pub fn all() -> [OutputResolution; 2] {
+        [OutputResolution::P720, OutputResolution::P1080]
+    }
+    /// Short class label, e.g. "720p" / "1080p".
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputResolution::P720 => "720p",
+            OutputResolution::P1080 => "1080p",
+        }
+    }
+    pub fn canvas_size(self, orientation: Orientation) -> (u32, u32) {
+        match (self, orientation) {
+            (OutputResolution::P720, Orientation::Landscape) => (1280, 720),
+            (OutputResolution::P720, Orientation::Portrait) => (720, 1280),
+            (OutputResolution::P1080, Orientation::Landscape) => (1920, 1080),
+            (OutputResolution::P1080, Orientation::Portrait) => (1080, 1920),
+        }
+    }
+    pub fn pixels(self) -> u64 {
+        let (w, h) = self.canvas_size(Orientation::Landscape);
+        w as u64 * h as u64
+    }
+}
+
+/// How heavy an output preset is relative to 720p30 (= 1.0x), for UI
+/// warnings on low-spec laptops. Dual output counts both orientations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputLoad {
+    Light,
+    Moderate,
+    Heavy,
+    VeryHeavy,
+}
+impl OutputLoad {
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputLoad::Light => "Light",
+            OutputLoad::Moderate => "Moderate",
+            OutputLoad::Heavy => "Heavy",
+            OutputLoad::VeryHeavy => "Very heavy",
+        }
+    }
+}
+
+/// One selectable output combination: resolution class + frame rate.
+/// Stored in `Profile` as the two fields `output_resolution` and `fps`
+/// (the latter predates presets), so old profile JSON keeps loading.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutputPreset {
+    pub resolution: OutputResolution,
+    pub fps: u32,
+}
+impl OutputPreset {
+    pub const P720_30: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P720,
+        fps: 30,
+    };
+    pub const P720_60: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P720,
+        fps: 60,
+    };
+    pub const P1080_30: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P1080,
+        fps: 30,
+    };
+    pub const P1080_60: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P1080,
+        fps: 60,
+    };
+    /// Default preset: 1280x720@30 landscape / 720x1280@30 portrait.
+    pub const DEFAULT: OutputPreset = OutputPreset::P720_30;
+
+    /// All presets offered in Settings, lightest first.
+    /// One step down the adaptive ladder 1080p60->1080p30->720p60->720p30.
+    pub fn step_down(self) -> Option<Self> {
+        match (self.resolution, self.fps) {
+            (OutputResolution::P1080, 60) => Some(Self::P1080_30),
+            (OutputResolution::P1080, _) => Some(Self::P720_60),
+            (OutputResolution::P720, 60) => Some(Self::P720_30),
+            _ => None,
+        }
+    }
+    pub fn all() -> [OutputPreset; 4] {
+        [
+            OutputPreset::P720_30,
+            OutputPreset::P720_60,
+            OutputPreset::P1080_30,
+            OutputPreset::P1080_60,
+        ]
+    }
+    pub fn new(resolution: OutputResolution, fps: u32) -> Self {
+        Self {
+            resolution,
+            fps: fps.clamp(1, 60),
+        }
+    }
+    /// Parse a CLI-style preset name: "720p30", "720p60", "1080p30",
+    /// "1080p60" (case-insensitive, optional '@', e.g. "1080p@60").
+    pub fn parse(s: &str) -> Option<OutputPreset> {
+        let s = s.trim().to_ascii_lowercase().replace('@', "");
+        OutputPreset::all()
+            .into_iter()
+            .find(|p| p.short_label() == s)
+    }
+    /// "720p30" / "1080p60" style label (orientation independent).
+    pub fn short_label(self) -> String {
+        format!("{}{}", self.resolution.label(), self.fps)
+    }
+    pub fn canvas_size(self, orientation: Orientation) -> (u32, u32) {
+        self.resolution.canvas_size(orientation)
+    }
+    /// Settings-row label for one orientation, e.g.
+    /// "1920 x 1080 @ 60 FPS (1080p60)".
+    pub fn label(self, orientation: Orientation) -> String {
+        let (w, h) = self.canvas_size(orientation);
+        format!("{w} x {h} @ {} FPS ({})", self.fps, self.short_label())
+    }
+    /// Canvas readout label, e.g. "1920 x 1080 | 60 FPS".
+    pub fn readout(self, orientation: Orientation) -> String {
+        let (w, h) = self.canvas_size(orientation);
+        format!("{w} x {h} | {} FPS", self.fps)
+    }
+    /// Encode load relative to a single 720p30 output (= 1.0).
+    pub fn relative_load(self, dual_output: bool) -> f32 {
+        let base = OutputResolution::P720.pixels() as f32 * 30.0;
+        let one = self.resolution.pixels() as f32 * self.fps.max(1) as f32 / base;
+        if dual_output {
+            one * 2.0
+        } else {
+            one
+        }
+    }
+    pub fn load(self, dual_output: bool) -> OutputLoad {
+        let load = self.relative_load(dual_output);
+        if load <= 1.05 {
+            OutputLoad::Light
+        } else if load <= 2.3 {
+            OutputLoad::Moderate
+        } else if load <= 4.6 {
+            OutputLoad::Heavy
+        } else {
+            OutputLoad::VeryHeavy
+        }
+    }
+    /// Warning text for the Settings UI; `None` for the light default.
+    pub fn load_warning(self, dual_output: bool) -> Option<String> {
+        let load = self.relative_load(dual_output);
+        match self.load(dual_output) {
+            OutputLoad::Light => None,
+            OutputLoad::Moderate => Some(format!(
+                "{} is about {load:.1}x the encode load of 720p30. \
+                 Fine on most laptops; watch Encoder % / dropped frames on low-spec machines.",
+                self.short_label()
+            )),
+            OutputLoad::Heavy => Some(format!(
+                "{} is about {load:.1}x the encode load of 720p30 and is heavy \
+                 for low-spec laptops: expect high CPU use and possible dropped frames. \
+                 720p30 is recommended there.",
+                self.short_label()
+            )),
+            OutputLoad::VeryHeavy => Some(format!(
+                "{} with dual output is about {load:.1}x the encode load of 720p30 \
+                 (both orientations at once) and is very heavy for low-spec laptops: \
+                 expect high CPU use and dropped frames. Use 720p30, or turn dual output off.",
+                self.short_label()
+            )),
+        }
+    }
+    /// Suggested video bitrate for this preset. Advisory only: applying a
+    /// preset does not overwrite the user's bitrate setting.
+    pub fn recommended_video_bitrate_kbps(self) -> u32 {
+        match (self.resolution, self.fps) {
+            (OutputResolution::P720, 0..=30) => 4500,
+            (OutputResolution::P720, _) => 6000,
+            (OutputResolution::P1080, 0..=30) => 6000,
+            (OutputResolution::P1080, _) => 8000,
+        }
+    }
+}
+impl Default for OutputPreset {
+    fn default() -> Self {
+        OutputPreset::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum SourceKind {
+    #[default]
+    Color,
+    Text,
+    Image,
+    DisplayCapture,
+    WindowCapture,
+    GameCapture,
+    Camera,
+    ImageSlideshow,
+    Media,
+    MobileCast,
+    Group,
+    NestedScene,
+    Browser,
+    Chatbox,
+    Counter,
+    Guest,
+    PluginOverlay,
+    IphoneUsb,
+}
+impl SourceKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SourceKind::Color => "Color Source",
+            SourceKind::Text => "Text",
+            SourceKind::Image => "Image",
+            SourceKind::DisplayCapture => "Display Capture",
+            SourceKind::WindowCapture => "Window Capture",
+            SourceKind::Camera => "Video Capture Device",
+            SourceKind::GameCapture => "Game Capture",
+            SourceKind::ImageSlideshow => "Image Slideshow",
+            SourceKind::Media => "Media Source",
+            SourceKind::MobileCast => "Mobile Cast",
+            SourceKind::Group => "Group",
+            SourceKind::NestedScene => "Scene",
+            SourceKind::Browser => "Browser Source",
+            SourceKind::Chatbox => "Chatbox Overlay",
+            SourceKind::Counter => "Counter & Timer",
+            SourceKind::Guest => "Guest Feed (Multi-Guest)",
+            SourceKind::PluginOverlay => "Plugin Overlay",
+            SourceKind::IphoneUsb => "iPhone USB",
+        }
+    }
+    pub fn all() -> [SourceKind; 18] {
+        [
+            SourceKind::DisplayCapture,
+            SourceKind::WindowCapture,
+            SourceKind::GameCapture,
+            SourceKind::Camera,
+            SourceKind::Image,
+            SourceKind::ImageSlideshow,
+            SourceKind::Media,
+            SourceKind::MobileCast,
+            SourceKind::IphoneUsb,
+            SourceKind::Group,
+            SourceKind::NestedScene,
+            SourceKind::Browser,
+            SourceKind::Chatbox,
+            SourceKind::Counter,
+            SourceKind::Guest,
+            SourceKind::PluginOverlay,
+            SourceKind::Text,
+            SourceKind::Color,
+        ]
+    }
+    pub fn is_capture(&self) -> bool {
+        matches!(
+            self,
+            SourceKind::DisplayCapture
+                | SourceKind::WindowCapture
+                | SourceKind::GameCapture
+                | SourceKind::Camera
+                | SourceKind::Media
+                | SourceKind::MobileCast
+                | SourceKind::Browser
+                | SourceKind::Guest
+                | SourceKind::PluginOverlay
+        )
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Source {
     pub id: u64,
     pub name: String,
     pub kind: SourceKind,
-    pub visible: bool,
-    pub locked: bool,
-    /// Posisi/ukuran ternormalisasi 0.0..=1.0 terhadap canvas 16:9.
+    /// normalized rect in canvas space (0..1), may exceed for crop-style placement
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    pub visible: bool,
+    pub locked: bool,
     pub opacity: f32,
-    pub text: String,
-    pub url: String,
-    pub path: String,
-    pub device: String,
     pub color: [u8; 3],
+    pub text: String,
     pub font_size: f32,
-    /// Layout khusus kanvas portrait 9:16 (pw == 0 = belum diatur,
-    /// pakai pemetaan otomatis dari layout landscape).
+    pub text_color: [u8; 3],
+    pub image_path: String,
+    /// capture target identifier: monitor index / window id / camera index (as string)
+    pub device_id: String,
+    pub device_name: String,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// crop fractions 0..0.9 from each side
+    pub crop_l: f32,
+    pub crop_t: f32,
+    pub crop_r: f32,
+    pub crop_b: f32,
+    /// filters
+    pub brightness: f32, // -1..1
+    pub contrast: f32,   // 0..2, 1 = neutral
+    pub saturation: f32, // 0..2, 1 = neutral
+    /// media (video file) source
     #[serde(default)]
-    pub px: f32,
+    pub media_path: String,
+    #[serde(default = "default_true")]
+    pub media_loop: bool,
+    #[serde(default = "default_true")]
+    pub media_playing: bool,
+    #[serde(default = "default_one")]
+    pub media_volume: f32,
+    /// group children (Group source) / empty otherwise
     #[serde(default)]
-    pub py: f32,
+    pub children: Vec<Source>,
+    /// nested scene name (NestedScene source)
     #[serde(default)]
-    pub pw: f32,
+    pub scene_ref: String,
+    /// chroma key filter
     #[serde(default)]
-    pub ph: f32,
-    /// Filter brightness per-source (0 = mati).
+    pub chroma_enabled: bool,
+    #[serde(default = "default_chroma_color")]
+    pub chroma_color: [u8; 3],
+    #[serde(default = "default_similarity")]
+    pub chroma_similarity: f32,
+    #[serde(default = "default_smoothness")]
+    pub chroma_smoothness: f32,
+    /// .cube LUT filter
     #[serde(default)]
-    pub filter_brightness: f32,
+    pub lut_path: String,
+    #[serde(default = "default_one")]
+    pub lut_strength: f32,
+    /// sharpen filter amount 0..2 (0 = off)
     #[serde(default)]
-    pub scrolling_text: bool,
-    /// Browser: muat ulang otomatis tiap N detik (0 = mati).
+    pub sharpen: f32,
+    /// rounded corners radius as fraction of min(w,h), 0..0.5
     #[serde(default)]
-    pub browser_refresh_secs: u32,
+    pub rounded_corners: f32,
+    /// border width in canvas pixels at 720p (0 = off)
+    #[serde(default)]
+    pub border_width: f32,
+    #[serde(default = "default_border_color")]
+    pub border_color: [u8; 3],
+    /// face beauty: smooth/brighten/warmth 0..1
+    #[serde(default)]
+    pub beauty_smooth: f32,
+    #[serde(default)]
+    pub beauty_brighten: f32,
+    #[serde(default)]
+    pub beauty_warmth: f32,
+    /// Face AR style (camera/media sources)
+    #[serde(default)]
+    pub face_ar: crate::extras::FaceArStyle,
+    /// chatbox/browser CSS preset
+    #[serde(default)]
+    pub css_preset: crate::extras::CssPreset,
+    /// counter label / plugin name / guest name reuse
+    #[serde(default)]
+    pub counter_label: String,
+}
+
+pub fn default_true() -> bool {
+    true
+}
+pub fn default_one() -> f32 {
+    1.0
+}
+pub fn default_chroma_color() -> [u8; 3] {
+    [0, 255, 0]
+}
+pub fn default_similarity() -> f32 {
+    0.35
+}
+pub fn default_smoothness() -> f32 {
+    0.10
+}
+pub fn default_border_color() -> [u8; 3] {
+    [47, 107, 255]
 }
 
 impl Source {
-    pub fn new(kind: SourceKind, id: u64, index: usize) -> Self {
-        let off = (index % 5) as f32 * 0.045;
+    pub fn new(id: u64, kind: SourceKind, n: usize) -> Self {
         let (x, y, w, h) = match kind {
-            SourceKind::Camera => (0.66 + off * 0.4, 0.58, 0.30, 0.36),
-            SourceKind::DisplayCapture
-            | SourceKind::GameCapture
-            | SourceKind::WindowCapture
-            | SourceKind::CaptureCard => {
-                (0.03 + off, 0.05 + off, 0.78, 0.82)
-            }
-            SourceKind::Browser => (0.05 + off, 0.06 + off, 0.62, 0.72),
-            SourceKind::Text => (0.06, 0.06 + off, 0.55, 0.14),
-            SourceKind::Image => (0.70, 0.05 + off, 0.24, 0.30),
-            SourceKind::Color => (0.0, 0.88, 1.0, 0.12),
-            SourceKind::Chatbox => (0.02, 0.30, 0.26, 0.62),
-            SourceKind::Soundboard => (0.70, 0.40 + off, 0.27, 0.30),
-            SourceKind::PhoneCast => (0.76, 0.08 + off, 0.19, 0.62),
+            SourceKind::Color => (0.0, 0.0, 1.0, 1.0),
+            SourceKind::Text => (0.08, 0.80, 0.84, 0.10),
+            SourceKind::Image => (0.15, 0.15, 0.7, 0.45),
+            SourceKind::Camera => (0.66, 0.68, 0.30, 0.28),
+            _ => (0.0, 0.0, 1.0, 1.0),
         };
-        let text = match kind {
-            SourceKind::Text => "Judul LIVE AdiLive".to_string(),
-            SourceKind::Chatbox => "Chatbox LIVE".to_string(),
-            _ => String::new(),
-        };
-        let url = match kind {
-            SourceKind::Browser => "https://www.tiktok.com".to_string(),
-            SourceKind::PhoneCast => "adilive://cast".to_string(),
-            _ => String::new(),
-        };
-        let device = match kind {
-            SourceKind::DisplayCapture => "Layar utama".to_string(),
-            SourceKind::Camera => "Kamera bawaan".to_string(),
-            SourceKind::CaptureCard => "Capture card USB".to_string(),
-            SourceKind::GameCapture => "Game fullscreen".to_string(),
-            SourceKind::WindowCapture => "Jendela aplikasi".to_string(),
-            _ => String::new(),
-        };
-        Source {
+        Self {
             id,
-            name: kind.label().to_string(),
+            name: format!("{} {}", kind.label(), n),
             kind,
-            visible: true,
-            locked: false,
             x,
             y,
             w,
             h,
+            visible: true,
+            locked: false,
             opacity: 1.0,
-            text,
-            url,
-            path: String::new(),
-            device,
-            color: kind.default_color(),
-            font_size: 28.0,
-            px: 0.0,
-            py: 0.0,
-            pw: 0.0,
-            ph: 0.0,
-            filter_brightness: 0.0,
-            scrolling_text: false,
-            browser_refresh_secs: 0,
+            color: [18, 20, 38],
+            text: "AdiLive".to_owned(),
+            font_size: 54.0,
+            text_color: [255, 255, 255],
+            image_path: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
+            flip_h: false,
+            flip_v: false,
+            crop_l: 0.0,
+            crop_t: 0.0,
+            crop_r: 0.0,
+            crop_b: 0.0,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            media_path: String::new(),
+            media_loop: true,
+            media_playing: true,
+            media_volume: 1.0,
+            children: Vec::new(),
+            scene_ref: String::new(),
+            chroma_enabled: false,
+            chroma_color: [0, 255, 0],
+            chroma_similarity: 0.35,
+            chroma_smoothness: 0.10,
+            lut_path: String::new(),
+            lut_strength: 1.0,
+            sharpen: 0.0,
+            rounded_corners: 0.0,
+            border_width: 0.0,
+            border_color: [47, 107, 255],
+            beauty_smooth: 0.0,
+            beauty_brighten: 0.0,
+            beauty_warmth: 0.0,
+            face_ar: crate::extras::FaceArStyle::Off,
+            css_preset: crate::extras::CssPreset::Default,
+            counter_label: String::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Scene {
-    pub id: u64,
     pub name: String,
     pub sources: Vec<Source>,
 }
 
-// ------------------------------------------------------------------ mixer
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MonitorMode {
-    Off,
-    MonitorOnly,
-    MonitorAndOutput,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum TransitionKind {
+    Cut,
+    Fade,
+    Slide,
+    Swipe,
+    FadeToColor,
 }
-
-impl MonitorMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            MonitorMode::Off => "Monitor: Mati",
-            MonitorMode::MonitorOnly => "Monitor: Saja",
-            MonitorMode::MonitorAndOutput => "Monitor: + Output",
-        }
-    }
-    pub fn next(self) -> Self {
-        match self {
-            MonitorMode::Off => MonitorMode::MonitorOnly,
-            MonitorMode::MonitorOnly => MonitorMode::MonitorAndOutput,
-            MonitorMode::MonitorAndOutput => MonitorMode::Off,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AudioChannel {
-    pub id: u64,
-    pub name: String,
-    pub device: String,
-    pub gain_db: f32,
-    pub muted: bool,
-    pub monitor: MonitorMode,
-    pub balance: f32, // -1 kiri .. 1 kanan
-    pub noise_suppression: bool,
-    pub compressor: bool,
-    pub limiter: bool,
-}
-
-impl AudioChannel {
-    pub fn new(id: u64, name: &str, device: &str) -> Self {
-        AudioChannel {
-            id,
-            name: name.to_string(),
-            device: device.to_string(),
-            gain_db: 0.0,
-            muted: false,
-            monitor: MonitorMode::Off,
-            balance: 0.0,
-            noise_suppression: true,
-            compressor: false,
-            limiter: true,
-        }
-    }
-    /// Faktor linear dari gain dB untuk meter/volume.
-    pub fn gain_linear(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            10f32.powf(self.gain_db / 20.0)
-        }
-    }
-}
-
-// ------------------------------------------------------------------- feed
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FeedKind {
-    Chat,
-    Gift,
-    Follow,
-    Share,
-    Join,
-    System,
-}
-
-impl FeedKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            FeedKind::Chat => "Chat",
-            FeedKind::Gift => "Gift",
-            FeedKind::Follow => "Follow",
-            FeedKind::Share => "Share",
-            FeedKind::Join => "Join",
-            FeedKind::System => "Sistem",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FeedEntry {
-    pub id: u64,
-    pub kind: FeedKind,
-    pub user: String,
-    pub text: String,
-    pub gift_name: String,
-    pub coins: u32,
-    pub pinned: bool,
-}
-
-// -------------------------------------------------------------- goody bag
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct GoodyBag {
-    pub active: bool,
-    pub coins: u32,
-    pub winners_count: u32,
-    pub duration_secs: u32,
-    pub entries: Vec<String>,
-    pub winners: Vec<String>,
-}
-
-impl GoodyBag {
-    /// Undi pemenang dari entries (tanpa duplikat). `seed` dari waktu agar
-    /// hasil tidak selalu urutan yang sama; deterministik untuk seed sama
-    /// (dipakai test).
-    pub fn draw(&mut self, seed: u64) -> Vec<String> {
-        let mut pool: Vec<String> = Vec::new();
-        for e in &self.entries {
-            if !pool.contains(e) {
-                pool.push(e.clone());
-            }
-        }
-        // Fisher-Yates dengan LCG sederhana.
-        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut next = move || {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (s >> 33) as usize
-        };
-        if pool.len() > 1 {
-            for i in (1..pool.len()).rev() {
-                let j = next() % (i + 1);
-                pool.swap(i, j);
-            }
-        }
-        let n = (self.winners_count as usize).min(pool.len());
-        self.winners = pool.into_iter().take(n).collect();
-        self.active = false;
-        self.winners.clone()
-    }
-    pub fn coins_per_winner(&self) -> u32 {
-        if self.winners.is_empty() {
-            0
-        } else {
-            self.coins / self.winners.len() as u32
-        }
-    }
-}
-
-// --------------------------------------------------------------- settings
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    // Tab 1 — Umum
-    pub language: String,
-    pub auto_save: bool,
-    pub start_studio_mode: bool,
-    pub ui_scale: f32,
-    // Tab 2 — Stream
-    pub stream_title: String,
-    pub bitrate_kbps: u32,
-    // Tab 3 — Output / Rekaman
-    pub output_dir: String,
-    pub rec_format: String, // "mp4" | "webm"
-    pub rec_bitrate_kbps: u32,
-    pub rec_fps: u32,
-    pub filename_prefix: String,
-    pub rec_orientation: String, // "16:9" | "9:16"
-    pub rec_audio_bitrate_kbps: u32,
-    // Tab 4 — Video
-    // Tab 6 — Adaptif
-    pub eco_mode: bool,
-    pub game_perf_mode: bool,
-    pub remote_port: u32,
-    // Tab 5 — Audio
-    pub master_gain_db: f32,
-    // Tab 6 — Hotkeys (di dalam aplikasi)
-    pub hotkey_live: String,
-    pub hotkey_record: String,
-    pub hotkey_pause: String,
-    pub hotkey_transition: String,
-    // Tab 7 — Akun TikTok
-    pub tiktok_username: String,
-    // Tab 8 — Overlay / Chat
-    pub chatbox_font_size: f32,
-    pub show_gift_banner: bool,
-    pub show_viewer_count: bool,
-    pub watermark_text: String,
-    pub sim_feed_enabled: bool,
-    // Tab 9 — Tentang / Update
-    pub repo: String,
-    pub auto_check_update: bool,
-    pub skipped_update_version: String,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            language: "Bahasa Indonesia".into(),
-            auto_save: true,
-            start_studio_mode: false,
-            ui_scale: 1.0,
-            stream_title: "LIVE AdiLive".into(),
-            bitrate_kbps: 4500,
-            output_dir: String::new(), // diisi app: <data_dir>/recordings
-            rec_format: "mp4".into(),
-            rec_bitrate_kbps: 6000,
-            rec_fps: 30,
-            filename_prefix: "AdiLive".into(),
-            rec_orientation: "16:9".into(),
-            rec_audio_bitrate_kbps: 128,
-            eco_mode: false,
-            game_perf_mode: false,
-            remote_port: 8765,
-            master_gain_db: 0.0,
-            hotkey_live: "Ctrl+L".into(),
-            hotkey_record: "Ctrl+R".into(),
-            hotkey_pause: "Ctrl+P".into(),
-            hotkey_transition: "Ctrl+T".into(),
-            tiktok_username: String::new(),
-            chatbox_font_size: 14.0,
-            show_gift_banner: true,
-            show_viewer_count: true,
-            watermark_text: "AdiLive".into(),
-            sim_feed_enabled: false,
-            repo: DEFAULT_REPO.into(),
-            auto_check_update: false,
-            skipped_update_version: String::new(),
-        }
-    }
-}
-
-pub const SETTINGS_TABS: [&str; 9] = [
-    "Umum",
-    "Siaran",
-    "Keluaran",
-    "Audio",
-    "Video",
-    "Adaptif",
-    "Pintasan",
-    "Pembaruan",
-    "Tentang",
-];
-
-// -------------------------------------------------------------- app state
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AppState {
-    pub scenes: Vec<Scene>,
-    pub preview_scene_id: u64,
-    pub program_scene_id: u64,
-    pub selected_source_id: Option<u64>,
-    pub mixer: Vec<AudioChannel>,
-    pub settings: Settings,
-    pub studio_mode: bool,
-    pub transition_kind: String, // Cut | Fade | Slide
-    pub transition_ms: u32,
-    pub coin_balance: u32,
-    pub goody_history: Vec<String>,
-    pub pinned_text: String,
-    #[serde(default)]
-    pub welcomed: bool,
-    pub next_id: u64,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new_default()
-    }
-}
-
-impl AppState {
-    pub fn new_default() -> Self {
-        let mut st = AppState {
-            scenes: Vec::new(),
-            preview_scene_id: 0,
-            program_scene_id: 0,
-            selected_source_id: None,
-            mixer: Vec::new(),
-            settings: Settings::default(),
-            studio_mode: false,
-            transition_kind: "Fade".into(),
-            transition_ms: 300,
-            coin_balance: 0,
-            goody_history: Vec::new(),
-            pinned_text: String::new(),
-            welcomed: false,
-            next_id: 1,
-        };
-        // Scene 1: LIVE utama
-        let s1 = st.alloc_id();
-        let mut scene1 = Scene {
-            id: s1,
-            name: "LIVE Utama".into(),
-            sources: Vec::new(),
-        };
-        for (i, kind) in [
-            SourceKind::GameCapture,
-            SourceKind::Camera,
-            SourceKind::Text,
-            SourceKind::Chatbox,
-            SourceKind::Color,
+impl TransitionKind {
+    pub fn all() -> [TransitionKind; 5] {
+        [
+            TransitionKind::Cut,
+            TransitionKind::Fade,
+            TransitionKind::Slide,
+            TransitionKind::Swipe,
+            TransitionKind::FadeToColor,
         ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = st.alloc_id();
-            let mut src = Source::new(kind, id, i);
-            if kind == SourceKind::GameCapture {
-                src.name = "Layar / Game".into();
-            }
-            if kind == SourceKind::Color {
-                src.name = "Bar bawah".into();
-            }
-            scene1.sources.push(src);
-        }
-        // Scene 2: ngobrol (kamera besar + chatbox)
-        let s2 = st.alloc_id();
-        let mut scene2 = Scene {
-            id: s2,
-            name: "Ngobrol".into(),
-            sources: Vec::new(),
-        };
-        for (i, kind) in [SourceKind::Camera, SourceKind::Chatbox, SourceKind::Text]
-            .into_iter()
-            .enumerate()
-        {
-            let id = st.alloc_id();
-            let mut src = Source::new(kind, id, i);
-            if kind == SourceKind::Camera {
-                src.x = 0.30;
-                src.y = 0.06;
-                src.w = 0.66;
-                src.h = 0.86;
-            }
-            if kind == SourceKind::Text {
-                src.text = "Ngobrol santai".into();
-            }
-            scene2.sources.push(src);
-        }
-        // Scene 3: jeda / BRB
-        let s3 = st.alloc_id();
-        let mut scene3 = Scene {
-            id: s3,
-            name: "Jeda (BRB)".into(),
-            sources: Vec::new(),
-        };
-        for (i, kind) in [SourceKind::Color, SourceKind::Text, SourceKind::Soundboard]
-            .into_iter()
-            .enumerate()
-        {
-            let id = st.alloc_id();
-            let mut src = Source::new(kind, id, i);
-            if kind == SourceKind::Color {
-                src.x = 0.0;
-                src.y = 0.0;
-                src.w = 1.0;
-                src.h = 1.0;
-                src.color = [18, 20, 30];
-                src.name = "Latar jeda".into();
-            }
-            if kind == SourceKind::Text {
-                src.x = 0.18;
-                src.y = 0.38;
-                src.w = 0.64;
-                src.h = 0.20;
-                src.text = "Sebentar ya, lagi jeda".into();
-                src.font_size = 40.0;
-            }
-            scene3.sources.push(src);
-        }
-        st.selected_source_id = scene1.sources.get(1).map(|s| s.id);
-        st.scenes = vec![scene1, scene2, scene3];
-        st.preview_scene_id = s2;
-        st.program_scene_id = s1;
-        for (name, dev) in [
-            ("Mikrofon", "Mikrofon bawaan"),
-            ("Audio Desktop", "Audio desktop"),
-        ] {
-            let id = st.alloc_id();
-            st.mixer.push(AudioChannel::new(id, name, dev));
-        }
-        st
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            TransitionKind::Cut => "Cut",
+            TransitionKind::Fade => "Fade",
+            TransitionKind::Slide => "Slide",
+            TransitionKind::Swipe => "Swipe",
+            TransitionKind::FadeToColor => "Fade to Color",
+        }
+    }
+}
 
-    pub fn alloc_id(&mut self) -> u64 {
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SoundPad {
+    pub name: String,
+    pub path: String,
+    pub volume: f32,
+}
+pub fn default_soundboard() -> Vec<SoundPad> {
+    // 12 built-in pads synthesized by AdiLive itself (CC0, no
+    // third-party samples); path "builtin:<name>" is rendered by
+    // audio::synth_builtin_pad. Users can replace with own files.
+    crate::audio::BUILTIN_PADS
+        .iter()
+        .map(|name| SoundPad {
+            name: name.to_string(),
+            path: format!("builtin:{name}"),
+            volume: 0.8,
+        })
+        .collect()
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Profile {
+    pub orientation: Orientation,
+    pub scenes: Vec<Scene>,
+    pub active_scene: usize,
+    pub mic_volume: f32,     // linear gain 0..2
+    pub desktop_volume: f32, // linear gain 0..2
+    pub mic_muted: bool,
+    pub desktop_muted: bool,
+    pub mic_device: String,
+    pub desktop_device: String,
+    pub next_id: u64,
+    pub transition: TransitionKind,
+    pub transition_ms: u32,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub fps: u32,
+    /// output resolution class (720p default / 1080p); absent in profiles
+    /// saved before presets existed, hence the serde default
+    #[serde(default)]
+    pub output_resolution: OutputResolution,
+    pub record_dir: String,
+    pub rtmp_url: String,
+    /// stream key is NOT persisted unless user explicitly enables this
+    pub remember_stream_key: bool,
+    #[serde(default = "default_soundboard")]
+    pub soundboard: Vec<SoundPad>,
+    /// dual simultaneous output: also encode/record/stream the other orientation
+    #[serde(default)]
+    pub dual_output: bool,
+    #[serde(default)]
+    pub dual_rtmp_url: String,
+    /// per-app audio: Windows process id for WASAPI process loopback (0 = all desktop)
+    #[serde(default)]
+    pub desktop_app_pid: u32,
+    #[serde(default)]
+    pub desktop_app_name: String,
+    #[serde(default)]
+    pub broadcast_title: String,
+    #[serde(default)]
+    pub broadcast_category: String,
+    #[serde(default)]
+    pub broadcast_topic: String,
+    #[serde(default = "default_true")]
+    pub alert_box: bool,
+    #[serde(default = "default_true")]
+    pub viewer_wishes: bool,
+    #[serde(default)]
+    pub virtual_camera: bool,
+    /// recording container: mp4 | mkv | flv
+    #[serde(default = "default_record_format")]
+    pub record_format: String,
+    /// multi-track recording (mix + mic + desktop + extras tracks)
+    #[serde(default)]
+    pub multitrack: bool,
+    /// replay buffer seconds (0 = off)
+    #[serde(default)]
+    pub replay_secs: u32,
+    /// YouTube double stream (key is session-only, never persisted)
+    #[serde(default)]
+    pub youtube_enabled: bool,
+    /// encoder preference: auto | hardware | software
+    #[serde(default = "default_encoder_pref")]
+    pub encoder_pref: String,
+    #[serde(default)]
+    pub pro_audio: crate::extras::ProAudio,
+    #[serde(default)]
+    pub tts_enabled: bool,
+    #[serde(default)]
+    pub web_remote_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub web_remote_port: u16,
+    #[serde(default)]
+    pub auto_scene_enabled: bool,
+    #[serde(default)]
+    pub auto_scene_rules: Vec<crate::extras::AutoSceneRule>,
+    #[serde(default)]
+    pub reastream_enabled: bool,
+    #[serde(default = "default_reastream_identifier")]
+    pub reastream_identifier: String,
+    /// Path to the user's own official ReaStream VST2 DLL (ReaPlugs);
+    /// hosted in the isolated AdiLive-VstHost helper process.
+    #[serde(default)]
+    pub reastream_vst_path: String,
+    /// UI language: false = English, true = Bahasa Indonesia
+    #[serde(default)]
+    pub language_id: bool,
+    /// UI scale percent (100/110/125/150), Ctrl+0 resets to 100
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u32,
+    /// Memory Guard lowers preview detail under RAM pressure
+    #[serde(default = "default_true")]
+    pub memory_guard_enabled: bool,
+    /// update version the user chose to skip ("" = none)
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Hand-rolled QR login lockout (unix seconds, 0 = none). Set
+    /// when the platform rate-limits QR attempts so restarting the
+    /// app cannot immediately burn more attempts.
+    #[serde(default)]
+    pub qr_cooldown_until_unix: i64,
+    /// system UI font family name ("" = AdiLive default)
+    #[serde(default)]
+    pub ui_font_family: String,
+    /// bindable hotkeys: action -> "Ctrl+Shift+L" (24 actions)
+    #[serde(default = "default_hotkeys")]
+    pub hotkeys: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub auto_adapt_enabled: bool,
+    /// Live Feed event filter: all | chat | gifts | activity
+    #[serde(default = "default_live_feed_filter")]
+    pub live_feed_filter: String,
+    /// Live Feed event text size in px
+    #[serde(default = "default_live_feed_font_px")]
+    pub live_feed_font_px: f32,
+    #[serde(default = "default_true")]
+    pub live_feed_show_join: bool,
+    /// Built-in soundboard pad played on gift ("" = off)
+    #[serde(default)]
+    pub alert_sound_gift: String,
+    /// Built-in soundboard pad played on follow ("" = off)
+    #[serde(default)]
+    pub alert_sound_follow: String,
+    /// Custom CSS for Alert Box / Chatbox overlays (subset, stored only)
+    #[serde(default)]
+    pub alert_custom_css: String,
+    /// Comma-separated usernames TTS must never read aloud
+    #[serde(default)]
+    pub tts_blocked_users: String,
+    /// Live Feed pop-out window options
+    #[serde(default = "default_popout_opacity")]
+    pub popout_opacity: f32,
+    #[serde(default = "default_true")]
+    pub popout_always_on_top: bool,
+    #[serde(default)]
+    pub popout_click_through: bool,
+    #[serde(default)]
+    pub pin_join_bar: bool,
+    #[serde(default = "default_chatbox_message_limit")]
+    pub chatbox_message_limit: u32,
+}
+pub fn default_live_feed_filter() -> String { "all".into() }
+pub fn default_live_feed_font_px() -> f32 { 11.5 }
+pub fn default_popout_opacity() -> f32 { 1.0 }
+pub fn default_chatbox_message_limit() -> u32 { 30 }
+pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
+    crate::extras::default_hotkey_map()
+}
+pub fn default_ui_scale_percent() -> u32 {
+    100
+}
+
+pub fn default_record_format() -> String {
+    "mp4".into()
+}
+pub fn default_encoder_pref() -> String {
+    "auto".into()
+}
+pub fn default_reastream_identifier() -> String {
+    "default".into()
+}
+pub fn default_remote_port() -> u16 {
+    8765
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        let mut p = Self {
+            orientation: Orientation::Landscape,
+            scenes: vec![],
+            active_scene: 0,
+            mic_volume: 1.0,
+            desktop_volume: 1.0,
+            mic_muted: false,
+            desktop_muted: false,
+            mic_device: String::new(),
+            desktop_device: String::new(),
+            next_id: 1,
+            transition: TransitionKind::Fade,
+            transition_ms: 300,
+            video_bitrate_kbps: 4500,
+            audio_bitrate_kbps: 128,
+            fps: 30,
+            output_resolution: OutputResolution::P720,
+            record_dir: String::new(),
+            rtmp_url: String::new(),
+            remember_stream_key: false,
+            soundboard: default_soundboard(),
+            dual_output: false,
+            dual_rtmp_url: String::new(),
+            desktop_app_pid: 0,
+            desktop_app_name: String::new(),
+            broadcast_title: String::new(),
+            broadcast_category: String::new(),
+            broadcast_topic: String::new(),
+            alert_box: true,
+            viewer_wishes: true,
+            virtual_camera: false,
+            record_format: default_record_format(),
+            multitrack: false,
+            replay_secs: 0,
+            youtube_enabled: false,
+            encoder_pref: default_encoder_pref(),
+            pro_audio: crate::extras::ProAudio::default(),
+            tts_enabled: false,
+            web_remote_enabled: false,
+            web_remote_port: default_remote_port(),
+            auto_scene_enabled: false,
+            auto_scene_rules: Vec::new(),
+            reastream_enabled: false,
+            reastream_identifier: default_reastream_identifier(),
+            reastream_vst_path: String::new(),
+            language_id: false,
+            ui_scale_percent: 100,
+            memory_guard_enabled: true,
+            skipped_update_version: String::new(),
+            auto_check_updates: true,
+            qr_cooldown_until_unix: 0,
+            ui_font_family: String::new(),
+            hotkeys: default_hotkeys(),
+            auto_adapt_enabled: false,
+            live_feed_filter: default_live_feed_filter(),
+            live_feed_font_px: default_live_feed_font_px(),
+            live_feed_show_join: true,
+            alert_sound_gift: String::new(),
+            alert_sound_follow: String::new(),
+            alert_custom_css: String::new(),
+            tts_blocked_users: String::new(),
+            popout_opacity: default_popout_opacity(),
+            popout_always_on_top: true,
+            popout_click_through: false,
+            pin_join_bar: false,
+            chatbox_message_limit: default_chatbox_message_limit(),
+        };
+        let mut main = Scene {
+            name: "Main".into(),
+            sources: vec![],
+        };
+        let mut bg = p.new_source(SourceKind::Color);
+        bg.name = "Background".into();
+        bg.color = [11, 14, 20];
+        main.sources.push(bg);
+        main.sources.push(p.new_source(SourceKind::DisplayCapture));
+        let mut cam = p.new_source(SourceKind::Camera);
+        cam.rounded_corners = 8.0;
+        main.sources.push(cam);
+        let mut title = p.new_source(SourceKind::Text);
+        title.text = "Welcome to my LIVE".into();
+        title.font_size = 36.0;
+        title.x = 0.04;
+        title.y = 0.88;
+        title.w = 0.60;
+        title.h = 0.08;
+        main.sources.push(title);
+        let mut brb = Scene {
+            name: "Be Right Back".into(),
+            sources: vec![],
+        };
+        let mut bg2 = p.new_source(SourceKind::Color);
+        bg2.color = [24, 18, 44];
+        brb.sources.push(bg2);
+        let mut t2 = p.new_source(SourceKind::Text);
+        t2.text = "Be right back".into();
+        t2.y = 0.44;
+        brb.sources.push(t2);
+        p.scenes = vec![main, brb];
+        p
+    }
+}
+
+impl Profile {
+    pub fn new_source(&mut self, kind: SourceKind) -> Source {
         let id = self.next_id;
         self.next_id += 1;
-        id
+        Source::new(id, kind, id as usize)
+    }
+    pub fn scene(&self) -> &Scene {
+        &self.scenes[self.active_scene.min(self.scenes.len().saturating_sub(1))]
     }
 
-    pub fn scene(&self, id: u64) -> Option<&Scene> {
-        self.scenes.iter().find(|s| s.id == id)
+    /// Frame rate actually used for output (guards against a hand-edited
+    /// or legacy profile value outside the supported range).
+    pub fn effective_fps(&self) -> u32 {
+        self.fps.clamp(1, 60)
     }
-    pub fn scene_mut(&mut self, id: u64) -> Option<&mut Scene> {
-        self.scenes.iter_mut().find(|s| s.id == id)
+    /// Currently selected output preset (resolution class + fps).
+    pub fn output_preset(&self) -> OutputPreset {
+        OutputPreset::new(self.output_resolution, self.effective_fps())
     }
-    pub fn preview_scene(&self) -> Option<&Scene> {
-        self.scene(self.preview_scene_id)
-            .or_else(|| self.scenes.first())
+    /// Apply a preset from Settings. Takes effect the next time output
+    /// starts; a running output is restarted by the engine. Does not
+    /// change the user's bitrate (see
+    /// `OutputPreset::recommended_video_bitrate_kbps` for a UI hint).
+    pub fn set_output_preset(&mut self, preset: OutputPreset) {
+        self.output_resolution = preset.resolution;
+        self.fps = preset.fps.clamp(1, 60);
     }
-    pub fn program_scene(&self) -> Option<&Scene> {
-        self.scene(self.program_scene_id)
-            .or_else(|| self.scenes.first())
+    /// Snap a legacy fps value (e.g. 24 from the old FPS radio row) to the
+    /// nearest preset fps so exactly one Settings preset is selected.
+    /// Call once after loading a profile; output itself honors any fps
+    /// in 1..=60 even without this.
+    pub fn normalize_output_preset(&mut self) {
+        self.fps = if self.fps > 45 { 60 } else { 30 };
     }
-
-    pub fn add_scene(&mut self) -> u64 {
-        let id = self.alloc_id();
-        let n = self.scenes.len() + 1;
-        self.scenes.push(Scene {
-            id,
-            name: format!("Scene {n}"),
-            sources: Vec::new(),
-        });
-        self.preview_scene_id = id;
-        id
+    /// Canvas size for the profile's orientation at the selected class.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.canvas_size_for(self.orientation)
     }
-
-    pub fn duplicate_scene(&mut self, id: u64) -> Option<u64> {
-        let orig = self.scene(id)?.clone();
-        let new_id = self.alloc_id();
-        let mut copy = Scene {
-            id: new_id,
-            name: format!("{} (salinan)", orig.name),
-            sources: Vec::new(),
-        };
-        for mut src in orig.sources {
-            src.id = self.alloc_id();
-            copy.sources.push(src);
-        }
-        let pos = self.scenes.iter().position(|s| s.id == id).unwrap_or(0);
-        self.scenes.insert(pos + 1, copy);
-        self.preview_scene_id = new_id;
-        Some(new_id)
+    /// Canvas size for one orientation at the selected class. Dual output
+    /// uses this for both orientations, so both follow the chosen class.
+    pub fn canvas_size_for(&self, orientation: Orientation) -> (u32, u32) {
+        self.output_resolution.canvas_size(orientation)
     }
-
-    /// Hapus scene; menolak menghapus scene terakhir. Mengembalikan true bila terhapus.
-    pub fn delete_scene(&mut self, id: u64) -> bool {
-        if self.scenes.len() <= 1 {
-            return false;
-        }
-        let before = self.scenes.len();
-        self.scenes.retain(|s| s.id != id);
-        if self.scenes.len() == before {
-            return false;
-        }
-        self.ensure_valid();
-        true
+    /// Readout for the canvas row, e.g. "1920 x 1080 | 60 FPS".
+    pub fn output_readout(&self) -> String {
+        self.output_preset().readout(self.orientation)
     }
-
-    pub fn move_scene(&mut self, id: u64, delta: isize) -> bool {
-        move_item(&mut self.scenes, |s| s.id == id, delta)
+    pub fn output_readout_for(&self, orientation: Orientation) -> String {
+        self.output_preset().readout(orientation)
     }
-
-    pub fn add_source(&mut self, scene_id: u64, kind: SourceKind) -> Option<u64> {
-        let id = self.alloc_id();
-        let scene = self.scene_mut(scene_id)?;
-        let index = scene.sources.len();
-        let mut src = Source::new(kind, id, index);
-        // Nama unik sederhana: "Kamera 2" bila sudah ada.
-        let base = src.name.clone();
-        let count = scene.sources.iter().filter(|s| s.name.starts_with(&base)).count();
-        if count > 0 {
-            src.name = format!("{base} {}", count + 1);
-        }
-        scene.sources.push(src);
-        self.selected_source_id = Some(id);
-        Some(id)
+    /// Load warning for the current preset + dual-output combination,
+    /// for display in Settings; `None` at the light 720p30 default.
+    pub fn output_load_warning(&self) -> Option<String> {
+        self.output_preset().load_warning(self.dual_output)
     }
-
-    pub fn delete_source(&mut self, scene_id: u64, source_id: u64) -> bool {
-        let Some(scene) = self.scene_mut(scene_id) else {
-            return false;
-        };
-        let before = scene.sources.len();
-        scene.sources.retain(|s| s.id != source_id);
-        if scene.sources.len() == before {
-            return false;
-        }
-        if self.selected_source_id == Some(source_id) {
-            self.selected_source_id = None;
-        }
-        true
-    }
-
-    pub fn duplicate_source(&mut self, scene_id: u64, source_id: u64) -> Option<u64> {
-        let new_id = self.alloc_id();
-        let scene = self.scene_mut(scene_id)?;
-        let pos = scene.sources.iter().position(|s| s.id == source_id)?;
-        let mut copy = scene.sources[pos].clone();
-        copy.id = new_id;
-        copy.name = format!("{} (salinan)", copy.name);
-        copy.x = (copy.x + 0.03).min(0.95);
-        copy.y = (copy.y + 0.03).min(0.95);
-        scene.sources.insert(pos + 1, copy);
-        self.selected_source_id = Some(new_id);
-        Some(new_id)
-    }
-
-    pub fn move_source(&mut self, scene_id: u64, source_id: u64, delta: isize) -> bool {
-        let Some(scene) = self.scene_mut(scene_id) else {
-            return false;
-        };
-        move_item(&mut scene.sources, |s| s.id == source_id, delta)
-    }
-
-    pub fn selected_source(&self, scene_id: u64) -> Option<&Source> {
-        let id = self.selected_source_id?;
-        self.scene(scene_id)?.sources.iter().find(|s| s.id == id)
-    }
-
-    /// Perbaiki referensi yang menggantung (mis. setelah hapus / file lama).
-    pub fn ensure_valid(&mut self) {
-        // Migrasi v1.1.2: buang source/channel yang tidak punya jalur nyata,
-        // dan paksa bahasa Indonesia (opsi English lama hanya sebagian label).
-        self.settings.language = "Bahasa Indonesia".into();
-        for scene in &mut self.scenes {
-            scene.sources.retain(|s| s.kind != SourceKind::PhoneCast);
-        }
-        self.mixer.retain(|c| {
-            !((c.name == "Phone Cast" && c.device == "Phone Cast")
-                || (c.name == "Musik / Soundboard" && c.device == "Soundboard AdiLive"))
-        });
-        if self.mixer.is_empty() {
-            let id = self.alloc_id();
-            self.mixer.push(AudioChannel::new(id, "Mikrofon", "Mikrofon bawaan"));
-        }
-        if self.scenes.is_empty() {
-            *self = AppState::new_default();
-            return;
-        }
-        if self.scene(self.preview_scene_id).is_none() {
-            self.preview_scene_id = self.scenes[0].id;
-        }
-        if self.scene(self.program_scene_id).is_none() {
-            self.program_scene_id = self.scenes[0].id;
-        }
-        if let Some(sel) = self.selected_source_id {
-            let exists = self
-                .scenes
-                .iter()
-                .any(|sc| sc.sources.iter().any(|s| s.id == sel));
-            if !exists {
-                self.selected_source_id = None;
-            }
-        }
-        let max_id = self
-            .scenes
-            .iter()
-            .flat_map(|sc| {
-                std::iter::once(sc.id).chain(sc.sources.iter().map(|s| s.id))
-            })
-            .chain(self.mixer.iter().map(|c| c.id))
-            .max()
-            .unwrap_or(0);
-        if self.next_id <= max_id {
-            self.next_id = max_id + 1;
-        }
-    }
-}
-
-fn move_item<T>(v: &mut Vec<T>, pred: impl Fn(&T) -> bool, delta: isize) -> bool {
-    let Some(pos) = v.iter().position(|x| pred(x)) else {
-        return false;
-    };
-    let new_pos = pos as isize + delta;
-    if new_pos < 0 || new_pos as usize >= v.len() {
-        return false;
-    }
-    v.swap(pos, new_pos as usize);
-    true
-}
-
-// ------------------------------------------------------------ persistence
-
-/// Folder data: `--data-dir` / env `ADILIVE_DATA_DIR` ditangani pemanggil;
-/// di sini default per-OS.
-pub fn default_data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("ADILIVE_DATA_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    // Portable build: a portable.txt marker next to the executable keeps
-    // settings/recordings in a data/ folder beside it (no install needed).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("portable.txt").exists() {
-                return dir.join("data");
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join(APP_NAME);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("adilive");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/adilive");
-    }
-    PathBuf::from(".adilive")
-}
-
-pub fn config_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("adilive.json")
-}
-
-pub fn save_state(state: &AppState, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("gagal membuat folder {}: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("gagal serialisasi JSON: {e}"))?;
-    // Tulis ke file sementara lalu rename agar tidak korup bila crash.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("gagal menulis {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("gagal menyimpan {}: {e}", path.display()))?;
-    Ok(())
-}
-
-/// Ok(None) = file belum ada. Err = file ada tapi rusak (pemanggil membackup).
-pub fn load_state(path: &Path) -> Result<Option<AppState>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("gagal membaca {}: {e}", path.display()))?;
-    let mut state: AppState = serde_json::from_str(&text)
-        .map_err(|e| format!("JSON rusak di {}: {e}", path.display()))?;
-    state.ensure_valid();
-    Ok(Some(state))
 }
 
 #[cfg(test)]
@@ -860,102 +867,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_state_valid() {
-        let st = AppState::new_default();
-        assert_eq!(st.scenes.len(), 3);
-        assert!(st.preview_scene().is_some());
-        assert!(st.program_scene().is_some());
-        assert_eq!(st.mixer.len(), 2);
-        assert_eq!(SETTINGS_TABS.len(), 9);
-        assert_eq!(SourceKind::all().len(), 12);
-    }
-
-    #[test]
-    fn scene_and_source_crud() {
-        let mut st = AppState::new_default();
-        let sid = st.add_scene();
-        assert_eq!(st.scenes.len(), 4);
-        let src = st.add_source(sid, SourceKind::Camera).unwrap();
-        let src2 = st.add_source(sid, SourceKind::Camera).unwrap();
-        assert_ne!(src, src2);
-        // nama unik
-        let names: Vec<_> = st
-            .scene(sid)
-            .unwrap()
-            .sources
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        assert_eq!(names, vec!["Kamera".to_string(), "Kamera 2".to_string()]);
-        assert!(st.move_source(sid, src2, -1));
-        assert_eq!(st.scene(sid).unwrap().sources[0].id, src2);
-        assert!(!st.move_source(sid, src2, -1)); // sudah paling atas
-        let dup = st.duplicate_source(sid, src).unwrap();
-        assert_eq!(st.scene(sid).unwrap().sources.len(), 3);
-        assert!(st.delete_source(sid, dup));
-        let scene_dup = st.duplicate_scene(sid).unwrap();
-        assert_eq!(st.scenes.len(), 5);
-        assert!(st.delete_scene(scene_dup));
-        assert!(st.delete_scene(sid));
-        // tidak boleh hapus scene terakhir
-        while st.scenes.len() > 1 {
-            let id = st.scenes[0].id;
-            assert!(st.delete_scene(id));
-        }
-        let last = st.scenes[0].id;
-        assert!(!st.delete_scene(last));
-        st.ensure_valid();
-        assert!(st.program_scene().is_some());
-    }
-
-    #[test]
-    fn persistence_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("adilive-test-{}", std::process::id()));
-        let path = config_path(&dir);
-        let mut st = AppState::new_default();
-        st.settings.stream_title = "Tes judul".into();
-        st.coin_balance = 777;
-        save_state(&st, &path).unwrap();
-        let loaded = load_state(&path).unwrap().unwrap();
-        assert_eq!(loaded.settings.stream_title, "Tes judul");
-        assert_eq!(loaded.coin_balance, 777);
-        assert_eq!(loaded.scenes.len(), st.scenes.len());
-        // file rusak -> Err, bukan panic
-        std::fs::write(&path, "{bukan json").unwrap();
-        assert!(load_state(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn goody_draw_unique_and_deterministic() {
-        let mut bag = GoodyBag {
-            active: true,
-            coins: 300,
-            winners_count: 2,
-            duration_secs: 60,
-            entries: vec!["a".into(), "b".into(), "a".into(), "c".into()],
-            winners: Vec::new(),
-        };
-        let w1 = bag.draw(42);
-        assert_eq!(w1.len(), 2);
-        assert_ne!(w1[0], w1[1]);
-        assert!(!bag.active);
-        assert_eq!(bag.coins_per_winner(), 150);
-        let mut bag2 = bag.clone();
-        bag2.active = true;
-        assert_eq!(bag2.draw(42), w1);
-    }
-
-    #[test]
-    fn monitor_cycle_and_gain() {
-        assert_eq!(MonitorMode::Off.next(), MonitorMode::MonitorOnly);
+    fn preset_canvas_sizes_both_orientations() {
         assert_eq!(
-            MonitorMode::MonitorAndOutput.next(),
-            MonitorMode::Off
+            OutputPreset::P720_30.canvas_size(Orientation::Landscape),
+            (1280, 720)
         );
-        let mut ch = AudioChannel::new(1, "Mic", "dev");
-        assert!((ch.gain_linear() - 1.0).abs() < 0.001);
-        ch.muted = true;
-        assert_eq!(ch.gain_linear(), 0.0);
+        assert_eq!(
+            OutputPreset::P720_30.canvas_size(Orientation::Portrait),
+            (720, 1280)
+        );
+        assert_eq!(
+            OutputPreset::P1080_60.canvas_size(Orientation::Landscape),
+            (1920, 1080)
+        );
+        assert_eq!(
+            OutputPreset::P1080_60.canvas_size(Orientation::Portrait),
+            (1080, 1920)
+        );
+        // intermediate presets share the same sizes, only fps differs
+        assert_eq!(
+            OutputPreset::P720_60.canvas_size(Orientation::Landscape),
+            (1280, 720)
+        );
+        assert_eq!(
+            OutputPreset::P1080_30.canvas_size(Orientation::Portrait),
+            (1080, 1920)
+        );
+        assert_eq!(OutputPreset::DEFAULT, OutputPreset::P720_30);
+        assert_eq!(OutputPreset::all().len(), 4);
+    }
+
+    #[test]
+    fn profile_default_is_light_720p30_and_preset_round_trips() {
+        let mut p = Profile::default();
+        assert_eq!(p.output_preset(), OutputPreset::P720_30);
+        assert_eq!(p.canvas_size(), (1280, 720));
+        assert_eq!(p.canvas_size_for(Orientation::Portrait), (720, 1280));
+        assert_eq!(p.output_readout(), "1280 x 720 | 30 FPS");
+        assert_eq!(p.output_load_warning(), None);
+
+        p.set_output_preset(OutputPreset::P1080_60);
+        assert_eq!(p.output_resolution, OutputResolution::P1080);
+        assert_eq!(p.fps, 60);
+        assert_eq!(p.canvas_size(), (1920, 1080));
+        // dual output's other orientation follows the same class
+        assert_eq!(p.canvas_size_for(Orientation::Portrait), (1080, 1920));
+        assert_eq!(p.output_readout(), "1920 x 1080 | 60 FPS");
+        assert_eq!(
+            p.output_readout_for(Orientation::Portrait),
+            "1080 x 1920 | 60 FPS"
+        );
+        let warning = p.output_load_warning().expect("1080p60 must warn");
+        assert!(warning.contains("4.5x"), "{warning}");
+        p.dual_output = true;
+        let warning = p.output_load_warning().expect("dual 1080p60 must warn");
+        assert!(warning.contains("9.0x"), "{warning}");
+        assert_eq!(p.output_preset().load(true), OutputLoad::VeryHeavy);
+        // applying a preset must not clobber the user's bitrate
+        assert_eq!(p.video_bitrate_kbps, 4500);
+        assert_eq!(
+            OutputPreset::P1080_60.recommended_video_bitrate_kbps(),
+            8000
+        );
+    }
+
+    #[test]
+    fn legacy_profile_json_without_resolution_loads_as_720p() {
+        // Serialize a current profile, strip the new field, reload: this is
+        // exactly the shape of profiles saved before presets existed.
+        let mut p = Profile::default();
+        p.fps = 60;
+        let mut value = serde_json::to_value(&p).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("output_resolution")
+            .expect("field present in new JSON");
+        let loaded: Profile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.output_resolution, OutputResolution::P720);
+        // the legacy fps value is preserved, so 720p60 is selected
+        assert_eq!(loaded.output_preset(), OutputPreset::P720_60);
+
+        // legacy 24 fps still loads and outputs; normalize snaps to a preset
+        let mut p24 = Profile::default();
+        p24.fps = 24;
+        let mut value = serde_json::to_value(&p24).unwrap();
+        value.as_object_mut().unwrap().remove("output_resolution");
+        let mut loaded: Profile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.effective_fps(), 24);
+        loaded.normalize_output_preset();
+        assert_eq!(loaded.output_preset(), OutputPreset::P720_30);
+    }
+
+    #[test]
+    fn preset_parse_and_labels() {
+        assert_eq!(OutputPreset::parse("1080p60"), Some(OutputPreset::P1080_60));
+        assert_eq!(OutputPreset::parse("720p@30"), Some(OutputPreset::P720_30));
+        assert_eq!(
+            OutputPreset::parse(" 1080P30 "),
+            Some(OutputPreset::P1080_30)
+        );
+        assert_eq!(OutputPreset::parse("4k60"), None);
+        assert_eq!(
+            OutputPreset::P1080_60.label(Orientation::Portrait),
+            "1080 x 1920 @ 60 FPS (1080p60)"
+        );
+        // legacy wrapper unchanged
+        assert_eq!(Orientation::Landscape.canvas_size(), (1280, 720));
+        assert_eq!(Orientation::Portrait.canvas_size(), (720, 1280));
     }
 }

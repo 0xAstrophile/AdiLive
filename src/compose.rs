@@ -1,0 +1,1062 @@
+//! CPU compositor: renders a scene into an RGBA frame.
+//! Used for both preview (scaled by egui) and encoder input.
+
+use crate::model::{Orientation, OutputPreset, Scene, Source, SourceKind};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8, tightly packed
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0; (width * height * 4) as usize],
+        }
+    }
+    pub fn solid(width: u32, height: u32, c: [u8; 4]) -> Self {
+        let mut f = Self::new(width, height);
+        for px in f.rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+        f
+    }
+    /// Empty frame at an output preset's canvas size for one orientation.
+    pub fn for_output(preset: OutputPreset, orientation: Orientation) -> Self {
+        let (w, h) = preset.canvas_size(orientation);
+        Self::new(w, h)
+    }
+}
+
+/// Detect uniform near-black borders (emulator/scrcpy frame, letterbox)
+/// and return crop fractions (l,t,r,b) that remove them. Returns None
+/// when the frame is all dark or no meaningful border exists, so the
+/// caller never crops real content by mistake.
+pub fn auto_trim_crop(frame: &Frame) -> Option<(f32, f32, f32, f32)> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w < 16 || h < 16 || frame.rgba.len() < w * h * 4 {
+        return None;
+    }
+    let dark = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        frame.rgba[i] < 24 && frame.rgba[i + 1] < 24 && frame.rgba[i + 2] < 24
+    };
+    let row_dark =
+        |y: usize| (0..w).step_by(4).filter(|&x| dark(x, y)).count() * 20 >= (w / 4) * 19;
+    let col_dark =
+        |x: usize| (0..h).step_by(4).filter(|&y| dark(x, y)).count() * 20 >= (h / 4) * 19;
+    let mut top = 0;
+    while top < h / 2 && row_dark(top) {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < h / 2 && row_dark(h - 1 - bottom) {
+        bottom += 1;
+    }
+    let mut left = 0;
+    while left < w / 2 && col_dark(left) {
+        left += 1;
+    }
+    let mut right = 0;
+    while right < w / 2 && col_dark(w - 1 - right) {
+        right += 1;
+    }
+    if top + bottom >= h - 8 || left + right >= w - 8 {
+        return None;
+    }
+    if top == 0 && bottom == 0 && left == 0 && right == 0 {
+        return None;
+    }
+    Some((
+        left as f32 / w as f32,
+        top as f32 / h as f32,
+        right as f32 / w as f32,
+        bottom as f32 / h as f32,
+    ))
+}
+
+pub struct ImageCache {
+    map: HashMap<String, Option<Arc<Frame>>>,
+}
+impl ImageCache {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+    pub fn get(&mut self, path: &str) -> Option<Arc<Frame>> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.map.get(path) {
+            return v.clone();
+        }
+        let loaded = image::open(path).ok().map(|img| {
+            let img = img.to_rgba8();
+            Arc::new(Frame {
+                width: img.width(),
+                height: img.height(),
+                rgba: img.into_raw(),
+            })
+        });
+        self.map.insert(path.to_owned(), loaded.clone());
+        loaded
+    }
+    pub fn invalidate(&mut self, path: &str) {
+        self.map.remove(path);
+    }
+}
+
+static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
+fn font() -> Option<&'static ab_glyph::FontVec> {
+    FONT.get_or_init(|| {
+        ab_glyph::FontVec::try_from_vec(include_bytes!("../assets/DejaVuSans-Bold.ttf").to_vec())
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Parsed .cube 3D LUT (LUT_3D_SIZE), trilinear sampled.
+pub struct Lut {
+    pub size: usize,
+    pub data: Vec<[f32; 3]>,
+}
+impl Lut {
+    pub fn parse(text: &str) -> Result<Lut, String> {
+        let mut size = 0usize;
+        let mut data = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+                size = rest
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad LUT_3D_SIZE".to_string())?;
+                continue;
+            }
+            if line.starts_with("TITLE") || line.starts_with("DOMAIN") || line.starts_with("LUT_1D")
+            {
+                continue;
+            }
+            let parts: Vec<f32> = line
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if parts.len() == 3 {
+                data.push([parts[0], parts[1], parts[2]]);
+            }
+        }
+        if size < 2 || data.len() != size * size * size {
+            return Err(format!("LUT size {size} but {} entries", data.len()));
+        }
+        Ok(Lut { size, data })
+    }
+    pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let n = self.size;
+        let mut lo = [0usize; 3];
+        let mut frac = [0f32; 3];
+        for c in 0..3 {
+            let x = rgb[c].clamp(0.0, 1.0) * (n - 1) as f32;
+            lo[c] = (x.floor() as usize).min(n - 2);
+            frac[c] = x - lo[c] as f32;
+        }
+        // .cube order: red varies fastest, then green, then blue
+        let idx = |r: usize, g: usize, b: usize| self.data[(b * n + g) * n + r];
+        let mut out = [0f32; 3];
+        for c in 0..3 {
+            let c000 = idx(lo[0], lo[1], lo[2])[c];
+            let c100 = idx(lo[0] + 1, lo[1], lo[2])[c];
+            let c010 = idx(lo[0], lo[1] + 1, lo[2])[c];
+            let c110 = idx(lo[0] + 1, lo[1] + 1, lo[2])[c];
+            let c001 = idx(lo[0], lo[1], lo[2] + 1)[c];
+            let c101 = idx(lo[0] + 1, lo[1], lo[2] + 1)[c];
+            let c011 = idx(lo[0], lo[1] + 1, lo[2] + 1)[c];
+            let c111 = idx(lo[0] + 1, lo[1] + 1, lo[2] + 1)[c];
+            let x00 = c000 + (c100 - c000) * frac[0];
+            let x10 = c010 + (c110 - c010) * frac[0];
+            let x01 = c001 + (c101 - c001) * frac[0];
+            let x11 = c011 + (c111 - c011) * frac[0];
+            let y0 = x00 + (x10 - x00) * frac[1];
+            let y1 = x01 + (x11 - x01) * frac[1];
+            out[c] = (y0 + (y1 - y0) * frac[2]).clamp(0.0, 1.0);
+        }
+        out
+    }
+}
+
+pub fn lut_for(path: &str) -> Option<Arc<Lut>> {
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<Arc<Lut>>>>> =
+        std::sync::OnceLock::new();
+    if path.is_empty() {
+        return None;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap();
+    if let Some(v) = map.get(path) {
+        return v.clone();
+    }
+    let loaded = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| Lut::parse(&t).ok())
+        .map(Arc::new);
+    map.insert(path.to_owned(), loaded.clone());
+    loaded
+}
+
+/// Chroma key alpha multiplier: 0 at the key color, 1 beyond
+/// similarity+smoothness (distance in normalized RGB, scaled like OBS).
+pub fn chroma_alpha(rgb: [f32; 3], src: &Source) -> f32 {
+    if !src.chroma_enabled {
+        return 1.0;
+    }
+    let key = [
+        src.chroma_color[0] as f32 / 255.0,
+        src.chroma_color[1] as f32 / 255.0,
+        src.chroma_color[2] as f32 / 255.0,
+    ];
+    // weight green less for green-screen, use chroma-plane distance
+    let d = ((rgb[0] - key[0]).powi(2) + (rgb[1] - key[1]).powi(2) + (rgb[2] - key[2]).powi(2))
+        .sqrt()
+        / 3.0f32.sqrt();
+    let sim = src.chroma_similarity.clamp(0.0, 1.0);
+    let smooth = src.chroma_smoothness.clamp(0.001, 1.0);
+    ((d - sim) / smooth).clamp(0.0, 1.0)
+}
+
+fn apply_filters(px: &mut [f32; 4], src: &Source, lut: Option<&Lut>) {
+    if src.brightness == 0.0
+        && src.contrast == 1.0
+        && src.saturation == 1.0
+        && src.lut_path.is_empty()
+        && src.beauty_brighten == 0.0
+        && src.beauty_warmth == 0.0
+        && src.beauty_smooth == 0.0
+    {
+        return;
+    }
+    for c in px.iter_mut().take(3) {
+        *c = ((*c - 0.5) * src.contrast + 0.5 + src.brightness).clamp(0.0, 1.0);
+    }
+    if src.saturation != 1.0 {
+        let lum = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+        for c in px.iter_mut().take(3) {
+            *c = (lum + (*c - lum) * src.saturation).clamp(0.0, 1.0);
+        }
+    }
+    // Face beauty approximation: brighten + warmth + softened contrast.
+    if src.beauty_brighten > 0.0 || src.beauty_warmth > 0.0 || src.beauty_smooth > 0.0 {
+        let b = src.beauty_brighten.clamp(0.0, 1.0) * 0.18;
+        let w = src.beauty_warmth.clamp(0.0, 1.0);
+        let soft = 1.0 - src.beauty_smooth.clamp(0.0, 1.0) * 0.25;
+        px[0] = ((px[0] - 0.5) * soft + 0.5 + b + w * 0.06).clamp(0.0, 1.0);
+        px[1] = ((px[1] - 0.5) * soft + 0.5 + b).clamp(0.0, 1.0);
+        px[2] = ((px[2] - 0.5) * soft + 0.5 + b - w * 0.06).clamp(0.0, 1.0);
+    }
+    if !src.lut_path.is_empty() {
+        if let Some(lut) = lut {
+            let mapped = lut.sample([px[0], px[1], px[2]]);
+            let k = src.lut_strength.clamp(0.0, 1.0);
+            for c in 0..3 {
+                px[c] = px[c] * (1.0 - k) + mapped[c] * k;
+            }
+        }
+    }
+}
+
+/// Draw `img` into `dst` rect (in dst pixels), honoring crop/flip/opacity/filters.
+fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) {
+    let (dx, dy, dw, dh) = rect;
+    if dw < 1.0 || dh < 1.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let crop_l = src.crop_l.clamp(0.0, 0.9);
+    let crop_r = src.crop_r.clamp(0.0, 0.9);
+    let crop_t = src.crop_t.clamp(0.0, 0.9);
+    let crop_b = src.crop_b.clamp(0.0, 0.9);
+    let sx0 = crop_l * img.width as f32;
+    let sx1 = (1.0 - crop_r) * img.width as f32;
+    let sy0 = crop_t * img.height as f32;
+    let sy1 = (1.0 - crop_b) * img.height as f32;
+    if sx1 - sx0 < 1.0 || sy1 - sy0 < 1.0 {
+        return;
+    }
+    let x_start = dx.floor().max(0.0) as i32;
+    let y_start = dy.floor().max(0.0) as i32;
+    let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
+    let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
+    let opacity = src.opacity.clamp(0.0, 1.0);
+    // Resolve LUT once per source/frame, not hash+lock per pixel.
+    let lut = lut_for(&src.lut_path);
+    for yy in y_start..y_end {
+        let v = (yy as f32 + 0.5 - dy) / dh;
+        if !(0.0..1.0).contains(&v) {
+            continue;
+        }
+        let v = if src.flip_v { 1.0 - v } else { v };
+        let sy = (sy0 + v * (sy1 - sy0)) as u32;
+        let sy = sy.min(img.height - 1);
+        for xx in x_start..x_end {
+            let u = (xx as f32 + 0.5 - dx) / dw;
+            if !(0.0..1.0).contains(&u) {
+                continue;
+            }
+            let u = if src.flip_h { 1.0 - u } else { u };
+            let sx = (sx0 + u * (sx1 - sx0)) as u32;
+            let sx = sx.min(img.width - 1);
+            let si = ((sy * img.width + sx) * 4) as usize;
+            let di = ((yy as u32 * dst.width + xx as u32) * 4) as usize;
+            let mut px = [
+                img.rgba[si] as f32 / 255.0,
+                img.rgba[si + 1] as f32 / 255.0,
+                img.rgba[si + 2] as f32 / 255.0,
+                img.rgba[si + 3] as f32 / 255.0,
+            ];
+            apply_filters(&mut px, src, lut.as_deref());
+            // Sharpen: unsharp against right neighbour sample.
+            if src.sharpen > 0.0 {
+                let nx = (sx + 1).min(img.width - 1);
+                let ni = ((sy * img.width + nx) * 4) as usize;
+                let k = src.sharpen.clamp(0.0, 2.0) * 0.5;
+                for c in 0..3 {
+                    let n = img.rgba[ni + c] as f32 / 255.0;
+                    px[c] = (px[c] + (px[c] - n) * k).clamp(0.0, 1.0);
+                }
+            }
+            // Rounded corners: fade alpha outside corner radius.
+            let mut corner_a = 1.0f32;
+            if src.rounded_corners > 0.0 {
+                let r = src.rounded_corners.clamp(0.0, 0.5) * dw.min(dh);
+                let lx = xx as f32 + 0.5 - dx;
+                let ly = yy as f32 + 0.5 - dy;
+                let cx = if lx < r {
+                    r
+                } else if lx > dw - r {
+                    dw - r
+                } else {
+                    lx
+                };
+                let cy = if ly < r {
+                    r
+                } else if ly > dh - r {
+                    dh - r
+                } else {
+                    ly
+                };
+                let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+                if dist > r {
+                    corner_a = 0.0;
+                }
+            }
+            // Border: replace edge pixels with border color.
+            if src.border_width > 0.0 {
+                let bw = src.border_width;
+                let lx = xx as f32 + 0.5 - dx;
+                let ly = yy as f32 + 0.5 - dy;
+                if lx < bw || ly < bw || lx > dw - bw || ly > dh - bw {
+                    px = [
+                        src.border_color[0] as f32 / 255.0,
+                        src.border_color[1] as f32 / 255.0,
+                        src.border_color[2] as f32 / 255.0,
+                        1.0,
+                    ];
+                }
+            }
+            let a = px[3] * opacity * corner_a * chroma_alpha([px[0], px[1], px[2]], src);
+            if a <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let d = dst.rgba[di + c] as f32 / 255.0;
+                dst.rgba[di + c] = ((px[c] * a + d * (1.0 - a)) * 255.0).round() as u8;
+            }
+            dst.rgba[di + 3] = 255;
+        }
+    }
+}
+
+/// Alert Box overlay drawn into program output (gift/follow alerts).
+pub fn draw_alert(dst: &mut Frame, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut src = crate::model::Source::new(0, SourceKind::Text, 0);
+    src.text = text.to_owned();
+    src.font_size = 44.0;
+    src.text_color = [255, 209, 102];
+    let (w, h) = (dst.width as f32, dst.height as f32);
+    // translucent banner
+    let banner = Frame::solid(2, 2, [10, 12, 20, 200]);
+    let mut banner_src = crate::model::Source::new(0, SourceKind::Color, 0);
+    banner_src.opacity = 0.78;
+    blit(
+        dst,
+        &banner,
+        (w * 0.18, h * 0.06, w * 0.64, h * 0.11),
+        &banner_src,
+    );
+    draw_text(dst, &src, (w * 0.20, h * 0.075, w * 0.60, h * 0.08), h);
+}
+
+fn draw_text(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), canvas_h: f32) {
+    let Some(font) = font() else { return };
+    use ab_glyph::{Font, Glyph, PxScale, ScaleFont};
+    let (dx, dy, dw, dh) = rect;
+    // font_size is authored against a 1280px-tall canvas reference
+    let px = (src.font_size * canvas_h / 1280.0).clamp(8.0, 400.0);
+    let scale = PxScale::from(px);
+    let scaled = font.as_scaled(scale);
+    let lines: Vec<&str> = src.text.lines().collect();
+    let line_h = scaled.height() * 1.15;
+    let total_h = line_h * lines.len().max(1) as f32;
+    let mut baseline = dy + (dh - total_h) / 2.0 + scaled.ascent();
+    let opacity = src.opacity.clamp(0.0, 1.0);
+    for line in lines {
+        // measure
+        let mut width = 0.0f32;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for ch in line.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                width += scaled.kern(p, gid);
+            }
+            width += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        let mut caret = dx + (dw - width) / 2.0;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for ch in line.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                caret += scaled.kern(p, gid);
+            }
+            let glyph: Glyph = gid.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let color = src.text_color;
+                outlined.draw(|gx, gy, coverage| {
+                    let x = bounds.min.x as i32 + gx as i32;
+                    let y = bounds.min.y as i32 + gy as i32;
+                    if x < 0 || y < 0 || x >= dst.width as i32 || y >= dst.height as i32 {
+                        return;
+                    }
+                    let di = ((y as u32 * dst.width + x as u32) * 4) as usize;
+                    let a = coverage * opacity;
+                    for c in 0..3 {
+                        let s = color[c] as f32 / 255.0;
+                        let d = dst.rgba[di + c] as f32 / 255.0;
+                        dst.rgba[di + c] = ((s * a + d * (1.0 - a)) * 255.0).round() as u8;
+                    }
+                    dst.rgba[di + 3] = 255;
+                });
+            }
+            caret += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        baseline += line_h;
+    }
+}
+
+/// Render a scene. `capture_frames` maps source id -> latest captured frame.
+pub fn render_scene(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+) -> Frame {
+    render_scene_in(
+        scene,
+        std::slice::from_ref(scene),
+        width,
+        height,
+        capture_frames,
+        images,
+    )
+}
+
+/// Render a scene at an output preset's canvas size for one orientation.
+/// Source rects are normalized, so the same scene composes identically at
+/// 720p and 1080p; only the raster size changes. Dual output calls this
+/// once per orientation with the same preset.
+pub fn render_scene_output(
+    scene: &Scene,
+    all_scenes: &[Scene],
+    preset: OutputPreset,
+    orientation: Orientation,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+) -> Frame {
+    let (width, height) = preset.canvas_size(orientation);
+    render_scene_in(scene, all_scenes, width, height, capture_frames, images)
+}
+
+/// Render with the full scene list available for nested-scene sources.
+pub fn render_scene_in(
+    scene: &Scene,
+    all_scenes: &[Scene],
+    width: u32,
+    height: u32,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+) -> Frame {
+    let mut dst = Frame::solid(width, height, [8, 9, 14, 255]);
+    render_sources(
+        &scene.sources,
+        all_scenes,
+        &mut dst,
+        capture_frames,
+        images,
+        0,
+    );
+    dst
+}
+
+fn render_sources(
+    sources: &[Source],
+    all_scenes: &[Scene],
+    dst: &mut Frame,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let (width, height) = (dst.width, dst.height);
+    for src in sources {
+        if !src.visible {
+            continue;
+        }
+        let rect = (
+            src.x * width as f32,
+            src.y * height as f32,
+            src.w * width as f32,
+            src.h * height as f32,
+        );
+        match src.kind {
+            SourceKind::Color => {
+                let solid = Frame::solid(2, 2, [src.color[0], src.color[1], src.color[2], 255]);
+                blit(dst, &solid, rect, src);
+            }
+            SourceKind::Text => draw_text(dst, src, rect, height as f32),
+            SourceKind::Image => {
+                if let Some(img) = images.get(&src.image_path) {
+                    blit(dst, &img, rect, src);
+                }
+            }
+            SourceKind::ImageSlideshow => {
+                if let Some(path) = slideshow_current(&src.image_path) {
+                    if let Some(img) = images.get(&path) {
+                        blit(dst, &img, rect, src);
+                    }
+                }
+            }
+            SourceKind::DisplayCapture
+            | SourceKind::WindowCapture
+            | SourceKind::GameCapture
+            | SourceKind::Camera
+            | SourceKind::Media
+            | SourceKind::MobileCast
+            | SourceKind::IphoneUsb
+            | SourceKind::Browser
+            | SourceKind::Guest
+            | SourceKind::PluginOverlay => {
+                if let Some(img) = capture_frames.get(&src.id) {
+                    if src.face_ar != crate::extras::FaceArStyle::Off {
+                        let mut framed = (**img).clone();
+                        crate::extras::apply_face_ar(&mut framed, src.face_ar);
+                        blit(dst, &framed, rect, src);
+                    } else {
+                        blit(dst, img, rect, src);
+                    }
+                }
+            }
+            SourceKind::Chatbox => draw_chatbox(dst, src, rect),
+            SourceKind::Counter => draw_counter(dst, src, rect),
+            SourceKind::Group => {
+                // render children into a transparent temp at group size, then
+                // blit with the group's own opacity/filters/chroma
+                let gw = (rect.2.round() as u32).clamp(2, 3840);
+                let gh = (rect.3.round() as u32).clamp(2, 3840);
+                let mut temp = Frame::new(gw, gh);
+                render_sources(
+                    &src.children,
+                    all_scenes,
+                    &mut temp,
+                    capture_frames,
+                    images,
+                    depth + 1,
+                );
+                blit(dst, &temp, rect, src);
+            }
+            SourceKind::NestedScene => {
+                if let Some(nested) = all_scenes.iter().find(|s| s.name == src.scene_ref) {
+                    let gw = (rect.2.round() as u32).clamp(2, 3840);
+                    let gh = (rect.3.round() as u32).clamp(2, 3840);
+                    let mut temp = Frame::new(gw, gh);
+                    render_sources(
+                        &nested.sources,
+                        all_scenes,
+                        &mut temp,
+                        capture_frames,
+                        images,
+                        depth + 1,
+                    );
+                    blit(dst, &temp, rect, src);
+                }
+            }
+        }
+    }
+}
+
+/// Current slideshow image: PNG/JPEG files in a folder, sorted by name,
+/// advancing every 5 seconds. None when the folder has no images.
+pub fn slideshow_current(folder: &str) -> Option<String> {
+    if folder.is_empty() {
+        return None;
+    }
+    // Cache folder listing 5s: render calls this at preview+output fps,
+    // read_dir+sort per frame was pure waste.
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<Option<(String, std::time::Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cached = {
+        let guard = cache.lock().unwrap();
+        match &*guard {
+            Some((f, at, files))
+                if f == folder && at.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                Some(files.clone())
+            }
+            _ => None,
+        }
+    };
+    let files: Vec<String> = if let Some(files) = cached {
+        files
+    } else {
+        let files: Vec<String> = std::fs::read_dir(folder)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+                    .unwrap_or(false)
+            })
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut sorted = files;
+        sorted.sort();
+        *cache.lock().unwrap() =
+            Some((folder.to_owned(), std::time::Instant::now(), sorted.clone()));
+        sorted
+    };
+    if files.is_empty() {
+        return None;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(files[((secs / 5) as usize) % files.len()].clone())
+}
+
+/// Cross-fade two frames (transition). t in 0..1.
+pub fn blend(a: &Frame, b: &Frame, t: f32) -> Frame {
+    assert_eq!(a.width, b.width);
+    assert_eq!(a.height, b.height);
+    let t = t.clamp(0.0, 1.0);
+    let mut out = Frame::new(a.width, a.height);
+    for i in 0..out.rgba.len() {
+        out.rgba[i] = (a.rgba[i] as f32 * (1.0 - t) + b.rgba[i] as f32 * t).round() as u8;
+    }
+    out
+}
+
+/// Scene transition frame. t in 0..1: 0 = old scene, 1 = new scene.
+pub fn transition_frame(kind: crate::model::TransitionKind, a: &Frame, b: &Frame, t: f32) -> Frame {
+    use crate::model::TransitionKind as K;
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        K::Cut => b.clone(),
+        K::Fade => blend(a, b, t),
+        K::FadeToColor => {
+            let black = Frame::solid(a.width, a.height, [0, 0, 0, 255]);
+            if t < 0.5 {
+                blend(a, &black, t * 2.0)
+            } else {
+                blend(&black, b, (t - 0.5) * 2.0)
+            }
+        }
+        K::Swipe => {
+            let mut out = a.clone();
+            let cut = (a.width as f32 * t) as u32;
+            for y in 0..a.height {
+                for x in 0..cut.min(a.width) {
+                    let i = ((y * a.width + x) * 4) as usize;
+                    out.rgba[i..i + 4].copy_from_slice(&b.rgba[i..i + 4]);
+                }
+            }
+            out
+        }
+        K::Slide => {
+            // New scene slides in from the right over the old one.
+            let mut out = a.clone();
+            let shift = ((1.0 - t) * a.width as f32) as i64;
+            for y in 0..a.height {
+                for x in 0..a.width {
+                    let sx = x as i64 - shift;
+                    if sx >= 0 && sx < a.width as i64 {
+                        let di = ((y * a.width + x) * 4) as usize;
+                        let si = ((y * a.width + sx as u32) * 4) as usize;
+                        out.rgba[di..di + 4].copy_from_slice(&b.rgba[si..si + 4]);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// RGBA -> YUV420 planar (BT.601 limited range), for H.264 encoders.
+pub fn rgba_to_yuv420(frame: &Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut y = vec![0u8; w * h];
+    let mut u = vec![0u8; (w / 2) * (h / 2)];
+    let mut v = vec![0u8; (w / 2) * (h / 2)];
+    for row in 0..h {
+        for col in 0..w {
+            let i = (row * w + col) * 4;
+            let r = frame.rgba[i] as f32;
+            let g = frame.rgba[i + 1] as f32;
+            let b = frame.rgba[i + 2] as f32;
+            y[row * w + col] =
+                (16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0).clamp(16.0, 235.0) as u8;
+        }
+    }
+    for row in 0..h / 2 {
+        for col in 0..w / 2 {
+            // average 2x2
+            let mut r = 0f32;
+            let mut g = 0f32;
+            let mut b = 0f32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((row * 2 + dy) * w + col * 2 + dx) * 4;
+                    r += frame.rgba[i] as f32;
+                    g += frame.rgba[i + 1] as f32;
+                    b += frame.rgba[i + 2] as f32;
+                }
+            }
+            r /= 4.0;
+            g /= 4.0;
+            b /= 4.0;
+            let idx = row * (w / 2) + col;
+            u[idx] =
+                (128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0).clamp(16.0, 240.0) as u8;
+            v[idx] =
+                (128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0).clamp(16.0, 240.0) as u8;
+        }
+    }
+    (y, u, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beauty_only_filter_changes_pixel() {
+        // Regression: beauty sliders alone were skipped by early-return.
+        let mut src = crate::model::Source::new(1, SourceKind::Camera, 1);
+        src.beauty_brighten = 1.0;
+        let mut px = [0.5, 0.5, 0.5, 1.0];
+        apply_filters(&mut px, &src, None);
+        assert!(px[0] > 0.6, "beauty brighten had no effect: {px:?}");
+    }
+    use crate::model::{Profile, SourceKind};
+
+    #[test]
+    fn renders_color_and_text() {
+        let p = Profile::default();
+        let mut cache = ImageCache::new();
+        let f = render_scene(&p.scenes[0], 640, 360, &HashMap::new(), &mut cache);
+        assert_eq!(f.rgba.len(), 640 * 360 * 4);
+        // background color source covers canvas
+        assert_eq!(&f.rgba[0..3], &[11, 14, 20]);
+    }
+
+    #[test]
+    fn renders_at_output_preset_sizes() {
+        use crate::model::{Orientation, OutputPreset};
+        let p = Profile::default();
+        let mut cache = ImageCache::new();
+        for (preset, orient, want) in [
+            (OutputPreset::P720_30, Orientation::Landscape, (1280, 720)),
+            (OutputPreset::P720_30, Orientation::Portrait, (720, 1280)),
+            (OutputPreset::P1080_60, Orientation::Landscape, (1920, 1080)),
+            (OutputPreset::P1080_60, Orientation::Portrait, (1080, 1920)),
+        ] {
+            let f = render_scene_output(
+                &p.scenes[0],
+                &p.scenes,
+                preset,
+                orient,
+                &HashMap::new(),
+                &mut cache,
+            );
+            assert_eq!((f.width, f.height), want, "{preset:?} {orient:?}");
+            assert_eq!(f.rgba.len(), (want.0 * want.1 * 4) as usize);
+            assert_eq!(&f.rgba[0..3], &[11, 14, 20], "background at {want:?}");
+        }
+    }
+
+    #[test]
+    fn yuv420_sizes_and_range() {
+        let f = Frame::solid(64, 48, [255, 0, 0, 255]);
+        let (y, u, v) = rgba_to_yuv420(&f);
+        assert_eq!(y.len(), 64 * 48);
+        assert_eq!(u.len(), 32 * 24);
+        assert_eq!(v.len(), 32 * 24);
+        assert!(y.iter().all(|&p| (16..=235).contains(&p)));
+    }
+
+    #[test]
+    fn blend_endpoints() {
+        let a = Frame::solid(4, 4, [0, 0, 0, 255]);
+        let b = Frame::solid(4, 4, [200, 100, 50, 255]);
+        assert_eq!(blend(&a, &b, 0.0).rgba[0], 0);
+        assert_eq!(blend(&a, &b, 1.0).rgba[0], 200);
+        assert_eq!(blend(&a, &b, 0.5).rgba[0], 100);
+    }
+
+    #[test]
+    fn capture_source_blits_frame() {
+        let mut p = Profile::default();
+        p.scenes[0]
+            .sources
+            .retain(|s| s.kind == SourceKind::DisplayCapture);
+        let id = p.scenes[0].sources[0].id;
+        let mut frames = HashMap::new();
+        frames.insert(id, Arc::new(Frame::solid(32, 32, [0, 200, 0, 255])));
+        let mut cache = ImageCache::new();
+        let f = render_scene(&p.scenes[0], 320, 240, &frames, &mut cache);
+        let center = ((120 * 320 + 160) * 4) as usize;
+        assert_eq!(f.rgba[center + 1], 200);
+    }
+
+    #[test]
+    fn chroma_key_and_lut_pixels() {
+        let mut p = Profile::default();
+        let mut src = p.new_source(SourceKind::Camera);
+        src.chroma_enabled = true;
+        src.chroma_color = [0, 255, 0];
+        src.chroma_similarity = 0.2;
+        src.chroma_smoothness = 0.1;
+        assert_eq!(chroma_alpha([0.0, 1.0, 0.0], &src), 0.0);
+        assert_eq!(chroma_alpha([1.0, 0.0, 0.0], &src), 1.0);
+        // green frame over red background keys out completely
+        let mut scene = crate::model::Scene {
+            name: "t".into(),
+            sources: vec![],
+        };
+        let mut bg = p.new_source(SourceKind::Color);
+        bg.color = [200, 0, 0];
+        scene.sources.push(bg);
+        src.x = 0.0;
+        src.y = 0.0;
+        src.w = 1.0;
+        src.h = 1.0;
+        let id = src.id;
+        scene.sources.push(src);
+        let mut frames = HashMap::new();
+        frames.insert(id, Arc::new(Frame::solid(16, 16, [0, 255, 0, 255])));
+        let mut cache = ImageCache::new();
+        let f = render_scene(&scene, 64, 64, &frames, &mut cache);
+        assert_eq!(
+            &f.rgba[0..3],
+            &[200, 0, 0],
+            "chroma green must reveal background"
+        );
+        // identity LUT size 2 + invert-ish LUT
+        let lut =
+            Lut::parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")
+                .unwrap();
+        let out = lut.sample([0.25, 0.5, 0.75]);
+        assert!(
+            (out[0] - 0.25).abs() < 0.01
+                && (out[1] - 0.5).abs() < 0.01
+                && (out[2] - 0.75).abs() < 0.01,
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn group_and_nested_scene_render() {
+        let mut p = Profile::default();
+        let mut inner = crate::model::Scene {
+            name: "Inner".into(),
+            sources: vec![],
+        };
+        let mut c = p.new_source(SourceKind::Color);
+        c.color = [0, 0, 220];
+        inner.sources.push(c);
+        let mut main = crate::model::Scene {
+            name: "Main".into(),
+            sources: vec![],
+        };
+        let mut bg = p.new_source(SourceKind::Color);
+        bg.color = [10, 10, 10];
+        main.sources.push(bg);
+        // group with a red child covering left half of group
+        let mut group = p.new_source(SourceKind::Group);
+        group.x = 0.0;
+        group.y = 0.0;
+        group.w = 0.5;
+        group.h = 1.0;
+        let mut child = p.new_source(SourceKind::Color);
+        child.color = [220, 0, 0];
+        group.children.push(child);
+        main.sources.push(group);
+        // nested scene on right half
+        let mut nested = p.new_source(SourceKind::NestedScene);
+        nested.scene_ref = "Inner".into();
+        nested.x = 0.5;
+        nested.y = 0.0;
+        nested.w = 0.5;
+        nested.h = 1.0;
+        main.sources.push(nested);
+        let scenes = vec![main.clone(), inner];
+        let mut cache = ImageCache::new();
+        let f = render_scene_in(&main, &scenes, 100, 100, &HashMap::new(), &mut cache);
+        let left = ((50 * 100 + 25) * 4) as usize;
+        let right = ((50 * 100 + 75) * 4) as usize;
+        assert_eq!(&f.rgba[left..left + 3], &[220, 0, 0], "group child");
+        assert_eq!(&f.rgba[right..right + 3], &[0, 0, 220], "nested scene");
+    }
+}
+
+/// Chatbox overlay source: latest real Live Feed chat with CSS preset.
+fn draw_chatbox(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let snap = crate::extras::live_snapshot();
+    let (bg, name_c, text_c, accent) = src.css_preset.colors();
+    let (dx, dy, dw, dh) = rect;
+    let rows = 6usize;
+    let row_h = dh / rows as f32;
+    let start = snap.chat.len().saturating_sub(rows);
+    let mut lines: Vec<(String, String, bool)> = Vec::new();
+    if let Some((u, t)) = &snap.pinned {
+        lines.push((format!("PIN {u}"), t.clone(), true));
+    }
+    for (u, t) in snap.chat.iter().skip(start) {
+        lines.push((u.clone(), t.clone(), false));
+    }
+    for (i, (user, text, pinned)) in lines.iter().take(rows).enumerate() {
+        let y = dy + i as f32 * row_h;
+        let card = Frame::solid(2, 2, bg);
+        let mut card_src = crate::model::Source::new(0, SourceKind::Color, 0);
+        card_src.opacity = src.opacity;
+        blit(dst, &card, (dx, y + 2.0, dw, row_h - 4.0), &card_src);
+        let bar = Frame::solid(2, 2, if *pinned { [250, 204, 21, 255] } else { accent });
+        blit(dst, &bar, (dx, y + 2.0, 5.0, row_h - 4.0), &card_src);
+        let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+        ts.text = format!("{user}: {text}");
+        ts.font_size = (row_h * 0.62).clamp(18.0, 72.0);
+        ts.text_color = [text_c[0], text_c[1], text_c[2]];
+        let _ = name_c;
+        draw_text(
+            dst,
+            &ts,
+            (dx + 12.0, y, dw - 16.0, row_h),
+            dst.height as f32,
+        );
+    }
+    if lines.is_empty() {
+        let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+        ts.text = "Chatbox: waiting for LIVE chat".into();
+        ts.font_size = 34.0;
+        ts.text_color = [148, 163, 184];
+        draw_text(dst, &ts, rect, dst.height as f32);
+    }
+}
+
+/// Counter & Timer source (WINSTRIKE / countdown / stopwatch style).
+fn draw_counter(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let snap = crate::extras::live_snapshot();
+    let label = if !src.counter_label.is_empty() {
+        src.counter_label.clone()
+    } else if !snap.counter_label.is_empty() {
+        snap.counter_label.clone()
+    } else {
+        "WINSTRIKE".into()
+    };
+    let timer = snap
+        .timer_started
+        .map(|t| {
+            let secs = t.elapsed().as_secs();
+            format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3600,
+                (secs / 60) % 60,
+                secs % 60
+            )
+        })
+        .unwrap_or_else(|| "00:00:00".into());
+    let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+    ts.text = format!("{label} {}\n{timer}", snap.counter_value);
+    ts.font_size = src.font_size.max(40.0);
+    ts.text_color = src.text_color;
+    draw_text(dst, &ts, rect, dst.height as f32);
+}
+
+/// RGBA -> NV12 (Y plane + interleaved UV) for Media Foundation
+/// hardware encoders.
+pub fn rgba_to_nv12(frame: &Frame) -> Vec<u8> {
+    let (y, u, v) = rgba_to_yuv420(frame);
+    let mut out = Vec::with_capacity(y.len() + u.len() * 2);
+    out.extend_from_slice(&y);
+    for i in 0..u.len() {
+        out.push(u[i]);
+        out.push(v[i]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod auto_trim_tests {
+    use super::*;
+    #[test]
+    fn trims_letterbox_and_sidebar() {
+        let mut f = Frame::solid(200, 100, [0, 0, 0, 255]);
+        for y in 20..80 {
+            for x in 30..170 {
+                let i = (y * 200 + x) * 4;
+                f.rgba[i] = 200;
+                f.rgba[i + 1] = 100;
+                f.rgba[i + 2] = 50;
+            }
+        }
+        let (l, t, r, b) = auto_trim_crop(&f).expect("border detected");
+        assert!((l - 0.15).abs() < 0.02 && (t - 0.20).abs() < 0.02);
+        assert!((r - 0.15).abs() < 0.02 && (b - 0.20).abs() < 0.02);
+    }
+    #[test]
+    fn no_trim_for_full_or_black_frame() {
+        assert!(auto_trim_crop(&Frame::solid(64, 64, [200, 10, 10, 255])).is_none());
+        assert!(auto_trim_crop(&Frame::solid(64, 64, [0, 0, 0, 255])).is_none());
+    }
+}

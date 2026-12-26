@@ -1,5078 +1,7752 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! AdiLive v1.1.2 — studio LIVE desktop Rust egui/eframe (glow).
-//!
-//! Layout mengikuti struktur aplikasi studio OBS-like: menu bar, bar Dual
-//! Canvas (16:9 + 9:16) + Live Feed kanan, dock Scenes/Sources/Audio
-//! Mixer/Controls, status bar. Semua tombol punya handler lokal nyata.
-//!
-//! Kejujuran status: TikTok MediaSDK BELUM terhubung dan tidak dibundel,
-//! belum ada login TikTok, jadi "Mulai LIVE" menjalankan LIVE lokal
-//! (preview + feed simulasi lokal) dan tidak mengirim apa pun ke TikTok.
-//! AdiLive tidak berafiliasi dengan TikTok/ByteDance.
+//! AdiLive - lightweight native Rust live studio.
+//! Layout follows the reference studio workspace: menu bar, canvas +
+//! Live Feed, source toolbar, five bottom docks, status bar.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
 mod browser;
+mod browser_login;
 mod capture;
+#[cfg(not(windows))]
+mod capture_linux;
+#[cfg(windows)]
+mod capture_windows;
+mod compose;
+mod diagnostics;
+mod encode;
+mod engine;
 mod extras;
+mod i18n;
+mod ingest;
+mod iphone;
+mod media;
+mod memguard;
+mod mfenc;
 mod model;
-mod recording;
-mod updater;
+mod mp4;
+mod mux;
+mod platform;
+mod probe;
+mod rtmp;
+mod update;
+mod vcam;
+mod webremote;
 
-use eframe::egui;
-use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use model::{
-    AppState, AudioChannel, FeedEntry, FeedKind, GoodyBag, Scene, Source,
-    SourceKind, SETTINGS_TABS,
-};
-use recording::{RecConfig, RecSource, Recorder};
-use std::cmp::Ordering;
+use capture::Providers;
+use compose::ImageCache;
+use engine::{Engine, EngineCmd};
+use model::{Orientation, OutputPreset, Profile, Source, SourceKind, TransitionKind};
 use std::path::PathBuf;
-use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-// Palet UI (tema gelap navy-hitam).
-const BG: Color32 = Color32::from_rgb(0x05, 0x06, 0x08);
-const PANEL: Color32 = Color32::from_rgb(0x07, 0x09, 0x0C);
-const CARD: Color32 = Color32::from_rgb(0x12, 0x17, 0x1F);
-const BORDER: Color32 = Color32::from_rgb(0x26, 0x2D, 0x3E);
-const SELECTED: Color32 = Color32::from_rgb(0x12, 0x21, 0x48);
-const PRIMARY: Color32 = Color32::from_rgb(0x2F, 0x54, 0xB8);
-const LIVE_RED: Color32 = Color32::from_rgb(0xE1, 0x1D, 0x48);
-const LIVE_MUTED: Color32 = Color32::from_rgb(0x5D, 0x1C, 0x23);
-const CANVAS_BG: Color32 = Color32::from_rgb(0x03, 0x03, 0x04);
-const TEXT: Color32 = Color32::from_rgb(0xED, 0xF1, 0xF7);
-const MUTED: Color32 = Color32::from_rgb(0x8B, 0x97, 0xAC);
-const GREEN: Color32 = Color32::from_rgb(0x2E, 0xC4, 0x7E);
-const AMBER: Color32 = Color32::from_rgb(0xF5, 0xB5, 0x44);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LiveState {
-    Offline,
-    LiveLocal,
-    Paused,
+enum QrEvent {
+    Qr(String),
+    Status(String),
+    Done(platform::Session),
+    /// Failure message + QR lockout seconds to persist.
+    Error(String, u64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FeedTab {
-    Chat,
-    Viewers,
-    Gifts,
-    Goody,
+enum AutoEvent {
+    Status(String),
+    Found(String, platform::Session),
+    Error(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecKind {
-    Normal,
-    ReplayBuffer,
-    Clip,
+const BG: egui::Color32 = egui::Color32::from_rgb(13, 16, 23);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(22, 27, 38);
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(28, 34, 48);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(42, 50, 68);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
+const DIM: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+const RED: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
+
+fn profile_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        PathBuf::from(base).join("AdiLive").join("profile.json")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
+        PathBuf::from(base).join("adilive").join("profile.json")
+    }
 }
 
-struct SessionStats {
-    peak_viewers: u32,
-    total_likes: u64,
-    total_coins: u32,
-    new_followers: u32,
-    shares: u32,
-    duration_secs: u64,
-    top_gifters: Vec<(String, u32)>,
+fn default_record_dir() -> String {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        PathBuf::from(base)
+            .join("Videos")
+            .join("AdiLive")
+            .display()
+            .to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "{}/Videos/AdiLive",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    }
 }
 
-struct AdiLiveApp {
-    state: AppState,
-    data_dir: PathBuf,
-    config_path: PathBuf,
-    dirty: bool,
-    last_save: Instant,
-    started: Instant,
-    status: String,
-    log: Vec<String>,
-
-    live: LiveState,
-    live_started: Option<Instant>,
-    live_accum: Duration,
-    pause_started: Option<Instant>,
-    viewers: u32,
-    likes: u64,
-    session_coins: u32,
-    session_followers: u32,
-    session_shares: u32,
-    peak_viewers: u32,
-    gift_totals: Vec<(String, u32)>,
-    summary: Option<SessionStats>,
-    show_summary: bool,
-
-    feed: Vec<FeedEntry>,
-    feed_tab: FeedTab,
-    chat_input: String,
-    last_sim: Instant,
-    sim_counter: u64,
-    gift_banner: Option<(String, Instant)>,
-    known_viewers: Vec<String>,
-
-    goody: GoodyBag,
-    goody_started: Option<Instant>,
-    goody_coins_input: u32,
-    goody_winners_input: u32,
-    goody_minutes_input: u32,
-
-    recorder: Option<Recorder>,
-    rec_kind: RecKind,
-    clip_until: Option<Instant>,
-    last_recording: Option<PathBuf>,
-
-    // UI state
-    active_portrait: bool,
-    focus_editor: bool,
-    canvas_zoom: f32,
-    canvas_pan: Vec2,
-    settings_open: bool,
-    settings_tab: usize,
-    broadcast_open: bool,
-    account_open: bool,
-    properties_open: bool,
-    filters_open: bool,
-    add_source_open: bool,
-    add_source_search: String,
-    soundboard_open: bool,
-    remote_open: bool,
-    diagnostics_open: bool,
-    tutorial_open: bool,
-    import_open: bool,
-    import_path: String,
-    export_path: String,
-    devices_open: bool,
-    device_status: String,
-    welcome_open: bool,
-    scene_rename: String,
-    renaming_scene: Option<u64>,
-    pad_flash: Vec<Option<Instant>>,
-
-    capture: capture::CaptureManager,
-    capture_textures: HashMap<u64, (u64, egui::TextureHandle)>,
-    capture_statuses: HashMap<u64, capture::CaptureStatus>,
-        capture_frames: Arc<Mutex<HashMap<u64, (Arc<Vec<u8>>, u32, u32)>>>,
-    browser_refresh_request: Option<u64>,
-    image_cache: HashMap<u64, (String, Option<(Arc<Vec<u8>>, u32, u32)>, Option<String>)>,
-    audio_engine: audio::AudioEngine,
-    device_lists: capture::DeviceLists,
-    remote: Option<extras::RemoteServer>,
-    vcam: extras::VirtualCamStatus,
-
-    update_rx: Option<Receiver<Result<updater::ReleaseInfo, String>>>,
-    update_status: String,
-    update_popup: Option<updater::ReleaseInfo>,
-
-    cpu_prev: Option<(u64, u64)>,
-    cpu_percent: Option<f32>,
-    last_cpu_check: Instant,
-    fps_ema: f32,
-    last_frame: Instant,
-
-    screenshot_cli: Option<PathBuf>,
-    screenshot_wait: Duration,
-    pending_screenshot: Option<PathBuf>,
-    frame_count: u64,
-    screenshot_done: bool,
-    transition_started: Option<Instant>,
-}
-
-impl AdiLiveApp {
-    fn new(data_dir: PathBuf, screenshot_cli: Option<PathBuf>) -> Self {
-        let config_path = model::config_path(&data_dir);
-        let mut load_note = String::new();
-        let mut state = match model::load_state(&config_path) {
-            Ok(Some(s)) => s,
-            Ok(None) => AppState::new_default(),
-            Err(e) => {
-                // Backup file rusak, mulai dari default — jangan ditimpa diam-diam.
-                let bak = config_path.with_extension("json.bak");
-                let _ = std::fs::rename(&config_path, &bak);
-                load_note = format!("{e} — file lama dibackup ke {}, mulai dari profil bawaan.", bak.display());
-                AppState::new_default()
+fn load_profile() -> Profile {
+    let path = profile_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(mut p) = serde_json::from_str::<Profile>(&text) {
+            if p.scenes.is_empty() {
+                p = Profile::default();
             }
-        };
-        if state.settings.output_dir.trim().is_empty() {
-            state.settings.output_dir = data_dir
-                .join("recordings")
-                .to_string_lossy()
-                .into_owned();
+            if p.record_dir.is_empty() {
+                p.record_dir = default_record_dir();
+            }
+            p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+            p.normalize_output_preset();
+            return p;
         }
-        if state.settings.start_studio_mode {
-            state.studio_mode = true;
+    }
+    let mut p = Profile::default();
+    p.record_dir = default_record_dir();
+    p
+}
+
+fn save_profile(profile: &Profile) {
+    let path = profile_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(profile) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn demo_profile() -> Profile {
+    let mut p = Profile::default();
+    p.record_dir = default_record_dir();
+    for scene in p.scenes.iter_mut() {
+        for src in scene.sources.iter_mut() {
+            if src.kind.is_capture() {
+                src.kind = SourceKind::Color;
+                src.color = if src.name.contains("Camera") {
+                    [37, 99, 235]
+                } else {
+                    [23, 37, 66]
+                };
+            }
         }
-        let welcome_open = !state.welcomed && screenshot_cli.is_none();
-        let mut app = AdiLiveApp {
-            state,
-            data_dir,
-            config_path,
-            dirty: false,
-            last_save: Instant::now(),
-            started: Instant::now(),
-            status: "Siap. TikTok MediaSDK belum terhubung — LIVE berjalan lokal.".into(),
-            log: Vec::new(),
-            live: LiveState::Offline,
-            live_started: None,
-            live_accum: Duration::ZERO,
-            pause_started: None,
-            viewers: 0,
-            likes: 0,
-            session_coins: 0,
-            session_followers: 0,
-            session_shares: 0,
-            peak_viewers: 0,
-            gift_totals: Vec::new(),
-            summary: None,
-            show_summary: false,
-            feed: Vec::new(),
-            feed_tab: FeedTab::Chat,
-            chat_input: String::new(),
-            last_sim: Instant::now(),
-            sim_counter: 0,
-            gift_banner: None,
-            known_viewers: Vec::new(),
-            goody: GoodyBag::default(),
-            goody_started: None,
-            goody_coins_input: 100,
-            goody_winners_input: 3,
-            goody_minutes_input: 2,
-            recorder: None,
-            rec_kind: RecKind::Normal,
-            clip_until: None,
-            last_recording: None,
-            active_portrait: false,
-            focus_editor: false,
-            canvas_zoom: 1.0,
-            canvas_pan: Vec2::ZERO,
-            settings_open: false,
-            settings_tab: 0,
-            broadcast_open: false,
-            account_open: false,
-            properties_open: false,
-            filters_open: false,
-            add_source_open: false,
-            add_source_search: String::new(),
-            soundboard_open: false,
-            remote_open: false,
-            diagnostics_open: false,
-            tutorial_open: false,
-            import_open: false,
+    }
+    p
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    General,
+    Stream,
+    Output,
+    Audio,
+    Video,
+    Adaptive,
+    Hotkeys,
+    Updates,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    Move,
+    Resize,
+}
+
+struct AdiLive {
+    profile: Profile,
+    program_scene: usize,
+    studio_mode: bool,
+    pause_live: bool,
+    providers: Providers,
+    audio_state: audio::SharedAudio,
+    audio_capture: Option<audio::AudioCapture>,
+    engine: Engine,
+    images: ImageCache,
+    selected_source: Option<u64>,
+    preview_texture: Option<egui::TextureHandle>,
+    program_texture: Option<egui::TextureHandle>,
+    zoom: f32,
+    show_live_feed: bool,
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    show_add_source: bool,
+    add_kind: SourceKind,
+    add_name: String,
+    add_device_id: String,
+    add_visible: bool,
+    show_properties: bool,
+    show_filters: bool,
+    show_about: bool,
+    double_layout: bool,
+    show_soundboard: bool,
+    live_feed_popout: bool,
+    show_shortcuts: bool,
+    show_import: bool,
+    import_path: String,
+    rename_scene: Option<String>,
+    stream_key: String,
+    notice: Option<String>,
+    probe: Option<probe::Probe>,
+    drag: Option<(u64, DragMode, egui::Vec2)>,
+    mic_peak_display: f32,
+    desktop_peak_display: f32,
+    last_save: Instant,
+    demo: bool,
+    // platform (own account, unofficial-lawful)
+    session: Option<platform::Session>,
+    live: platform::LiveFeed,
+    show_signin: bool,
+    show_manage_broadcast: bool,
+    show_boost: bool,
+    show_account: bool,
+    chat_input: String,
+    cookie_paste: String,
+    qr_texture: Option<egui::TextureHandle>,
+    qr_status: String,
+    qr_rx: Option<mpsc::Receiver<QrEvent>>,
+    qr_cancel: Arc<AtomicBool>,
+    auto_rx: Option<mpsc::Receiver<AutoEvent>>,
+    auto_cancel: Arc<AtomicBool>,
+    auto_status: String,
+    auto_consent: bool,
+    pending_session: Option<(String, platform::Session)>,
+    account_status: String,
+    boost_status: String,
+    boost_budget: String,
+    boost_duration_min: u32,
+    boost_use_pack: bool,
+    boost_confirm: String,
+    boost_handoff: String,
+    show_welcome: bool,
+    show_tutorial: bool,
+    show_goody_bag: bool,
+    show_live_summary: bool,
+    goody_winner: String,
+    ui_scale: f32,
+    language_id: bool,
+    source_search: String,
+    group_child_kind: SourceKind,
+    // 1.0.3 extras
+    show_extras: bool,
+    live_extras: extras::LiveExtras,
+    tts: Option<extras::TtsQueue>,
+    web_remote: Option<webremote::WebRemote>,
+    reastream_rx: Option<extras::ReaStreamReceiver>,
+    vst_host: Option<extras::VstHostProcess>,
+    vst_status: String,
+    counter_value: i64,
+    timer_started: Option<Instant>,
+    last_event_seq: u64,
+    alert_seen: Option<(u64, Instant, String)>,
+    youtube_key: String,
+    cast_addr: String,
+    auto_rule_window: String,
+    auto_rule_scene: String,
+    last_auto_check: Instant,
+    extras_status: String,
+    // 1.0.4: LIVE Goal + LIVE Studio panel handoff
+    goal_description: String,
+    goal_gift_id: String,
+    goal_target: u32,
+    goal_status: String,
+    goal_state: Option<platform::LiveGoalState>,
+    studio_panel_status: String,
+    show_selftest: bool,
+    selftest_checks: Vec<diagnostics::Check>,
+    selftest_manual: Vec<bool>,
+    selftest_status: String,
+    update_status: String,
+    update_info: Option<update::ReleaseInfo>,
+    mem_snapshot: memguard::MemSnapshot,
+    last_mem_check: Instant,
+    undo_stack: Vec<Profile>,
+    redo_stack: Vec<Profile>,
+    binding_action: Option<String>,
+    // 1.0.7 exactness: Extension Hub / Camera & Devices / phone popups /
+    // Live Feed settings / diagnostics samples
+    show_extension_hub: bool,
+    show_camera_devices: bool,
+    phone_popup: Option<extras::CastKind>,
+    show_live_feed_settings: bool,
+    cast_child: Option<std::process::Child>,
+    cast_status: String,
+    cast_camera_back: bool,
+    cast_rotation: u32,
+    cast_mic: bool,
+    hub_facts: Option<extras::ExtensionFacts>,
+    bonjour_cache: Option<(bool, String)>,
+    diag_ring: diagnostics::SampleRing,
+    diag_started: Instant,
+    // 1.0.8: detached Studio Preview + floating host notices
+    detached_preview: bool,
+    detached_program: bool,
+    detached_texture: Option<egui::TextureHandle>,
+    notice_seen: Option<(String, Instant)>,
+    iphone_usb_status: String,
+    last_diag_sample: Instant,
+    eco_mode: bool,
+    last_dropped: u64,
+    last_adapt_check: Instant,
+}
+
+impl AdiLive {
+    fn new(demo: bool) -> Self {
+        let profile = if demo { demo_profile() } else { load_profile() };
+        let program_scene = profile.active_scene;
+        let mut providers = Providers::new();
+        let audio_state = audio::new_shared();
+        providers.set_audio(audio_state.clone());
+        let audio_capture = Some(audio::AudioCapture::start_with_app(
+            audio_state.clone(),
+            &profile.mic_device,
+            &profile.desktop_device,
+            profile.desktop_app_pid,
+        ));
+        let engine = Engine::start(profile.clone(), audio_state.clone(), providers.registry());
+        let mut app = Self {
+            profile,
+            program_scene,
+            studio_mode: false,
+            pause_live: false,
+            providers,
+            audio_state,
+            audio_capture,
+            engine,
+            images: ImageCache::new(),
+            selected_source: None,
+            preview_texture: None,
+            program_texture: None,
+            zoom: 1.0,
+            show_live_feed: true,
+            show_settings: false,
+            settings_tab: SettingsTab::General,
+            show_add_source: false,
+            add_kind: SourceKind::DisplayCapture,
+            add_name: String::new(),
+            add_device_id: String::new(),
+            add_visible: true,
+            show_properties: false,
+            show_filters: false,
+            show_about: false,
+            double_layout: false,
+            show_soundboard: false,
+            live_feed_popout: false,
+            show_shortcuts: false,
+            show_import: false,
             import_path: String::new(),
-            export_path: String::new(),
-            devices_open: false,
-            device_status: String::new(),
-            welcome_open,
-            scene_rename: String::new(),
-            renaming_scene: None,
-            pad_flash: vec![None; 6],
-            capture: capture::CaptureManager::new(),
-            capture_textures: HashMap::new(),
-            capture_statuses: HashMap::new(),
-            capture_frames: Arc::new(Mutex::new(HashMap::new())),
-            browser_refresh_request: None,
-            image_cache: HashMap::new(),
-            audio_engine: audio::AudioEngine::new(),
-            device_lists: capture::DeviceLists::default(),
-            remote: None,
-            vcam: extras::virtual_cam_status(),
-            update_rx: None,
-            update_status: "Belum dicek.".into(),
-            update_popup: None,
-            cpu_prev: extras::read_cpu_times(),
-            cpu_percent: None,
-            last_cpu_check: Instant::now(),
-            fps_ema: 0.0,
-            last_frame: Instant::now(),
-            screenshot_cli,
-            screenshot_wait: std::env::var("ADILIVE_SCREENSHOT_WAIT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::ZERO),
-            pending_screenshot: None,
-            frame_count: 0,
-            screenshot_done: false,
-            transition_started: None,
+            rename_scene: None,
+            stream_key: String::new(),
+            notice: None,
+            probe: None,
+            drag: None,
+            mic_peak_display: 0.0,
+            desktop_peak_display: 0.0,
+            last_save: Instant::now(),
+            demo,
+            session: if demo { None } else { platform::load_session() },
+            live: platform::LiveFeed::new(),
+            show_signin: false,
+            show_manage_broadcast: false,
+            show_boost: false,
+            show_account: false,
+            chat_input: String::new(),
+            cookie_paste: String::new(),
+            qr_texture: None,
+            qr_status: String::new(),
+            qr_rx: None,
+            qr_cancel: Arc::new(AtomicBool::new(false)),
+            auto_rx: None,
+            auto_cancel: Arc::new(AtomicBool::new(false)),
+            auto_status: String::new(),
+            auto_consent: false,
+            pending_session: None,
+            account_status: String::new(),
+            boost_status: String::new(),
+            boost_budget: String::new(),
+            boost_duration_min: 60,
+            boost_use_pack: true,
+            boost_confirm: String::new(),
+            boost_handoff: String::new(),
+            show_welcome: false,
+            show_tutorial: false,
+            show_goody_bag: false,
+            show_live_summary: false,
+            goody_winner: String::new(),
+            ui_scale: 1.0,
+            language_id: false,
+            source_search: String::new(),
+            group_child_kind: SourceKind::Text,
+            show_extras: false,
+            live_extras: extras::LiveExtras::default(),
+            tts: None,
+            web_remote: None,
+            reastream_rx: None,
+            vst_host: None,
+            vst_status: String::new(),
+            counter_value: 0,
+            timer_started: None,
+            last_event_seq: 0,
+            alert_seen: None,
+            youtube_key: String::new(),
+            cast_addr: String::new(),
+            auto_rule_window: String::new(),
+            auto_rule_scene: String::new(),
+            last_auto_check: Instant::now(),
+            extras_status: String::new(),
+            goal_description: String::new(),
+            goal_gift_id: String::new(),
+            goal_target: 10,
+            goal_status: String::new(),
+            goal_state: None,
+            studio_panel_status: String::new(),
+            show_selftest: false,
+            selftest_checks: Vec::new(),
+            selftest_manual: Vec::new(),
+            selftest_status: String::new(),
+            update_status: String::new(),
+            update_info: None,
+            mem_snapshot: memguard::snapshot(),
+            last_mem_check: Instant::now(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            binding_action: None,
+            show_extension_hub: false,
+            show_camera_devices: false,
+            phone_popup: None,
+            show_live_feed_settings: false,
+            cast_child: None,
+            cast_status: String::new(),
+            cast_camera_back: true,
+            cast_rotation: 0,
+            cast_mic: false,
+            hub_facts: None,
+            bonjour_cache: None,
+            diag_ring: diagnostics::SampleRing::default(),
+            diag_started: Instant::now(),
+            detached_preview: false,
+            detached_program: true,
+            detached_texture: None,
+            notice_seen: None,
+            iphone_usb_status: String::new(),
+            last_diag_sample: Instant::now(),
+            eco_mode: false,
+            last_dropped: 0,
+            last_adapt_check: Instant::now(),
         };
-        if !load_note.is_empty() {
-            app.log(load_note);
-        }
-        app.add_feed(
-            FeedKind::System,
-            "AdiLive",
-            "Feed lokal siap. Komentar/gift di sini simulasi lokal sampai TikTok terhubung.",
-            "",
-            0,
-        );
-        if app.state.settings.auto_check_update && app.screenshot_cli.is_none() {
-            app.check_update();
-        }
-        app.refresh_devices();
-        if !app.config_path.exists() {
-            app.dirty = true;
-            app.save_now();
-        }
+        app.language_id = app.profile.language_id;
+        app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
+        app.sync_providers();
         app
     }
 
-    fn en(&self) -> bool {
-        self.state.settings.language.starts_with("English")
+    fn lang(&self) -> i18n::Lang {
+        i18n::Lang::from_id(self.language_id)
     }
-    /// Dwibahasa: tr("Mulai LIVE", "Start Streaming").
-    fn tr<'a>(&self, id: &'a str, en: &'a str) -> &'a str {
-        if self.en() {
-            en
-        } else {
-            id
-        }
+    fn tr(&self, key: &str) -> &'static str {
+        i18n::t(self.lang(), key)
     }
-
-    fn log(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        let t = fmt_duration(self.started.elapsed().as_secs());
-        self.log.push(format!("[{t}] {msg}"));
-        if self.log.len() > 200 {
-            self.log.drain(..50);
-        }
-        self.status = msg;
+    /// Inline bilingual string for dialog bodies (EN, ID).
+    fn tr2(&self, en: &'static str, id: &'static str) -> &'static str {
+        if self.language_id { id } else { en }
     }
-
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
-    fn save_now(&mut self) {
-        match model::save_state(&self.state, &self.config_path) {
-            Ok(()) => {
-                self.dirty = false;
-                self.last_save = Instant::now();
+    fn sync_providers(&mut self) {
+        fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
+            if src.kind.is_capture() {
+                wanted.push((
+                    src.id,
+                    capture::ProviderConfig {
+                        kind: src.kind,
+                        device_id: src.device_id.clone(),
+                        media_path: src.media_path.clone(),
+                        media_playing: src.media_playing,
+                        media_loop: src.media_loop,
+                        media_volume: src.media_volume,
+                    },
+                ));
             }
-            Err(e) => self.log(format!("Gagal menyimpan profil: {e}")),
-        }
-    }
-
-    fn live_elapsed(&self) -> Duration {
-        match (self.live, self.live_started) {
-            (LiveState::LiveLocal, Some(t)) => self.live_accum + t.elapsed(),
-            _ => self.live_accum,
-        }
-    }
-
-    // ------------------------------------------------------------ aksi LIVE
-
-    fn start_live_local(&mut self) {
-        if self.live != LiveState::Offline {
-            return;
-        }
-        self.live = LiveState::LiveLocal;
-        self.live_started = Some(Instant::now());
-        self.live_accum = Duration::ZERO;
-        self.viewers = 0;
-        self.likes = 0;
-        self.session_coins = 0;
-        self.session_followers = 0;
-        self.session_shares = 0;
-        self.peak_viewers = 0;
-        self.gift_totals.clear();
-        self.broadcast_open = false;
-        self.add_feed(
-            FeedKind::System,
-            "AdiLive",
-            &format!(
-                "LIVE lokal dimulai: \"{}\" (belum terkirim ke TikTok — MediaSDK belum terhubung).",
-                self.state.settings.stream_title
-            ),
-            "",
-            0,
-        );
-        self.log("LIVE lokal dimulai (preview + feed lokal). Belum terkirim ke TikTok.");
-    }
-
-    fn end_live(&mut self) {
-        if self.live == LiveState::Offline {
-            return;
-        }
-        let dur = self.live_elapsed();
-        let mut top = self.gift_totals.clone();
-        top.sort_by(|a, b| b.1.cmp(&a.1));
-        top.truncate(5);
-        self.summary = Some(SessionStats {
-            peak_viewers: self.peak_viewers,
-            total_likes: self.likes,
-            total_coins: self.session_coins,
-            new_followers: self.session_followers,
-            shares: self.session_shares,
-            duration_secs: dur.as_secs(),
-            top_gifters: top,
-        });
-        self.show_summary = true;
-        self.live = LiveState::Offline;
-        self.live_started = None;
-        self.pause_started = None;
-        self.viewers = 0;
-        self.add_feed(FeedKind::System, "AdiLive", "LIVE lokal diakhiri.", "", 0);
-        self.log("LIVE lokal diakhiri. Ringkasan sesi ditampilkan.");
-    }
-
-    fn toggle_pause(&mut self) {
-        match self.live {
-            LiveState::LiveLocal => {
-                self.live_accum = self.live_elapsed();
-                self.live = LiveState::Paused;
-                self.pause_started = Some(Instant::now());
-                self.log("LIVE dijeda lokal: layar jeda tampil, audio program dimute.");
-            }
-            LiveState::Paused => {
-                self.live = LiveState::LiveLocal;
-                self.live_started = Some(Instant::now());
-                self.pause_started = None;
-                self.log("LIVE dilanjutkan.");
-            }
-            LiveState::Offline => {
-                self.log("Pause hanya bisa saat LIVE lokal aktif. Mulai LIVE dulu.");
+            for child in &src.children {
+                collect(child, wanted);
             }
         }
+        let mut wanted = Vec::new();
+        for scene in &self.profile.scenes {
+            for src in &scene.sources {
+                collect(src, &mut wanted);
+            }
+        }
+        self.providers.sync_cfg(&wanted);
     }
 
-    fn do_transition(&mut self) {
-        if self.state.preview_scene_id == self.state.program_scene_id {
-            self.log("Preview dan Program scene-nya sama — tidak ada yang ditransisikan.");
-            return;
+    fn restart_audio(&mut self) {
+        if let Some(cap) = self.audio_capture.take() {
+            cap.stop();
         }
-        self.state.program_scene_id = self.state.preview_scene_id;
-        self.transition_started = Some(Instant::now());
-        self.mark_dirty();
-        let name = self
-            .state
-            .program_scene()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        self.log(format!(
-            "Transition {} ke scene \"{name}\" (Program).",
-            self.state.transition_kind
+        self.audio_capture = Some(audio::AudioCapture::start_with_app(
+            self.audio_state.clone(),
+            &self.profile.mic_device,
+            &self.profile.desktop_device,
+            self.profile.desktop_app_pid,
         ));
     }
 
-    // ---------------------------------------------------------- rekaman
-
-    fn rec_config(&mut self, prefix: &str) -> RecConfig {
-        let portrait = self.state.settings.rec_orientation == "9:16";
-        let (w, h) = if portrait { (720, 1280) } else { (1280, 720) };
-        let scene = self.state.program_scene().cloned();
-        let chat_text = self
-            .feed
-            .iter()
-            .filter(|e| e.kind == FeedKind::Chat)
-            .rev()
-            .take(6)
-            .map(|e| format!("{}: {}", e.user, e.text))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let sources = scene
-            .as_ref()
-            .map(|sc| {
-                sc.sources
-                    .iter()
-                    .map(|s| {
-                        let (x, y, sw, sh) = if portrait {
-                            portrait_map(s)
-                        } else {
-                            (s.x, s.y, s.w, s.h)
-                        };
-                        RecSource {
-                            id: s.id,
-                            name: s.name.clone(),
-                            kind_label: s.kind.label().to_string(),
-                            color: s.color,
-                            x,
-                            y,
-                            w: sw,
-                            h: sh,
-                            opacity: s.opacity,
-                            visible: s.visible,
-                            text: match s.kind {
-                                SourceKind::Text => s.text.clone(),
-                                SourceKind::Chatbox => chat_text.clone(),
-                                _ => String::new(),
-                            },
-                            font_size: s.font_size,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        RecConfig {
-            output_dir: PathBuf::from(&self.state.settings.output_dir),
-            format: self.state.settings.rec_format.clone(),
-            width: w,
-            height: h,
-            fps: self.state.settings.rec_fps.clamp(5, 60),
-            bitrate_kbps: self.state.settings.rec_bitrate_kbps,
-            scene_name: scene.map(|s| s.name).unwrap_or_else(|| "Scene".into()),
-            sources,
-            filename_prefix: prefix.to_string(),
-            audio_tcp_port: self.audio_engine.port(),
-            audio_bitrate_kbps: self.state.settings.rec_audio_bitrate_kbps,
-            frame_provider: {
-                let frames = Arc::clone(&self.capture_frames);
-                Some(Arc::new(move |id| {
-                    frames.lock().ok().and_then(|m| m.get(&id).cloned())
-                }))
-            },
-        }
+    fn active_scene(&self) -> &model::Scene {
+        &self.profile.scenes[self.profile.active_scene]
+    }
+    fn active_scene_mut(&mut self) -> &mut model::Scene {
+        let idx = self.profile.active_scene;
+        &mut self.profile.scenes[idx]
+    }
+    fn selected(&self) -> Option<&Source> {
+        let id = self.selected_source?;
+        self.active_scene().sources.iter().find(|s| s.id == id)
+    }
+    fn selected_mut(&mut self) -> Option<&mut Source> {
+        let id = self.selected_source?;
+        self.active_scene_mut()
+            .sources
+            .iter_mut()
+            .find(|s| s.id == id)
     }
 
-    /// Sinkron capture video + audio engine dengan state UI. Dipanggil
-    /// tiap frame; manager/engine sendiri yang memutuskan start/stop.
-    fn sync_capture_audio(&mut self, ctx: &egui::Context) {
-        let eco_paused = self.state.settings.eco_mode
-            && self.live != LiveState::Offline
-            && self.recorder.is_none();
-        let mut wanted: Vec<capture::SyncSource> = Vec::new();
-        for scene_id in [self.state.preview_scene_id, self.state.program_scene_id] {
-            if let Some(scene) = self.state.scene(scene_id) {
-                for src in &scene.sources {
-                    if capture::is_capture_kind(src.kind)
-                        && !wanted.iter().any(|w| w.id == src.id)
-                    {
-                        wanted.push(capture::SyncSource {
-                            id: src.id,
-                            kind: src.kind,
-                            target: if src.kind == SourceKind::Browser {
-                                src.url.clone()
-                            } else {
-                                src.device.clone()
-                            },
-                            visible: src.visible,
-                            browser_refresh_secs: src.browser_refresh_secs,
-                        });
-                    }
-                }
-            }
-        }
-        if !eco_paused {
-            self.capture.sync(&wanted);
-        }
-        if let Some(id) = self.browser_refresh_request.take() {
-            self.capture.refresh_browser(id);
-        }
-        self.capture_statuses = wanted.iter().filter_map(|w| self.capture.status(w.id).map(|st| (w.id, st))).collect();
-        // Perbarui texture + snapshot frame untuk recorder.
-        let mut snapshot: HashMap<u64, (Arc<Vec<u8>>, u32, u32)> = HashMap::new();
-        for w in if eco_paused { &[][..] } else { &wanted[..] } {
-            let (id, visible) = (&w.id, &w.visible);
-            if !visible { continue; }
-            if self.capture_statuses.get(id).is_some_and(|st| st.is_error()) {
-                self.capture_textures.remove(id);
-            } else if let Some((generation, frame, w, h, _status)) = self.capture.frame(*id) {
-                snapshot.insert(*id, (Arc::clone(&frame), w, h));
-                let stale = self.capture_textures.get(id).map(|(g, _)| *g != generation).unwrap_or(true);
-                if stale {
-                    let image = egui::ColorImage::from_rgb([w as usize, h as usize], &frame);
-                    let tex = ctx.load_texture(
-                        format!("adilive-capture-{id}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.capture_textures.insert(*id, (generation, tex));
-                }
-            }
-        }
-        // Image source asli: decode file, texture kanvas + frame rekaman.
-        let mut image_sources: Vec<(u64, String, bool)> = Vec::new();
-        for scene_id in [self.state.preview_scene_id, self.state.program_scene_id] {
-            if let Some(scene) = self.state.scene(scene_id) {
-                for src in &scene.sources {
-                    if src.kind == SourceKind::Image
-                        && !image_sources.iter().any(|(id, _, _)| *id == src.id)
-                    {
-                        image_sources.push((src.id, src.path.clone(), src.visible));
-                    }
-                }
-            }
-        }
-        for (id, path, visible) in if eco_paused { Vec::new() } else { image_sources } {
-            if !visible {
-                continue;
-            }
-            let sig = std::fs::metadata(&path)
-                .map(|m| format!("{}:{}:{:?}", path, m.len(), m.modified().ok()))
-                .unwrap_or_else(|_| format!("{path}:missing"));
-            let stale = self.image_cache.get(&id).map(|(s, _, _)| s != &sig).unwrap_or(true);
-            if stale {
-                let loaded = if path.trim().is_empty() {
-                    Err("Path gambar kosong — isi di Properties".to_string())
-                } else {
-                    image::open(&path)
-                        .map(|img| {
-                            let rgb = img.to_rgb8();
-                            let (w, h) = (rgb.width(), rgb.height());
-                            let scale = (640.0 / w as f32).min(360.0 / h as f32);
-                            let nw = ((w as f32 * scale).round() as u32).clamp(1, 640);
-                            let nh = ((h as f32 * scale).round() as u32).clamp(1, 360);
-                            let resized = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle);
-                            let mut out = vec![0u8; 640 * 360 * 3];
-                            let ox = (640 - nw) / 2;
-                            let oy = (360 - nh) / 2;
-                            for y in 0..nh {
-                                let src_row = (y * nw * 3) as usize;
-                                let dst_row = (((oy + y) * 640 + ox) * 3) as usize;
-                                out[dst_row..dst_row + (nw * 3) as usize]
-                                    .copy_from_slice(&resized.as_raw()[src_row..src_row + (nw * 3) as usize]);
-                            }
-                            (Arc::new(out), 640, 360)
-                        })
-                        .map_err(|e| format!("Gambar gagal dimuat: {e}"))
-                };
-                match loaded {
-                    Ok(frame) => {
-                        self.image_cache.insert(id, (sig, Some(frame), None));
-                    }
-                    Err(e) => {
-                        self.image_cache.insert(id, (sig, None, Some(e)));
-                    }
-                }
-            }
-            if let Some((_, frame, err)) = self.image_cache.get(&id).cloned() {
-                match (frame, err) {
-                    (Some((rgb, w, h)), _) => {
-                        snapshot.insert(id, (Arc::clone(&rgb), w, h));
-                        let gen = rgb.len() as u64 ^ (id << 8) ^ (w as u64) << 32;
-                        let tex_stale = self.capture_textures.get(&id).map(|(g, _)| *g != gen).unwrap_or(true);
-                        if tex_stale {
-                            let image = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
-                            let tex = ctx.load_texture(format!("adilive-image-{id}"), image, egui::TextureOptions::LINEAR);
-                            self.capture_textures.insert(id, (gen, tex));
-                        }
-                        self.capture_statuses.insert(id, capture::CaptureStatus::Running);
-                    }
-                    (None, Some(e)) => {
-                        self.capture_textures.remove(&id);
-                        self.capture_statuses.insert(id, capture::CaptureStatus::Error(e));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Ok(mut frames) = self.capture_frames.lock() {
-            *frames = snapshot;
-        }
-        // Audio: engine selalu jalan agar mixer/rekaman punya PCM nyata.
-        if !self.audio_engine.is_running() {
-            if let Err(e) = self.audio_engine.start() {
-                self.log(format!("Audio engine gagal mulai: {e}"));
-            }
-        }
-        self.audio_engine.sync_channels(self.state.mixer.clone());
-        self.audio_engine.set_master(if self.live == LiveState::Paused {
-            -60.0
-        } else {
-            self.state.settings.master_gain_db
-        });
-        let monitor = self.state.mixer.iter().any(|c| c.monitor != model::MonitorMode::Off);
-        if monitor != self.audio_engine.monitor_enabled() {
-            if let Err(e) = self.audio_engine.set_monitor_enabled(monitor) {
-                self.log(format!("Monitor audio gagal: {e}"));
-            }
-        }
-    }
-
-    fn start_recording(&mut self, kind: RecKind) {
-        if self.recorder.is_some() {
-            self.log("Rekaman/klip segmen sudah jalan. Stop dulu sebelum mulai lagi.");
+    fn switch_scene(&mut self, idx: usize) {
+        if idx >= self.profile.scenes.len() {
             return;
         }
-        let prefix = match kind {
-            RecKind::Normal => self.state.settings.filename_prefix.clone(),
-            RecKind::ReplayBuffer => format!("{}-klip-segmen", self.state.settings.filename_prefix),
-            RecKind::Clip => format!("{}-clip", self.state.settings.filename_prefix),
-        };
-        match Recorder::start(self.rec_config(&prefix)) {
-            Ok(rec) => {
-                let path = rec.path.display().to_string();
-                self.recorder = Some(rec);
-                self.rec_kind = kind;
-                self.log(match kind {
-                    RecKind::Normal => format!("Merekam ke {path} (canvas + capture asli + audio mixer via ffmpeg)."),
-                    RecKind::ReplayBuffer => {
-                        format!("Klip segmen jalan ({path}). Simpan klip untuk memfinalisasi segmen ini.")
-                    }
-                    RecKind::Clip => format!("Merekam klip 10 detik ke {path}."),
-                });
-            }
-            Err(e) => self.log(format!("Rekaman gagal: {e}")),
+        self.profile.active_scene = idx;
+        if !self.studio_mode {
+            self.program_scene = idx;
         }
+        self.selected_source = None;
     }
 
-    fn stop_recording(&mut self) -> Option<PathBuf> {
-        let rec = self.recorder.take()?;
-        self.clip_until = None;
-        match rec.stop() {
-            Ok(path) => {
-                self.log(format!("Rekaman selesai: {}", path.display()));
-                self.last_recording = Some(path.clone());
-                Some(path)
+    fn transition(&mut self) {
+        std::mem::swap(&mut self.profile.active_scene, &mut self.program_scene);
+        self.selected_source = None;
+    }
+
+    fn start_recording(&mut self) {
+        let dir = PathBuf::from(&self.profile.record_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notice = Some(format!("Could not create recording folder: {e}"));
+            return;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("AdiLive-{secs}.{}", self.profile.record_format));
+        self.engine.send(EngineCmd::StartRecord(path));
+    }
+
+    fn toggle_stream(&mut self) {
+        let streaming = self.engine.stats.lock().unwrap().streaming;
+        if streaming {
+            self.engine.send(EngineCmd::StopStream);
+            self.pause_live = false;
+            // No verified room/finish endpoint (only finish_abnormal
+            // is documented, params unverified): LIVE ends shortly
+            // after the push stops, not instantly. Say so honestly.
+            self.notice = Some(
+                "Streaming stopped. LIVE ends shortly after the push stops (platform timeout), not instantly.".into(),
+            );
+        } else {
+            if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
+                // Account path first: a logged-in user never needs
+                // to type a stream key. Manage Broadcast creates
+                // the LIVE room from the session and fills URL+key.
+                // Manual RTMP (Settings > Stream) is the alternative.
+                if self
+                    .session
+                    .as_ref()
+                    .map(|s| s.is_logged_in())
+                    .unwrap_or(false)
+                {
+                    self.show_manage_broadcast = true;
+                    self.notice = Some(self.tr2(
+                        "You are signed in: set title/category in Manage Broadcast, press Create LIVE Room (URL + key fill in automatically from your account), then Start Streaming. No manual stream key needed.",
+                        "Kamu sudah login: atur judul/kategori di Manage Broadcast, tekan Buat Room LIVE (URL + key terisi otomatis dari akunmu), lalu Start Streaming. Stream key manual tidak wajib.",
+                    ).into());
+                } else {
+                    self.show_signin = true;
+                    self.notice = Some(self.tr2(
+                        "Sign in with your own account to go LIVE without a manual stream key, or enter RTMP manually in Settings > Stream (alternative path).",
+                        "Login pakai akunmu untuk LIVE tanpa stream key manual, atau isi RTMP manual di Settings > Stream (jalur alternatif).",
+                    ).into());
+                }
+                return;
             }
-            Err(e) => {
-                self.log(format!("Rekaman bermasalah: {e}"));
+            let youtube = if self.profile.youtube_enabled {
+                match extras::validate_youtube_key(&self.youtube_key) {
+                    Ok(()) => Some((
+                        extras::youtube_rtmp_url().to_string(),
+                        self.youtube_key.clone(),
+                    )),
+                    Err(e) => {
+                        self.notice = Some(e);
+                        None
+                    }
+                }
+            } else {
                 None
+            };
+            self.engine.send(EngineCmd::StartStream {
+                url: self.profile.rtmp_url.clone(),
+                key: self.stream_key.clone(),
+                youtube,
+            });
+            // Chat should just come along: connect Live Feed
+            // automatically for the signed-in account/room.
+            if let Some(sess) = self.session.clone() {
+                if sess.is_logged_in()
+                    && !self.live.state.lock().unwrap().connected
+                {
+                    self.live.connect(sess.clone(), sess.username.clone());
+                }
             }
         }
     }
 
     fn toggle_record(&mut self) {
-        if self.recorder.is_some() && self.rec_kind == RecKind::Normal {
-            self.stop_recording();
-        } else if self.recorder.is_some() {
-            self.log("Klip segmen sedang jalan — stop dari tombolnya sendiri.");
+        let recording = self.engine.stats.lock().unwrap().recording;
+        if recording {
+            self.engine.send(EngineCmd::StopRecord);
         } else {
-            self.start_recording(RecKind::Normal);
+            self.start_recording();
         }
     }
-
-    fn save_replay_clip(&mut self) {
-        if self.recorder.is_some() && self.rec_kind == RecKind::ReplayBuffer {
-            if let Some(path) = self.stop_recording() {
-                self.log(format!("Klip segmen tersimpan: {}. Segmen baru dimulai lagi.", path.display()));
-            }
-            self.start_recording(RecKind::ReplayBuffer);
-        } else if self.recorder.is_none() {
-            // Clip LIVE tanpa segmen aktif: rekam 10 detik.
-            self.start_recording(RecKind::Clip);
-            if self.recorder.is_some() {
-                self.clip_until = Some(Instant::now() + Duration::from_secs(10));
-            }
-        } else {
-            self.log("Sedang merekam biasa — klip segmen butuh mode segmen aktif.");
-        }
-    }
-
-    // ------------------------------------------------------------- feed
-
-    fn add_feed(&mut self, kind: FeedKind, user: &str, text: &str, gift: &str, coins: u32) {
-        let id = self.state.alloc_id();
-        if kind == FeedKind::Gift && coins > 0 {
-            self.session_coins += coins;
-            if let Some(e) = self.gift_totals.iter_mut().find(|(u, _)| u == user) {
-                e.1 += coins;
-            } else {
-                self.gift_totals.push((user.to_string(), coins));
-            }
-            if self.state.settings.show_gift_banner {
-                self.gift_banner = Some((
-                    format!("{user} mengirim {gift} ({coins} koin)"),
-                    Instant::now(),
-                ));
-            }
-        }
-        if !user.is_empty()
-            && user != "AdiLive"
-            && !self.known_viewers.iter().any(|u| u == user)
-            && self.known_viewers.len() < 200
-        {
-            self.known_viewers.push(user.to_string());
-        }
-        self.feed.push(FeedEntry {
-            id,
-            kind,
-            user: user.to_string(),
-            text: text.to_string(),
-            gift_name: gift.to_string(),
-            coins,
-            pinned: false,
-        });
-        if self.feed.len() > 300 {
-            self.feed.drain(..100);
-        }
-    }
-
-    fn sim_tick(&mut self) {
-        if self.live != LiveState::LiveLocal || !self.state.settings.sim_feed_enabled {
-            return;
-        }
-        if self.last_sim.elapsed() < Duration::from_millis(2200) {
-            return;
-        }
-        self.last_sim = Instant::now();
-        self.sim_counter += 1;
-        // LCG sederhana agar urutan simulasi bervariasi tapi stabil.
-        let mut s = self
-            .sim_counter
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let mut rnd = move |n: u64| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 33) % n) as usize
-        };
-        const NAMES: [&str; 12] = [
-            "rina_live", "budi.santoso", "sari_dewi", "agus99", "putri.ayu",
-            "dimaspratama", "nina.k", "fajar_ramadhan", "lia.rahma", "eko_p",
-            "maya.sari", "rizky.f",
-        ];
-        const CHATS: [&str; 10] = [
-            "halo kak, baru join",
-            "suaranya jernih banget",
-            "semangat LIVE-nya!",
-            "itu pakai aplikasi apa kak?",
-            "salam dari Cirebon",
-            "gambarnya mulus ya",
-            "request lagu dong",
-            "udah follow ya kak",
-            "keren dual canvas-nya",
-            "mantap, lanjut terus",
-        ];
-        const GIFTS: [(&str, u32); 5] = [
-            ("Rose", 1),
-            ("TikTok", 1),
-            ("Finger Heart", 5),
-            ("Perfume", 20),
-            ("Doughnut", 30),
-        ];
-        let user = NAMES[rnd(NAMES.len() as u64)];
-        match rnd(10) {
-            0..=4 => {
-                let text = CHATS[rnd(CHATS.len() as u64)];
-                self.add_feed(FeedKind::Chat, user, text, "", 0);
-                if self.goody.active && rnd(3) == 0 && !self.goody.entries.iter().any(|e| e == user) {
-                    self.goody.entries.push(user.to_string());
-                }
-            }
-            5..=6 => {
-                let (gift, coins) = GIFTS[rnd(GIFTS.len() as u64)];
-                self.add_feed(FeedKind::Gift, user, "", gift, coins);
-            }
-            7 => {
-                self.session_followers += 1;
-                self.add_feed(FeedKind::Follow, user, "mulai mengikuti", "", 0);
-            }
-            8 => {
-                self.session_shares += 1;
-                self.add_feed(FeedKind::Share, user, "membagikan LIVE", "", 0);
-            }
-            _ => {
-                self.add_feed(FeedKind::Join, user, "bergabung", "", 0);
-            }
-        }
-        let drift = rnd(9) as i32 - 3;
-        self.viewers = (self.viewers as i32 + drift + 2).clamp(1, 9999) as u32;
-        self.peak_viewers = self.peak_viewers.max(self.viewers);
-        self.likes += 3 + rnd(40) as u64;
-    }
-
-    // ------------------------------------------------------------ goody
-
-    fn create_goody(&mut self) {
-        if self.goody.active {
-            self.log("Goody Bag masih aktif. Undi/selesaikan dulu.");
-            return;
-        }
-        if self.goody_coins_input > self.state.coin_balance {
-            self.log(format!(
-                "Poin lokal tidak cukup: butuh {}, saldo {}.",
-                self.goody_coins_input, self.state.coin_balance
-            ));
-            return;
-        }
-        self.state.coin_balance -= self.goody_coins_input;
-        self.goody = GoodyBag {
-            active: true,
-            coins: self.goody_coins_input,
-            winners_count: self.goody_winners_input.max(1),
-            duration_secs: self.goody_minutes_input.max(1) * 60,
-            entries: Vec::new(),
-            winners: Vec::new(),
-        };
-        self.goody_started = Some(Instant::now());
-        self.mark_dirty();
-        self.add_feed(
-            FeedKind::System,
-            "AdiLive",
-            &format!(
-                "Goody Bag lokal dibuka: {} poin lokal untuk {} pemenang. Peserta dari chat lokal.",
-                self.goody.coins, self.goody.winners_count
-            ),
-            "",
-            0,
-        );
-        self.log("Goody Bag lokal dibuat (poin lokal, tanpa API TikTok).");
-    }
-
-    fn draw_goody(&mut self) {
-        if !self.goody.active {
-            return;
-        }
-        if self.goody.entries.is_empty() {
-            self.log("Belum ada peserta Goody Bag — undian dibatalkan, poin lokal dikembalikan.");
-            self.state.coin_balance += self.goody.coins;
-            self.goody.active = false;
-            self.mark_dirty();
-            return;
-        }
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42);
-        let winners = self.goody.draw(seed);
-        let per = self.goody.coins_per_winner();
-        let line = format!(
-            "Goody Bag {} poin lokal — pemenang: {} ({} poin/orang)",
-            self.goody.coins,
-            winners.join(", "),
-            per
-        );
-        self.state.goody_history.push(line.clone());
-        if self.state.goody_history.len() > 30 {
-            self.state.goody_history.drain(..10);
-        }
-        self.mark_dirty();
-        self.add_feed(FeedKind::System, "AdiLive", &line, "", 0);
-        self.log(line);
-    }
-
-    // ----------------------------------------------------------- updater
-
-    fn check_update(&mut self) {
-        if self.update_rx.is_some() {
-            return;
-        }
-        let repo = self.state.settings.repo.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(updater::check_latest(&repo));
-        });
-        self.update_rx = Some(rx);
-        self.update_status = format!(
-            "Mengecek rilis terbaru {} di GitHub…",
-            self.state.settings.repo
-        );
-    }
-
-    fn poll_update(&mut self) {
-        let Some(rx) = &self.update_rx else { return };
-        match rx.try_recv() {
-            Ok(Ok(info)) => {
-                self.update_rx = None;
-                match updater::compare_versions(&info.tag, model::VERSION) {
-                    Ordering::Greater => {
-                        self.update_status = format!(
-                            "Versi baru tersedia: {} (kamu v{}).",
-                            info.tag,
-                            model::VERSION
-                        );
-                        let skipped = self.state.settings.skipped_update_version == info.tag;
-                        let busy = self.live != LiveState::Offline || self.recorder.is_some();
-                        if skipped {
-                            self.update_status
-                                .push_str(" Versi ini kamu lewati sebelumnya.");
-                        } else if busy {
-                            self.update_status
-                                .push_str(" Popup ditunda selama LIVE/rekaman.");
-                        } else {
-                            self.update_popup = Some(info);
-                        }
-                    }
-                    _ => {
-                        self.update_status = format!(
-                            "Sudah versi terbaru (rilis terakhir {}, kamu v{}).",
-                            info.tag,
-                            model::VERSION
-                        );
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                self.update_rx = None;
-                self.update_status = e;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.update_rx = None;
-                self.update_status = "Cek pembaruan terputus.".into();
-            }
-        }
-    }
-
-    // --------------------------------------------------------- screenshot
-
-    fn request_screenshot(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.pending_screenshot = Some(path);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-    }
-
-    fn handle_screenshot_event(&mut self, ctx: &egui::Context) {
-        let events = ctx.input(|i| i.events.clone());
-        for ev in events {
-            if let egui::Event::Screenshot { image, .. } = ev {
-                if let Some(path) = self.pending_screenshot.take() {
-                    let [w, h] = image.size;
-                    let mut rgba = Vec::with_capacity(w * h * 4);
-                    for px in &image.pixels {
-                        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
-                    }
-                    let result = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-                        .ok_or_else(|| "buffer screenshot tidak valid".to_string())
-                        .and_then(|img| {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            img.save(&path)
-                                .map_err(|e| format!("gagal menyimpan PNG: {e}"))
-                        });
-                    match result {
-                        Ok(()) => self.log(format!("Screenshot tersimpan: {}", path.display())),
-                        Err(e) => self.log(e),
-                    }
-                    if self.screenshot_cli.is_some() {
-                        self.screenshot_done = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
-            }
-        }
-    }
-
-    // --------------------------------------------------------- soundboard
-
-    fn play_pad(&mut self, idx: usize) {
-        const PADS: [&str; 6] = ["GG!", "Tepuk Tangan", "Horn", "Wow!", "Boom", "Rimshot"];
-        let idx = idx.min(5);
-        let name = PADS[idx];
-        self.pad_flash[idx] = Some(Instant::now());
-        match play_pad_sound(idx, &self.data_dir) {
-            Ok(player) => self.log(format!("Soundboard \"{name}\" diputar via {player}.")),
-            Err(e) => self.log(format!("Soundboard \"{name}\": {e}")),
-        }
-    }
-
-    fn refresh_devices(&mut self) {
-        self.vcam = extras::virtual_cam_status();
-        self.device_lists = capture::enumerate_devices();
-        let _ = self.audio_engine.refresh_devices();
-        let ffmpeg = crate::recording::find_ffmpeg()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "tidak ditemukan".into());
-        let audio = self.audio_engine.status();
-        self.device_status = format!(
-            "ffmpeg: {ffmpeg}\nKamera/capture: {}\nAudio: {}\nJendela: {}\nVirtual camera: {}\n{}{}",
-            if self.device_lists.video.is_empty() { "tidak ditemukan".into() } else { self.device_lists.video.join(", ") },
-            if self.device_lists.audio.is_empty() { "tidak ditemukan".into() } else { self.device_lists.audio.join(", ") },
-            if self.device_lists.windows.is_empty() { "tidak ditemukan".into() } else { self.device_lists.windows.join(", ") },
-            self.vcam.detail,
-            self.device_lists.error.clone().unwrap_or_default(),
-            audio.message,
-        );
-        self.log("Perangkat dicek ulang (kamera/audio/jendela via ffmpeg).");
-    }
-}
-
-/// Sintesis bunyi soundboard yang berbeda per pad, tulis WAV, lalu
-/// mainkan dengan ffplay bawaan (fallback paplay/aplay di Linux).
-fn play_pad_sound(idx: usize, data_dir: &std::path::Path) -> Result<String, String> {
-    let sample_rate = 44100u32;
-    let dur = [0.55f32, 0.8, 0.7, 0.65, 0.9, 0.55][idx.min(5)];
-    let n = (sample_rate as f32 * dur) as usize;
-    let mut wav: Vec<u8> = Vec::with_capacity(44 + n * 2);
-    let data_len = (n * 2) as u32;
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    let mut seed = 0x1234_5678u32 ^ (idx as u32 * 0x9e37_79b9);
-    let mut noise = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
-    };
-    let mut phase = 0.0f32;
-    for i in 0..n {
-        let t = i as f32 / sample_rate as f32;
-        let v = match idx {
-            0 => { // GG: dua nada naik
-                let f = if t < 0.22 { 880.0 } else { 1318.5 };
-                phase += 2.0 * std::f32::consts::PI * f / sample_rate as f32;
-                phase.sin() * (1.0 - t / dur) * 0.55
-            }
-            1 => { // tepuk: burst noise berulang
-                let burst = ((t * 9.0).fract() < 0.28) as u8 as f32;
-                noise() * burst * (-t * 3.0).exp() * 0.65
-            }
-            2 => { // horn: square-ish harmonik
-                phase += 2.0 * std::f32::consts::PI * 392.0 / sample_rate as f32;
-                (phase.sin() + 0.45 * (2.0 * phase).sin() + 0.2 * (3.0 * phase).sin())
-                    * (1.0 - (t / dur) * 0.55) * 0.38
-            }
-            3 => { // wow: sweep turun
-                let f = 900.0 - 520.0 * (t / dur);
-                phase += 2.0 * std::f32::consts::PI * f / sample_rate as f32;
-                phase.sin() * (1.0 - t / dur) * 0.55
-            }
-            4 => { // boom: sine rendah decay + noise awal
-                phase += 2.0 * std::f32::consts::PI * (92.0 - 38.0 * (t / dur)) / sample_rate as f32;
-                (phase.sin() * 0.85 + noise() * (-t * 18.0).exp() * 0.25) * (-t * 4.2).exp()
-            }
-            _ => { // rimshot: noise tajam + ping
-                phase += 2.0 * std::f32::consts::PI * 1760.0 / sample_rate as f32;
-                (noise() * (-t * 28.0).exp() * 0.7 + phase.sin() * (-t * 16.0).exp() * 0.35)
-            }
-        };
-        wav.extend_from_slice(&((v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
-    }
-    let path = data_dir.join(format!("soundboard-pad-{idx}.wav"));
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    std::fs::write(&path, wav).map_err(|e| format!("gagal menulis WAV: {e}"))?;
-    let bundled = crate::recording::find_ffplay();
-    let mut players: Vec<(String, Vec<&str>)> = Vec::new();
-    if let Some(path) = bundled { players.push((path.display().to_string(), vec!["-nodisp", "-autoexit", "-loglevel", "quiet"])); }
-    players.push(("paplay".into(), vec![]));
-    players.push(("aplay".into(), vec!["-q"]));
-    for (player, args) in players {
-        let mut cmd = std::process::Command::new(&player);
-        cmd.args(&args).arg(&path);
-        cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if cmd.spawn().is_ok() {
-            return Ok(player.to_string());
-        }
-    }
-    Err("ffplay bawaan AdiLive tidak ditemukan di folder runtime — pasang ulang Setup/Portable lengkap".into())
 }
 
 fn fmt_duration(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h:02}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-// ============================================================ UI helpers
-
-fn fill_btn(ui: &mut egui::Ui, label: &str, fill: Color32) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).color(TEXT))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, BORDER)),
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
     )
-    .clicked()
-}
-
-fn small_btn(ui: &mut egui::Ui, label: &str) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(TEXT))
-            .fill(CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER)),
-    )
-    .clicked()
-}
-
-fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).strong().size(13.0).color(TEXT));
 }
 
 fn panel_frame() -> egui::Frame {
-    egui::Frame::default()
+    egui::Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(egui::Stroke::new(1.0, BORDER))
         .inner_margin(egui::Margin::same(6))
+        .corner_radius(6)
 }
 
-impl AdiLiveApp {
-    // ---------------------------------------------------------- menu bar
+fn dock_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(11.0).color(DIM).strong());
+    ui.add_space(2.0);
+}
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        {
-            let widgets = &mut ui.style_mut().visuals.widgets;
-            for w in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-                &mut widgets.open,
-            ] {
-                w.bg_fill = Color32::TRANSPARENT;
-                w.weak_bg_fill = Color32::TRANSPARENT;
-                w.bg_stroke = Stroke::NONE;
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Eye,
+    EyeOff,
+    Lock,
+    Unlock,
+    Plus,
+    Trash,
+    Gear,
+    Up,
+    Down,
+}
+
+/// Self-drawn pictogram button (no icon font, no copied assets).
+fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
+    let painter = ui.painter();
+    let bg = if resp.hovered() { PANEL } else { PANEL2 };
+    painter.rect_filled(rect, 4.0, bg);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let color = if active { AMBER } else { TEXT };
+    let stroke = egui::Stroke::new(1.6, color);
+    let c = rect.center();
+    match icon {
+        Icon::Eye | Icon::EyeOff => {
+            // almond outline + pupil; slash when hidden
+            let pts: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0 * std::f32::consts::TAU;
+                    egui::pos2(c.x + t.cos() * 8.0, c.y + t.sin() * 4.5)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.circle_filled(c, 2.4, color);
+            if icon == Icon::EyeOff {
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x - 8.0, c.y + 6.0),
+                        egui::pos2(c.x + 8.0, c.y - 6.0),
+                    ],
+                    egui::Stroke::new(1.8, RED),
+                );
             }
         }
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("AdiLive v{}", model::VERSION))
-                    .strong()
-                    .color(TEXT),
+        Icon::Lock | Icon::Unlock => {
+            let body =
+                egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(11.0, 8.0));
+            painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(egui::pos2(c.x, c.y + 2.5), 1.8, color);
+            let shackle: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let t = std::f32::consts::PI + i as f32 / 10.0 * std::f32::consts::PI;
+                    let lift = if icon == Icon::Unlock && i > 5 {
+                        -2.5
+                    } else {
+                        0.0
+                    };
+                    egui::pos2(c.x + t.cos() * 4.0, c.y - 1.5 + t.sin() * 4.0 + lift)
+                })
+                .collect();
+            painter.add(egui::Shape::line(shackle, stroke));
+        }
+        Icon::Plus => {
+            painter.line_segment(
+                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
+                stroke,
             );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)],
+                stroke,
+            );
+        }
+        Icon::Trash => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 6.0, c.y - 4.0),
+                    egui::pos2(c.x + 6.0, c.y - 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.0, c.y - 7.0),
+                    egui::pos2(c.x + 2.0, c.y - 7.0),
+                ],
+                stroke,
+            );
+            let body = egui::Rect::from_min_max(
+                egui::pos2(c.x - 4.5, c.y - 3.0),
+                egui::pos2(c.x + 4.5, c.y + 7.0),
+            );
+            painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 5.0)],
+                stroke,
+            );
+        }
+        Icon::Gear => {
+            painter.circle_stroke(c, 4.0, stroke);
+            painter.circle_filled(c, 1.6, color);
+            for i in 0..8 {
+                let t = i as f32 / 8.0 * std::f32::consts::TAU;
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x + t.cos() * 5.0, c.y + t.sin() * 5.0),
+                        egui::pos2(c.x + t.cos() * 7.5, c.y + t.sin() * 7.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Up | Icon::Down => {
+            let dir = if icon == Icon::Up { -1.0 } else { 1.0 };
+            let pts = vec![
+                egui::pos2(c.x - 5.0, c.y - dir * 3.0),
+                egui::pos2(c.x, c.y + dir * 3.5),
+                egui::pos2(c.x + 5.0, c.y - dir * 3.0),
+            ];
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, color)));
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
+impl AdiLive {
+    fn render_texture(
+        &mut self,
+        ctx: &egui::Context,
+        scene_idx: usize,
+        slot: u8,
+        orient: Orientation,
+    ) -> egui::TextureId {
+        let (cw, ch) = orient.canvas_size();
+        let scale = 640.0 / cw.max(ch) as f32;
+        let w = (cw as f32 * scale) as u32;
+        let h = (ch as f32 * scale) as u32;
+        let frames = self.providers.frames();
+        let scene = self.profile.scenes[scene_idx].clone();
+        let frame = compose::render_scene(&scene, w, h, &frames, &mut self.images);
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame.rgba);
+        let handle_slot = match slot {
+            0 => &mut self.preview_texture,
+            1 => &mut self.program_texture,
+            _ => &mut self.detached_texture,
+        };
+        match handle_slot {
+            Some(handle) => {
+                handle.set(image, egui::TextureOptions::LINEAR);
+                handle.id()
+            }
+            None => {
+                let handle =
+                    ctx.load_texture(format!("canvas{slot}"), image, egui::TextureOptions::LINEAR);
+                let id = handle.id();
+                *handle_slot = Some(handle);
+                id
+            }
+        }
+    }
+
+    /// Draw canvas for a scene inside `rect`. Interactive when editing.
+    fn canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        scene_idx: usize,
+        slot: u8,
+        interactive: bool,
+        orient: Orientation,
+    ) {
+        let (cw, ch) = orient.canvas_size();
+        let aspect = cw as f32 / ch as f32;
+        let mut size = rect.size();
+        if size.x / size.y > aspect {
+            size.x = size.y * aspect;
+        } else {
+            size.y = size.x / aspect;
+        }
+        if interactive {
+            size *= self.zoom;
+        }
+        let canvas_rect = egui::Rect::from_center_size(rect.center(), size);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(5, 6, 10));
+        let tex = self.render_texture(ui.ctx(), scene_idx, slot, orient);
+        painter.image(
+            tex,
+            canvas_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        // safe-area guide
+        let guide = canvas_rect.shrink(canvas_rect.width() * 0.035);
+        painter.rect_stroke(
+            guide,
+            0.0,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        // Honest status overlay on capture-like sources: a black
+        // or waiting source explains itself on the canvas
+        // (2026-12-26: Game + Display Capture black, no status).
+        if interactive {
+            let scene = self.profile.scenes[scene_idx].clone();
+            for src in scene.sources.iter().filter(|s| s.visible) {
+                if !matches!(
+                    src.kind,
+                    SourceKind::DisplayCapture
+                        | SourceKind::WindowCapture
+                        | SourceKind::GameCapture
+                        | SourceKind::Camera
+                ) {
+                    continue;
+                }
+                let Some(state) = self.providers.state(src.id) else {
+                    continue;
+                };
+                let text = {
+                    let st = state.lock().unwrap();
+                    let black = st
+                        .frame
+                        .as_ref()
+                        .map(|f| capture::frame_is_black(f))
+                        .unwrap_or(false);
+                    capture::capture_status(
+                        src.kind,
+                        &src.device_id,
+                        st.error.as_deref(),
+                        st.status.as_deref(),
+                        st.frames_received,
+                        st.last_frame.map(|t| t.elapsed().as_secs_f32()),
+                        black,
+                    )
+                };
+                if let Some(text) = text {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(
+                            canvas_rect.min.x + src.x * canvas_rect.width(),
+                            canvas_rect.min.y + src.y * canvas_rect.height(),
+                        ),
+                        egui::vec2(
+                            src.w * canvas_rect.width(),
+                            src.h * canvas_rect.height(),
+                        ),
+                    );
+                    let box_rect = egui::Rect::from_center_size(
+                        r.center(),
+                        egui::vec2((r.width() * 0.86).min(560.0), 64.0),
+                    );
+                    painter.rect_filled(
+                        box_rect,
+                        8.0,
+                        egui::Color32::from_rgba_unmultiplied(10, 12, 18, 215),
+                    );
+                    painter.rect_stroke(
+                        box_rect,
+                        8.0,
+                        egui::Stroke::new(1.0, AMBER),
+                        egui::StrokeKind::Inside,
+                    );
+                    // simple word wrap ~64 chars/line
+                    let mut lines: Vec<String> = Vec::new();
+                    let mut cur = String::new();
+                    for word in text.split_whitespace() {
+                        if cur.len() + word.len() + 1 > 64 && !cur.is_empty() {
+                            lines.push(std::mem::take(&mut cur));
+                        }
+                        if !cur.is_empty() {
+                            cur.push(' ');
+                        }
+                        cur.push_str(word);
+                    }
+                    if !cur.is_empty() {
+                        lines.push(cur);
+                    }
+                    let title = format!("{} — {}", src.name, src.kind.label());
+                    painter.text(
+                        egui::pos2(box_rect.center().x, box_rect.min.y + 8.0),
+                        egui::Align2::CENTER_TOP,
+                        title,
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::WHITE,
+                    );
+                    for (i, line) in lines.iter().take(2).enumerate() {
+                        painter.text(
+                            egui::pos2(
+                                box_rect.center().x,
+                                box_rect.min.y + 28.0 + i as f32 * 15.0,
+                            ),
+                            egui::Align2::CENTER_TOP,
+                            line,
+                            egui::FontId::proportional(11.5),
+                            AMBER,
+                        );
+                    }
+                }
+            }
+        }
+        if !interactive {
+            return;
+        }
+        // interaction
+        let response = ui.interact(rect, ui.id().with("canvas"), egui::Sense::click_and_drag());
+        let to_norm = |pos: egui::Pos2| -> egui::Vec2 {
+            egui::vec2(
+                (pos.x - canvas_rect.min.x) / canvas_rect.width(),
+                (pos.y - canvas_rect.min.y) / canvas_rect.height(),
+            )
+        };
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let n = to_norm(pos);
+                // resize handle of selected first
+                let mut started = false;
+                if let Some(src) = self.selected().cloned() {
+                    let corner = egui::vec2(src.x + src.w, src.y + src.h);
+                    if (n - corner).length() < 0.035 && !src.locked {
+                        self.drag = Some((src.id, DragMode::Resize, n));
+                        started = true;
+                    }
+                }
+                if !started {
+                    let scene = self.active_scene().clone();
+                    for src in scene.sources.iter().rev() {
+                        if !src.visible {
+                            continue;
+                        }
+                        if n.x >= src.x
+                            && n.x <= src.x + src.w
+                            && n.y >= src.y
+                            && n.y <= src.y + src.h
+                        {
+                            self.selected_source = Some(src.id);
+                            if !src.locked {
+                                self.drag =
+                                    Some((src.id, DragMode::Move, n - egui::vec2(src.x, src.y)));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if response.dragged() {
+            if let (Some(pos), Some((id, mode, offset))) =
+                (response.interact_pointer_pos(), self.drag)
+            {
+                let n = to_norm(pos);
+                if let Some(src) = self
+                    .active_scene_mut()
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    match mode {
+                        DragMode::Move => {
+                            src.x = (n.x - offset.x).clamp(-0.5, 1.0);
+                            src.y = (n.y - offset.y).clamp(-0.5, 1.0);
+                        }
+                        DragMode::Resize => {
+                            src.w = (n.x - src.x).clamp(0.03, 2.0);
+                            src.h = (n.y - src.y).clamp(0.03, 2.0);
+                        }
+                    }
+                }
+            }
+        }
+        if response.drag_stopped() {
+            self.drag = None;
+        }
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let n = to_norm(pos);
+                let scene = self.active_scene().clone();
+                let mut hit = None;
+                for src in scene.sources.iter().rev() {
+                    if src.visible
+                        && n.x >= src.x
+                        && n.x <= src.x + src.w
+                        && n.y >= src.y
+                        && n.y <= src.y + src.h
+                    {
+                        hit = Some(src.id);
+                        break;
+                    }
+                }
+                self.selected_source = hit;
+            }
+        }
+        // selection outline + handles + label
+        if let Some(src) = self.selected().cloned() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(
+                    canvas_rect.min.x + src.x * canvas_rect.width(),
+                    canvas_rect.min.y + src.y * canvas_rect.height(),
+                ),
+                egui::vec2(src.w * canvas_rect.width(), src.h * canvas_rect.height()),
+            );
+            painter.rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(2.0, RED),
+                egui::StrokeKind::Inside,
+            );
+            for corner in [
+                r.min,
+                egui::pos2(r.max.x, r.min.y),
+                egui::pos2(r.min.x, r.max.y),
+                r.max,
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, egui::vec2(9.0, 9.0)),
+                    1.0,
+                    egui::Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(corner, egui::vec2(9.0, 9.0)),
+                    1.0,
+                    egui::Stroke::new(1.5, RED),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let (cw, ch) = orient.canvas_size();
+            let label = format!(
+                "{}  {}x{}",
+                src.name,
+                (src.w * cw as f32) as i32,
+                (src.h * ch as f32) as i32
+            );
+            let label_pos = egui::pos2(r.min.x, (r.min.y - 18.0).max(rect.min.y + 2.0));
+            painter.text(
+                label_pos,
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
+    fn vu_meter(&self, ui: &mut egui::Ui, peak: f32, muted: bool) {
+        let width = ui.available_width().max(60.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let segments = 28;
+        let db = if peak > 0.0001 {
+            20.0 * peak.log10()
+        } else {
+            -60.0
+        };
+        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        for i in 0..segments {
+            let t = i as f32 / segments as f32;
+            let x = rect.min.x + t * rect.width();
+            let seg = egui::Rect::from_min_size(
+                egui::pos2(x, rect.min.y),
+                egui::vec2(rect.width() / segments as f32 - 1.5, rect.height()),
+            );
+            let lit = !muted && t <= level;
+            let color = if t > 0.88 {
+                RED
+            } else if t > 0.72 {
+                AMBER
+            } else {
+                GREEN
+            };
+            painter.rect_filled(
+                seg,
+                1.0,
+                if lit {
+                    color
+                } else {
+                    egui::Color32::from_rgb(38, 45, 60)
+                },
+            );
+        }
+    }
+
+    fn mixer_channel(&mut self, ui: &mut egui::Ui, title: &str, is_mic: bool) {
+        let (peak_raw, peak_age, device_name, error, running, no_signal) = {
+            let st = self.audio_state.lock().unwrap();
+            let ch = if is_mic { &st.mic } else { &st.desktop };
+            let no_signal = crate::audio::no_signal_hint(
+                ch.running,
+                ch.error.is_some(),
+                ch.started.map(|t| t.elapsed().as_secs_f32()),
+                ch.last_signal.map(|t| t.elapsed().as_secs_f32()),
+            );
+            (
+                ch.peak,
+                ch.peak_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(f32::MAX),
+                ch.device_name.clone(),
+                ch.error.clone(),
+                ch.running,
+                no_signal,
+            )
+        };
+        let (gain, muted) = if is_mic {
+            (self.profile.mic_volume, self.profile.mic_muted)
+        } else {
+            (self.profile.desktop_volume, self.profile.desktop_muted)
+        };
+        // Decay by peak age: a silent desktop (no WASAPI
+        // buffers) or dead stream must fall to zero, and the
+        // meter can never contradict the no-signal hint.
+        let peak = crate::audio::display_peak(peak_raw, peak_age, gain);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).size(12.0).color(TEXT).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let db = if gain > 0.001 {
+                    format!("{:.1} dB", 20.0 * gain.log10())
+                } else {
+                    "-inf dB".into()
+                };
+                ui.label(egui::RichText::new(db).size(11.0).color(DIM));
+            });
+        });
+        if let Some(err) = error {
+            ui.label(egui::RichText::new(err).size(10.5).color(AMBER));
+        } else if running && !device_name.is_empty() {
+            ui.label(egui::RichText::new(device_name).size(10.5).color(DIM));
+        }
+        if no_signal {
+            ui.label(
+                egui::RichText::new(if is_mic {
+                    "Tidak ada sinyal mic. Cek: mic tidak mute, izin Windows Settings > Privacy & security > Microphone (izinkan aplikasi desktop), dan device terpilih di Settings > Audio."
+                } else {
+                    "Tidak ada sinyal desktop. Putar suara apa pun untuk tes; kalau tetap diam, cek device output Windows."
+                })
+                .size(10.5)
+                .color(AMBER),
+            );
+        }
+        self.vu_meter(ui, peak, muted);
+        ui.horizontal(|ui| {
+            let mut g = gain;
+            let slider = egui::Slider::new(&mut g, 0.0..=2.0)
+                .show_value(false)
+                .trailing_fill(true);
+            if ui
+                .add_sized([ui.available_width() - 64.0, 18.0], slider)
+                .changed()
+            {
+                if is_mic {
+                    self.profile.mic_volume = g;
+                } else {
+                    self.profile.desktop_volume = g;
+                }
+            }
+            let label = if muted { "Muted" } else { "Mute" };
+            let btn = egui::Button::new(egui::RichText::new(label).size(11.0)).fill(if muted {
+                RED
+            } else {
+                PANEL2
+            });
+            if ui.add(btn).clicked() {
+                if is_mic {
+                    self.profile.mic_muted = !self.profile.mic_muted;
+                } else {
+                    self.profile.desktop_muted = !self.profile.desktop_muted;
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for AdiLive {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
+        // Adaptive repaint: 15fps while active, 2fps idle, 1fps eco.
+        // Was unconditional 66ms even minimized/static.
+        let active = {
+            let st = self.engine.stats.lock().unwrap();
+            st.streaming || st.recording
+        } || self.live.state.lock().unwrap().connected;
+        let repaint_ms = if self.eco_mode && !active {
+            1000
+        } else if active {
+            66
+        } else {
+            500
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        if self.last_mem_check.elapsed() > Duration::from_secs(2) {
+            self.mem_snapshot = memguard::snapshot();
+            self.last_mem_check = Instant::now();
+        }
+        if self.profile.auto_adapt_enabled
+            && self.last_adapt_check.elapsed() > Duration::from_secs(5)
+        {
+            self.last_adapt_check = Instant::now();
+            let (dropped, active) = {
+                let st = self.engine.stats.lock().unwrap();
+                (st.dropped_frames, st.streaming || st.recording)
+            };
+            if active && dropped > self.last_dropped + 30 {
+                if let Some(next) = self.profile.output_preset().step_down() {
+                    self.profile.set_output_preset(next);
+                    self.notice = Some(format!(
+                        "Auto-adapt: stepped down to {}",
+                        next.short_label()
+                    ));
+                }
+            }
+            self.last_dropped = dropped;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num0)) {
+            self.ui_scale = 1.0;
+            self.profile.ui_scale_percent = 100;
+            ctx.set_pixels_per_point(1.0);
+        }
+        // sync engine config
+        {
+            let mut cfg = self.engine.config.lock().unwrap();
+            cfg.profile = self.profile.clone();
+            cfg.program_scene = self.program_scene;
+            cfg.pause_live = self.pause_live;
+            cfg.alert_text = if self.profile.alert_box {
+                let latest = self
+                    .live
+                    .state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "gift" || e.kind == "follow")
+                    .map(|e| (e.seq, format!("{} {}", e.user, e.text)));
+                match latest {
+                    Some((seq, text)) => {
+                        let fresh = match &self.alert_seen {
+                            Some((s, at, _)) if *s == seq => at.elapsed() < Duration::from_secs(6),
+                            _ => {
+                                self.alert_seen = Some((seq, Instant::now(), text.clone()));
+                                true
+                            }
+                        };
+                        if fresh {
+                            text
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+        }
+        if self.last_save.elapsed() > Duration::from_secs(5) && !self.demo {
+            save_profile(&self.profile);
+            self.last_save = Instant::now();
+        }
+        self.hotkeys(ctx);
+        self.tick_extras();
+
+        let stats = self.engine.stats.lock().unwrap().clone();
+        if self.last_diag_sample.elapsed() >= Duration::from_secs(1) {
+            self.last_diag_sample = Instant::now();
+            let (w, h) = self.profile.canvas_size();
+            self.diag_ring.push(diagnostics::DiagSample {
+                at_secs: self.diag_started.elapsed().as_secs(),
+                encoder_fps: stats.fps_actual,
+                video_kbps: self.profile.video_bitrate_kbps,
+                send_kbps: stats.stream_bitrate_kbps,
+                dropped: stats.dropped_frames,
+                cpu_pct: None,
+                gpu_pct: None,
+                target: format!(
+                    "{}x{}@{} {}kbps",
+                    w,
+                    h,
+                    self.profile.fps,
+                    self.profile.video_bitrate_kbps + self.profile.audio_bitrate_kbps
+                ),
+                event: if stats.streaming {
+                    "LIVE".into()
+                } else if stats.recording {
+                    "REC".into()
+                } else {
+                    String::new()
+                },
+            });
+        }
+
+        // ---------- menu bar ----------
+        egui::Panel::top("menubar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(6, 3)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("AdiLive")
+                            .color(TEXT)
+                            .strong()
+                            .size(14.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.menu_button(self.tr("file"), |ui| {
+                            if ui.button(self.tr("save_profile")).clicked() {
+                                save_profile(&self.profile);
+                                self.notice = Some("Profile saved.".into());
+                                ui.close();
+                            }
+                            if ui.button(self.tr("export_profile")).clicked() {
+                                let dir = PathBuf::from(&self.profile.record_dir);
+                                let _ = std::fs::create_dir_all(&dir);
+                                let path = dir.join("adilive-profile.json");
+                                match serde_json::to_string_pretty(&self.profile)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|t| {
+                                        std::fs::write(&path, t).map_err(|e| e.to_string())
+                                    }) {
+                                    Ok(_) => {
+                                        self.notice =
+                                            Some(format!("Profile exported to {}", path.display()))
+                                    }
+                                    Err(e) => self.notice = Some(format!("Export failed: {e}")),
+                                }
+                                ui.close();
+                            }
+                            if ui.button(self.tr("import_profile")).clicked() {
+                                self.show_import = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(self.tr("exit")).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.menu_button(self.tr("edit"), |ui| {
+                            if ui.button(self.tr("add_scene")).clicked() {
+                                self.add_scene();
+                                ui.close();
+                            }
+                            if ui.button(self.tr("duplicate_scene")).clicked() {
+                                self.duplicate_scene();
+                                ui.close();
+                            }
+                            if ui.button(self.tr("rename_scene")).clicked() {
+                                self.rename_scene = Some(self.active_scene().name.clone());
+                                ui.close();
+                            }
+                            if ui.button(self.tr("delete_scene")).clicked() {
+                                self.delete_scene();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(self.tr("add_source")).clicked() {
+                                self.open_add_source();
+                                ui.close();
+                            }
+                            if ui.button(self.tr("duplicate_source")).clicked() {
+                                self.duplicate_source();
+                                ui.close();
+                            }
+                            if ui.button(self.tr("delete_source")).clicked() {
+                                self.delete_source();
+                                ui.close();
+                            }
+                            ui.separator();
+                            // Reference menu bar is 6 menus
+                            // (File/Edit/View/Docks/Tools/Help); scene
+                            // switching and add-source kinds live here
+                            // as submenus so no function is lost.
+                            ui.menu_button(self.tr("scenes"), |ui| {
+                                let names: Vec<String> = self
+                                    .profile
+                                    .scenes
+                                    .iter()
+                                    .map(|s| s.name.clone())
+                                    .collect();
+                                for (i, name) in names.iter().enumerate() {
+                                    if ui.button(name).clicked() {
+                                        self.switch_scene(i);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.menu_button(self.tr("sources"), |ui| {
+                                for kind in SourceKind::all() {
+                                    if ui.button(format!("Add {}", kind.label())).clicked() {
+                                        self.add_kind = kind;
+                                        self.open_add_source();
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                        ui.menu_button(self.tr("view"), |ui| {
+                            let lbl_studio_mode = self.tr("studio_mode");
+                            if ui
+                                .checkbox(&mut self.studio_mode, lbl_studio_mode)
+                                .changed()
+                            {
+                                if !self.studio_mode {
+                                    self.program_scene = self.profile.active_scene;
+                                }
+                            }
+                            let lbl_live_feed = self.tr("live_feed");
+                            if ui
+                                .checkbox(&mut self.show_live_feed, lbl_live_feed)
+                                .changed()
+                            {}
+                            let lbl_detached =
+                                self.tr2("Detached Studio Preview", "Pratinjau Studio Terpisah");
+                            ui.checkbox(&mut self.detached_preview, lbl_detached);
+                            let lbl_detached_program =
+                                self.tr2("Detached shows Program", "Jendela terpisah: Program");
+                            ui.checkbox(&mut self.detached_program, lbl_detached_program);
+                            if ui.button(self.tr("reset_zoom")).clicked() {
+                                self.zoom = 1.0;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(self.tr("docks"), |ui| {
+                            let lbl_live_feed = self.tr("live_feed");
+                            if ui
+                                .checkbox(&mut self.show_live_feed, lbl_live_feed)
+                                .changed()
+                            {}
+                            let lbl_studio_mode = self.tr("studio_mode");
+                            if ui
+                                .checkbox(&mut self.studio_mode, lbl_studio_mode)
+                                .changed()
+                            {
+                                if !self.studio_mode {
+                                    self.program_scene = self.profile.active_scene;
+                                }
+                            }
+                            let lbl_double = self.tr("double_layout");
+                            if ui.checkbox(&mut self.double_layout, lbl_double).changed() {}
+                            let lbl_sb = self.tr("soundboard");
+                            if ui.checkbox(&mut self.show_soundboard, lbl_sb).changed() {}
+                            if ui.button(self.tr("reset_zoom")).clicked() {
+                                self.zoom = 1.0;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(self.tr("tools"), |ui| {
+                            if ui.button(self.tr("self_test")).clicked() {
+                                self.show_selftest = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("hardware_probe")).clicked() {
+                                self.probe = Some(probe::run());
+                                self.settings_tab = SettingsTab::About;
+                                self.show_settings = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("open_recordings")).clicked() {
+                                open_folder(&self.profile.record_dir);
+                                ui.close();
+                            }
+                            if ui.button(self.tr("refresh_devices")).clicked() {
+                                self.refresh_devices();
+                                ui.close();
+                            }
+                            if ui.button("Soundboard").clicked() {
+                                self.show_soundboard = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("viewer_wishes")).clicked() {
+                                self.profile.viewer_wishes = !self.profile.viewer_wishes;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("goody_bag")).clicked() {
+                                self.show_goody_bag = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("live_summary")).clicked() {
+                                self.show_live_summary = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("tutorial")).clicked() {
+                                self.show_tutorial = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("extras")).clicked() {
+                                self.show_extras = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("extension_hub")).clicked() {
+                                self.show_extension_hub = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("camera_devices")).clicked() {
+                                self.show_camera_devices = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr2("Live Feed Settings", "Pengaturan Live Feed")).clicked() {
+                                self.show_live_feed_settings = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr2("LIVE Diagnostics", "Diagnostik LIVE")).clicked() {
+                                self.show_selftest = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("save_replay")).clicked() {
+                                self.save_replay();
+                                ui.close();
+                            }
+                            if ui.button(self.tr("welcome_lang_scale")).clicked() {
+                                self.show_welcome = true;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(self.tr("help"), |ui| {
+                            if ui.button(self.tr("shortcuts")).clicked() {
+                                self.show_shortcuts = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("about")).clicked() {
+                                self.show_about = true;
+                                ui.close();
+                            }
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let name = self.profile.scenes[self.program_scene].name.clone();
+                        ui.label(egui::RichText::new(name).color(DIM).size(12.0));
+                        let (dot, label) = if stats.streaming {
+                            (RED, "LIVE")
+                        } else if stats.recording {
+                            (AMBER, "REC")
+                        } else {
+                            (GREEN, "Ready")
+                        };
+                        ui.label(egui::RichText::new(label).color(dot).size(12.0).strong());
+                    });
+                });
+            });
+
+        // ---------- quick bar (reference: Camera & Devices / Audio /
+        // LIVE Widgets / Remote / Extension Hub / Tutorial / Docs) ----------
+        egui::Panel::top("quickbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr("camera_devices")).clicked() {
+                        self.show_camera_devices = true;
+                    }
+                    if ui.button(self.tr("audio")).clicked() {
+                        self.settings_tab = SettingsTab::Audio;
+                        self.show_settings = true;
+                    }
+                    if ui.button(self.tr("live_widgets")).clicked() {
+                        self.show_live_feed_settings = true;
+                    }
+                    if ui.button("Remote").clicked() {
+                        self.show_extras = true;
+                    }
+                    if ui.button(self.tr("extension_hub")).clicked() {
+                        self.show_extension_hub = true;
+                    }
+                    if ui.button(self.tr("tutorial")).clicked() {
+                        self.show_tutorial = true;
+                    }
+                    if ui.button("Docs").clicked() {
+                        open_url("https://github.com/0xAstrophile/AdiLive#readme");
+                    }
+                });
+            });
+
+        // ---------- status bar ----------
+        egui::Panel::bottom("statusbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(6, 3)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    if stats.streaming {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LIVE {}",
+                                fmt_duration(stats.stream_secs)
+                            ))
+                            .color(RED)
+                            .strong()
+                            .size(12.0),
+                        );
+                        if self.pause_live {
+                            ui.label(
+                                egui::RichText::new("PAUSED (local)")
+                                    .color(AMBER)
+                                    .size(12.0),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(self.tr("offline"))
+                                .color(DIM)
+                                .size(12.0),
+                        );
+                    }
+                    if stats.recording {
+                        ui.label(
+                            egui::RichText::new(format!("REC {}", fmt_duration(stats.record_secs)))
+                                .color(RED)
+                                .size(12.0),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("RTMP Manual").clicked() {
+                            self.settings_tab = SettingsTab::Stream;
+                            self.show_settings = true;
+                        }
+                        if ui.button(self.tr("settings")).clicked() {
+                            self.show_settings = true;
+                        }
+                        if self.profile.memory_guard_enabled {
+                            ui.label(
+                                egui::RichText::new(memguard::describe(&self.mem_snapshot))
+                                    .color(DIM)
+                                    .size(11.0),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Target {} kbps - {} FPS - Drops {} - Encoder {:.0}% - CPU - GPU -",
+                                self.profile.video_bitrate_kbps + self.profile.audio_bitrate_kbps,
+                                self.profile.fps,
+                                stats.dropped_frames,
+                                stats.encoder_load_pct
+                            ))
+                            .color(DIM)
+                            .size(11.5),
+                        );
+                        if stats.streaming {
+                            ui.label(
+                                egui::RichText::new(format!("{} kbps", stats.stream_bitrate_kbps))
+                                    .color(GREEN)
+                                    .size(11.5),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // ---------- bottom docks ----------
+        egui::Panel::bottom("docks")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .default_size(220.0)
+            .size_range(220.0..=220.0)
+            .resizable(false)
+            .show(root_ui, |ui| {
+                // Exact rects per dock: allocate_ui_with_layout expanded
+                // to content min-width and pushed Controls off-screen.
+                let area = ui.available_rect_before_wrap();
+                let widths = [0.16f32, 0.24, 0.26, 0.13, 0.21];
+                let usable = (area.width() - 16.0).max(0.0);
+                let mut x = area.min.x;
+                for (i, frac) in widths.iter().enumerate() {
+                    let w = usable * frac;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(x, area.min.y),
+                        egui::vec2(w, area.height()),
+                    );
+                    x += w + 4.0;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(rect);
+                    panel_frame().show(&mut child, |ui| {
+                        ui.set_min_height(200.0);
+                        ui.set_max_width((w - 12.0).max(0.0));
+                        match i {
+                            0 => self.dock_scenes(ui),
+                            1 => self.dock_sources(ui),
+                            2 => self.dock_mixer(ui),
+                            3 => self.dock_transitions(ui),
+                            _ => self.dock_controls(ui, &stats),
+                        }
+                    });
+                }
+            });
+
+        // ---------- central ----------
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(root_ui, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let toolbar_h = 56.0;
+                let main_rect = egui::Rect::from_min_size(
+                    avail.min,
+                    egui::vec2(avail.width(), avail.height() - toolbar_h),
+                );
+                let feed_w = if self.show_live_feed { 288.0 } else { 0.0 };
+                let canvas_area = egui::Rect::from_min_size(
+                    main_rect.min,
+                    egui::vec2(main_rect.width() - feed_w - 4.0, main_rect.height()),
+                );
+                if self.studio_mode {
+                    let half = (canvas_area.width() - 70.0) / 2.0;
+                    let preview_rect = egui::Rect::from_min_size(
+                        canvas_area.min,
+                        egui::vec2(half, canvas_area.height() - 22.0),
+                    );
+                    let program_rect = egui::Rect::from_min_size(
+                        egui::pos2(canvas_area.min.x + half + 70.0, canvas_area.min.y),
+                        egui::vec2(half, canvas_area.height() - 22.0),
+                    );
+                    ui.painter().text(
+                        preview_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Preview",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        program_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Program",
+                        egui::FontId::proportional(12.0),
+                        RED,
+                    );
+                    let preview_idx = self.profile.active_scene;
+                    let program_idx = self.program_scene;
+                    let orient = self.profile.orientation;
+                    self.canvas(ui, preview_rect, preview_idx, 0, true, orient);
+                    self.canvas(ui, program_rect, program_idx, 1, false, orient);
+                    let btn_rect = egui::Rect::from_center_size(
+                        egui::pos2(canvas_area.min.x + half + 35.0, canvas_area.center().y),
+                        egui::vec2(64.0, 34.0),
+                    );
+                    if ui
+                        .put(btn_rect, egui::Button::new("Transition").fill(BLUE))
+                        .clicked()
+                    {
+                        self.transition();
+                    }
+                } else if self.double_layout {
+                    // Double Layout: same scene previewed in landscape and
+                    // portrait side by side. Output stays the selected
+                    // orientation (see AUDIT.md deviation note).
+                    let idx = self.profile.active_scene;
+                    let land_w = canvas_area.width() * 0.62;
+                    let land_rect = egui::Rect::from_min_size(
+                        canvas_area.min,
+                        egui::vec2(land_w, canvas_area.height() - 22.0),
+                    );
+                    let port_rect = egui::Rect::from_min_size(
+                        egui::pos2(canvas_area.min.x + land_w + 6.0, canvas_area.min.y),
+                        egui::vec2(
+                            canvas_area.width() - land_w - 6.0,
+                            canvas_area.height() - 22.0,
+                        ),
+                    );
+                    self.canvas(ui, land_rect, idx, 0, true, Orientation::Landscape);
+                    self.canvas(ui, port_rect, idx, 1, false, Orientation::Portrait);
+                    ui.painter().text(
+                        land_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Landscape",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        port_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Portrait",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                } else {
+                    let idx = self.profile.active_scene;
+                    let orient = self.profile.orientation;
+                    self.canvas(ui, canvas_area, idx, 0, true, orient);
+                }
+                if self.show_live_feed {
+                    let feed_rect = egui::Rect::from_min_size(
+                        egui::pos2(main_rect.max.x - feed_w, main_rect.min.y),
+                        egui::vec2(feed_w, main_rect.height()),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(feed_rect), |ui| {
+                        self.live_feed(ui, &stats);
+                    });
+                }
+                // zoom + readout row + source toolbar
+                let toolbar_rect = egui::Rect::from_min_size(
+                    egui::pos2(avail.min.x, avail.max.y - toolbar_h),
+                    egui::vec2(avail.width(), toolbar_h),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+                    self.source_toolbar(ui);
+                });
+            });
+
+        self.dialogs(ctx, &stats);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.demo {
+            save_profile(&self.profile);
+        }
+        self.providers.stop_all();
+        if let Some(cap) = self.audio_capture.take() {
+            cap.stop();
+        }
+    }
+}
+
+impl AdiLive {
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.profile.clone());
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.profile.clone());
+            self.profile = prev;
+            self.program_scene = self.profile.active_scene;
+            self.sync_providers();
+        }
+    }
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.profile.clone());
+            self.profile = next;
+            self.program_scene = self.profile.active_scene;
+            self.sync_providers();
+        }
+    }
+    fn add_scene(&mut self) {
+        self.push_undo();
+        let n = self.profile.scenes.len() + 1;
+        let mut scene = model::Scene {
+            name: format!("Scene {n}"),
+            sources: vec![],
+        };
+        let mut bg = self.profile.new_source(SourceKind::Color);
+        bg.name = "Background".into();
+        scene.sources.push(bg);
+        self.profile.scenes.push(scene);
+        let idx = self.profile.scenes.len() - 1;
+        self.switch_scene(idx);
+    }
+    fn duplicate_scene(&mut self) {
+        self.push_undo();
+        let mut scene = self.active_scene().clone();
+        scene.name = format!("{} Copy", scene.name);
+        for src in scene.sources.iter_mut() {
+            src.id = self.profile.next_id;
+            self.profile.next_id += 1;
+        }
+        self.profile.scenes.push(scene);
+        let idx = self.profile.scenes.len() - 1;
+        self.switch_scene(idx);
+        self.sync_providers();
+    }
+    fn delete_scene(&mut self) {
+        self.push_undo();
+        if self.profile.scenes.len() <= 1 {
+            self.notice = Some("At least one scene is required.".into());
+            return;
+        }
+        let idx = self.profile.active_scene;
+        self.profile.scenes.remove(idx);
+        let new_idx = idx.min(self.profile.scenes.len() - 1);
+        self.program_scene = self.program_scene.min(self.profile.scenes.len() - 1);
+        self.switch_scene(new_idx);
+        self.sync_providers();
+    }
+    fn open_add_source(&mut self) {
+        self.add_name = self.add_kind.label().to_string();
+        self.add_device_id = match self.add_kind {
+            SourceKind::DisplayCapture => capture::list_monitors()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            SourceKind::WindowCapture | SourceKind::GameCapture => capture::list_windows()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            SourceKind::Camera => capture::list_cameras()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.show_add_source = true;
+    }
+    fn duplicate_source(&mut self) {
+        self.push_undo();
+        if let Some(src) = self.selected().cloned() {
+            let mut copy = src;
+            copy.id = self.profile.next_id;
+            self.profile.next_id += 1;
+            copy.name = format!("{} Copy", copy.name);
+            copy.x = (copy.x + 0.03).min(0.95);
+            copy.y = (copy.y + 0.03).min(0.95);
+            let id = copy.id;
+            self.active_scene_mut().sources.push(copy);
+            self.selected_source = Some(id);
+            self.sync_providers();
+        }
+    }
+    fn delete_source(&mut self) {
+        self.push_undo();
+        if let Some(id) = self.selected_source {
+            self.active_scene_mut().sources.retain(|s| s.id != id);
+            self.selected_source = None;
+            self.sync_providers();
+        }
+    }
+    fn refresh_devices(&mut self) {
+        self.probe = Some(probe::run());
+        self.sync_providers();
+        self.restart_audio();
+        self.notice = Some("Devices refreshed.".into());
+    }
+
+    fn dock_scenes(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, self.tr("scenes"));
+        ui.horizontal(|ui| {
+            for (orient, label) in [
+                (Orientation::Landscape, "Landscape"),
+                (Orientation::Portrait, "Portrait"),
+            ] {
+                let active = self.profile.orientation == orient;
+                let btn = egui::Button::new(egui::RichText::new(label).size(11.5))
+                    .fill(if active { BLUE } else { PANEL2 });
+                if ui.add(btn).clicked() {
+                    self.profile.orientation = orient;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+        egui::ScrollArea::vertical()
+            .id_salt("scenes")
+            .max_height(64.0)
+            .show(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    let is_preview = i == self.profile.active_scene;
+                    let is_program = i == self.program_scene;
+                    let label = if self.studio_mode && is_program {
+                        format!("> {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                        .fill(if is_preview { BLUE } else { PANEL2 });
+                    if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
+                        self.switch_scene(i);
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Plus, "Add scene", false).clicked() {
+                self.add_scene();
+            }
+            if icon_button(ui, Icon::Trash, "Delete scene", false).clicked() {
+                self.delete_scene();
+            }
+            if icon_button(ui, Icon::Up, "Move scene up", false).clicked() {
+                let i = self.profile.active_scene;
+                if i > 0 {
+                    self.profile.scenes.swap(i, i - 1);
+                    self.profile.active_scene = i - 1;
+                    if self.program_scene == i {
+                        self.program_scene = i - 1;
+                    } else if self.program_scene == i - 1 {
+                        self.program_scene = i;
+                    }
+                }
+            }
+            if icon_button(ui, Icon::Down, "Move scene down", false).clicked() {
+                let i = self.profile.active_scene;
+                if i + 1 < self.profile.scenes.len() {
+                    self.profile.scenes.swap(i, i + 1);
+                    self.profile.active_scene = i + 1;
+                    if self.program_scene == i {
+                        self.program_scene = i + 1;
+                    } else if self.program_scene == i + 1 {
+                        self.program_scene = i;
+                    }
+                }
+            }
+            if ui
+                .button("Import")
+                .on_hover_text("Import profile")
+                .clicked()
+            {
+                self.show_import = true;
+            }
+        });
+        let dbl = egui::Button::new(egui::RichText::new("Double Layout").size(11.5))
+            .fill(if self.double_layout { BLUE } else { PANEL2 });
+        if ui.add_sized([ui.available_width(), 22.0], dbl).clicked() {
+            self.double_layout = !self.double_layout;
+        }
+        for (label, hover, portrait) in [
+            (
+                "Template: Portrait Cam+Game",
+                "Camera on top, gameplay below",
+                true,
+            ),
+            (
+                "Template: Landscape Cam Corner",
+                "Gameplay full, camera in corner",
+                false,
+            ),
+        ] {
+            let btn = egui::Button::new(egui::RichText::new(label).size(11.5));
+            if ui
+                .add_sized([ui.available_width(), 22.0], btn)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                self.apply_template(portrait);
+            }
+        }
+    }
+
+    fn apply_template(&mut self, portrait: bool) {
+        self.profile.orientation = if portrait {
+            Orientation::Portrait
+        } else {
+            Orientation::Landscape
+        };
+        let scene = self.active_scene_mut();
+        let mut next_id = scene.sources.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let mut mk = |kind: SourceKind, name: &str, x: f32, y: f32, w: f32, h: f32| {
+            let mut src = Source::new(next_id, kind, next_id as usize);
+            next_id += 1;
+            src.name = name.into();
+            src.x = x;
+            src.y = y;
+            src.w = w;
+            src.h = h;
+            src
+        };
+        scene.sources = if portrait {
+            vec![
+                mk(SourceKind::GameCapture, "Gameplay", 0.0, 0.34, 1.0, 0.66),
+                mk(SourceKind::Camera, "Camera", 0.0, 0.0, 1.0, 0.34),
+            ]
+        } else {
+            vec![
+                mk(SourceKind::GameCapture, "Gameplay", 0.0, 0.0, 1.0, 1.0),
+                mk(SourceKind::Camera, "Camera", 0.72, 0.66, 0.28, 0.34),
+            ]
+        };
+        self.selected_source = scene.sources.last().map(|s| s.id);
+        self.sync_providers();
+        self.notice =
+            Some("Template applied. Pick the game window and camera in Properties.".into());
+    }
+
+    fn dock_sources(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            dock_header(ui, self.tr("sources"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(self.profile.orientation.label())
+                        .size(10.5)
+                        .color(DIM),
+                );
+            });
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.source_search)
+                .hint_text("Search sources...")
+                .desired_width(ui.available_width()),
+        );
+        let query = self.source_search.to_lowercase();
+        let sources: Vec<Source> = self
+            .active_scene()
+            .sources
+            .iter()
+            .filter(|src| query.is_empty() || src.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        egui::ScrollArea::vertical()
+            .id_salt("sources")
+            .max_height(104.0)
+            .show(ui, |ui| {
+                for src in sources.iter().rev() {
+                    ui.horizontal(|ui| {
+                        if icon_button(
+                            ui,
+                            if src.visible { Icon::Eye } else { Icon::EyeOff },
+                            "Show/hide",
+                            !src.visible,
+                        )
+                        .clicked()
+                        {
+                            if let Some(s) = self
+                                .active_scene_mut()
+                                .sources
+                                .iter_mut()
+                                .find(|s| s.id == src.id)
+                            {
+                                s.visible = !s.visible;
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            if src.locked { Icon::Lock } else { Icon::Unlock },
+                            "Lock/unlock",
+                            src.locked,
+                        )
+                        .clicked()
+                        {
+                            if let Some(s) = self
+                                .active_scene_mut()
+                                .sources
+                                .iter_mut()
+                                .find(|s| s.id == src.id)
+                            {
+                                s.locked = !s.locked;
+                            }
+                        }
+                        let selected = self.selected_source == Some(src.id);
+                        let label = src.name.clone();
+                        let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                            .fill(if selected { BLUE } else { PANEL2 });
+                        if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
+                            self.selected_source = Some(src.id);
+                        }
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Plus, "Add source", false).clicked() {
+                self.open_add_source();
+            }
+            if icon_button(ui, Icon::Trash, "Delete source", false).clicked() {
+                self.delete_source();
+            }
+            if icon_button(ui, Icon::Gear, "Properties", false).clicked() {
+                if self.selected_source.is_some() {
+                    self.show_properties = true;
+                }
+            }
+            if icon_button(ui, Icon::Up, "Bring forward", false).clicked() {
+                self.move_source(1);
+            }
+            if icon_button(ui, Icon::Down, "Send backward", false).clicked() {
+                self.move_source(-1);
+            }
+        });
+    }
+
+    fn move_source(&mut self, dir: i32) {
+        let Some(id) = self.selected_source else {
+            return;
+        };
+        let scene = self.active_scene_mut();
+        if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+            let new = pos as i32 + dir;
+            if new >= 0 && (new as usize) < scene.sources.len() {
+                scene.sources.swap(pos, new as usize);
+            }
+        }
+    }
+
+    fn dock_mixer(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, self.tr("audio_mixer"));
+        self.mixer_channel(ui, "Desktop Audio", false);
+        ui.add_space(4.0);
+        self.mixer_channel(ui, "Mic/Aux", true);
+    }
+
+    fn dock_transitions(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, self.tr("scene_transitions"));
+        egui::ComboBox::from_id_salt("transition")
+            .selected_text(self.profile.transition.label())
+            .show_ui(ui, |ui| {
+                for t in TransitionKind::all() {
+                    ui.selectable_value(&mut self.profile.transition, t, t.label());
+                }
+            });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Duration").size(11.5).color(DIM));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.profile.transition_ms)
+                    .range(0..=2000)
+                    .speed(10),
+            );
+            ui.label(egui::RichText::new("ms").size(11.5).color(DIM));
+        });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} - {} FPS",
+                self.profile.orientation.label(),
+                self.profile.fps
+            ))
+            .size(11.0)
+            .color(DIM),
+        );
+    }
+
+    fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
+        dock_header(ui, self.tr("controls"));
+        let stream_label = if stats.streaming {
+            format!("Stop Streaming {}", fmt_duration(stats.stream_secs))
+        } else {
+            "Start Streaming".into()
+        };
+        if ui
+            .add_sized(
+                [ui.available_width(), 28.0],
+                egui::Button::new(
+                    egui::RichText::new(stream_label)
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(RED),
+            )
+            .clicked()
+        {
+            self.toggle_stream();
+        }
+        if !stats.streaming {
+            let hint = match &self.session {
+                Some(sess) if sess.is_logged_in() => format!(
+                    "{} @{} - {}",
+                    self.tr2("LIVE with your account", "LIVE pakai akunmu"),
+                    sess.username,
+                    self.tr2(
+                        "title/category in Manage Broadcast, no manual stream key.",
+                        "judul/kategori di Manage Broadcast, tanpa stream key manual."
+                    )
+                ),
+                _ => self
+                    .tr2(
+                        "Sign in to go LIVE with your account (no manual stream key), or use manual RTMP in Settings > Stream.",
+                        "Login untuk LIVE pakai akunmu (tanpa stream key manual), atau pakai RTMP manual di Settings > Stream.",
+                    )
+                    .into(),
+            };
+            ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized(
+                    [ui.available_width() * 0.58, 22.0],
+                    egui::Button::new("Manage Broadcast"),
+                )
+                .clicked()
+            {
+                self.show_manage_broadcast = true;
+            }
+            let pause_label = if self.pause_live {
+                "Resume LIVE"
+            } else {
+                "Pause LIVE"
+            };
+            let btn =
+                egui::Button::new(pause_label).fill(if self.pause_live { AMBER } else { PANEL2 });
+            if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
+                self.pause_live = !self.pause_live;
+            }
+        });
+        let rec_label = if stats.recording {
+            format!("Stop Recording {}", fmt_duration(stats.record_secs))
+        } else {
+            "Start Recording".into()
+        };
+        if ui
+            .add_sized([ui.available_width(), 22.0], egui::Button::new(rec_label))
+            .clicked()
+        {
+            self.toggle_record();
+        }
+        ui.horizontal(|ui| {
+            let studio_btn =
+                egui::Button::new("Studio Mode").fill(if self.studio_mode { BLUE } else { PANEL2 });
+            if ui
+                .add_sized([ui.available_width() * 0.52, 22.0], studio_btn)
+                .clicked()
+            {
+                self.studio_mode = !self.studio_mode;
+                if !self.studio_mode {
+                    self.program_scene = self.profile.active_scene;
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Settings"))
+                .clicked()
+            {
+                self.show_settings = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let account_label = match &self.session {
+                Some(sess) if sess.is_logged_in() => {
+                    if sess.username.is_empty() {
+                        "Account".into()
+                    } else {
+                        format!("@{}", sess.username)
+                    }
+                }
+                _ => "Sign In".into(),
+            };
+            if ui
+                .add_sized(
+                    [ui.available_width() * 0.52, 22.0],
+                    egui::Button::new(account_label),
+                )
+                .clicked()
+            {
+                if self
+                    .session
+                    .as_ref()
+                    .map(|s| s.is_logged_in())
+                    .unwrap_or(false)
+                {
+                    self.show_account = true;
+                } else {
+                    self.show_signin = true;
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Boost"))
+                .clicked()
+            {
+                self.show_boost = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let vcam_label = if vcam::is_enabled() {
+                "Stop Virtual Camera"
+            } else {
+                "Start Virtual Camera"
+            };
+            if ui
+                .add_sized(
+                    [ui.available_width() * 0.62, 22.0],
+                    egui::Button::new(vcam_label),
+                )
+                .clicked()
+            {
+                if vcam::is_enabled() {
+                    vcam::stop();
+                    self.profile.virtual_camera = false;
+                    self.notice = Some("Virtual camera stopped.".into());
+                } else {
+                    match vcam::start() {
+                        Ok(msg) => {
+                            self.profile.virtual_camera = true;
+                            self.notice = Some(msg);
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Refresh"))
+                .on_hover_text("Refresh Devices")
+                .clicked()
+            {
+                self.refresh_devices();
+            }
+        });
+    }
+
+    fn live_feed(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
+        panel_frame().show(ui, |ui| {
+            ui.set_min_height(ui.available_height() - 12.0);
+            ui.horizontal(|ui| {
+                let dot = if stats.streaming { GREEN } else { DIM };
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+                ui.label(egui::RichText::new("Live Feed").color(TEXT).strong().size(14.0));
+                {
+                    let st = self.live.state.lock().unwrap();
+                    let gifts = st.events.iter().filter(|e| e.kind == "gift").count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "V {}  L {}  G {}",
+                            st.viewers, st.likes, gifts
+                        ))
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(self.tr("settings")).clicked() {
+                        self.show_live_feed_settings = true;
+                    }
+                    if ui.button("Pop out").on_hover_text("Open Live Feed in its own window").clicked() {
+                        self.live_feed_popout = true;
+                    }
+                });
+            });
             ui.separator();
-            let menus: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            let live_state = self.live.state.lock().unwrap();
+            let viewers = live_state.viewers;
+            let likes = live_state.likes;
+            let connected = live_state.connected;
+            let live_status = live_state.status.clone();
+            let events: Vec<platform::LiveEvent> = live_state.events.clone();
+            drop(live_state);
+            let rows: Vec<(String, String)> = vec![
                 (
-                    "File",
-                    vec![
-                        ("Simpan profil (Ctrl+S)", "save"),
-                        ("Impor OBS / Backup profil…", "import"),
-                        ("Buka folder data", "datafolder"),
-                        ("Screenshot PNG", "shot"),
-                        ("Keluar", "quit"),
-                    ],
+                    "Status".into(),
+                    if stats.streaming {
+                        format!("LIVE {}", fmt_duration(stats.stream_secs))
+                    } else {
+                        "Offline".into()
+                    },
                 ),
+                ("Viewers".into(), viewers.to_string()),
+                ("Likes".into(), likes.to_string()),
                 (
-                    "Edit",
-                    vec![
-                        ("Duplikat scene", "dupscene"),
-                        ("Duplikat source terpilih", "dupsource"),
-                        ("Hapus source terpilih", "delsource"),
-                    ],
+                    "Recording".into(),
+                    if stats.recording {
+                        fmt_duration(stats.record_secs)
+                    } else {
+                        "Off".into()
+                    },
                 ),
+                ("Stream bitrate".into(), format!("{} kbps", stats.stream_bitrate_kbps)),
                 (
-                    "View",
-                    vec![
-                        ("Mode Studio on/off", "studio"),
-                        ("Focus editor on/off", "focus"),
-                        ("Eco Mode on/off", "eco"),
-                        ("Diagnostik…", "diag"),
-                    ],
-                ),
-                (
-                    "Scenes",
-                    vec![
-                        ("Scene baru", "newscene"),
-                        ("Transition ke Program", "transition"),
-                    ],
-                ),
-                (
-                    "Sources",
-                    vec![
-                        ("Tambah source…", "addsource"),
-                        ("Properties source…", "props"),
-                        ("Filters source…", "filters"),
-                    ],
-                ),
-                (
-                    "Tools",
-                    vec![
-                        ("Remote control + QR…", "remote"),
-                        ("Klip segmen on/off", "replay"),
-                        ("Simpan klip segmen / Clip LIVE", "clip"),
-                        ("Status virtual camera", "vcam"),
-                        ("Goody Bag", "goody"),
-                        ("Tambah Chatbox ke scene", "addchatbox"),
-                        ("Cek pembaruan", "update"),
-                    ],
-                ),
-                (
-                    self.tr("Bantuan", "Help"),
-                    vec![
-                        ("Tutorial…", "tutorial"),
-                        ("Tentang AdiLive…", "about"),
-                    ],
-                ),
-                (
-                    "Kamera & Perangkat",
-                    vec![("Perangkat kamera & audio…", "devices")],
-                ),
-                (
-                    "Audio",
-                    vec![
-                        ("Pengaturan Audio…", "audiosettings"),
-                        ("Soundboard…", "soundboard"),
-                    ],
+                    "Canvas".into(),
+                    format!(
+                        "{} - {} FPS{}",
+                        self.profile.orientation.label(),
+                        self.profile.fps,
+                        if stats.dual_recording || stats.dual_streaming {
+                            " + dual"
+                        } else {
+                            ""
+                        }
+                    ),
                 ),
             ];
-            for (title, items) in menus {
-                ui.menu_button(RichText::new(title).size(12.5).color(MUTED), |ui| {
-                    for (label, action) in items {
-                        if ui.button(label).clicked() {
-                            self.menu_action(action, ui.ctx());
-                            ui.close_menu();
+            for (k, v) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                    });
+                });
+            }
+            if let Some(err) = &stats.last_error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(11.5).color(AMBER));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.profile.alert_box, "Alert Box");
+                ui.checkbox(&mut self.profile.viewer_wishes, "Viewer Wishes");
+            });
+            ui.horizontal(|ui| {
+                if connected {
+                    if ui.button(self.tr2("Disconnect Live Feed", "Putuskan Live Feed")).clicked() {
+                        self.live.disconnect();
+                    }
+                } else if ui.button(self.tr2("Connect Live Feed", "Sambungkan Live Feed")).clicked() {
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            self.live.connect(sess.clone(), sess.username.clone());
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.notice = Some(
+                                "Sign in with your own account first to connect Live Feed.".into(),
+                            );
+                        }
+                    }
+                }
+            });
+            if !live_status.is_empty() {
+                // Full width + wrapping: the exact cause must
+                // never be truncated next to the button.
+                ui.label(egui::RichText::new(&live_status).size(10.5).color(AMBER));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (value, label) in [
+                    ("all", "All"),
+                    ("chat", "Chat"),
+                    ("gifts", "Gifts"),
+                    ("activity", "Activity"),
+                ] {
+                    if ui
+                        .selectable_label(self.profile.live_feed_filter == value, label)
+                        .clicked()
+                    {
+                        self.profile.live_feed_filter = value.to_string();
+                    }
+                }
+            });
+            ui.label(egui::RichText::new("Chat / gifts / follows").size(11.0).color(DIM).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("live_events")
+                .max_height(200.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if events.is_empty() && stats.events.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No live events yet. Sign in, go LIVE, then Connect Live Feed.")
+                                .size(11.5)
+                                .color(DIM),
+                        );
+                    }
+                    for ev in &stats.events {
+                        ui.label(egui::RichText::new(ev).size(11.0).color(DIM));
+                    }
+                    for ev in events.iter().filter(|ev| {
+                        extras::live_feed_filter_matches(
+                            &self.profile.live_feed_filter,
+                            &ev.kind,
+                            self.profile.live_feed_show_join,
+                        )
+                    }) {
+                        let (color, prefix) = match ev.kind.as_str() {
+                            "gift" => (AMBER, "Gift"),
+                            "follow" => (GREEN, "Follow"),
+                            "join" => (DIM, "Join"),
+                            "system" => (DIM, "System"),
+                            _ => (TEXT, "Chat"),
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("[{prefix}] {}: {}", ev.user, ev.text))
+                                .size(self.profile.live_feed_font_px)
+                                .color(color),
+                        );
+                    }
+                    if self.profile.viewer_wishes {
+                        // Local Viewer Wishes standings from real gift
+                        // events (gift_id/count/diamonds from the wire).
+                        // No public endpoint publishes the official
+                        // viewer gift bar, so this is labelled local.
+                        let mut options: Vec<platform::WishOption> = Vec::new();
+                        for e in events.iter().filter(|e| e.kind == "gift" && e.gift_id != 0) {
+                            if !options.iter().any(|o| o.gift_id == e.gift_id) && options.len() < 6 {
+                                options.push(platform::WishOption {
+                                    label: e.text.clone(),
+                                    gift_id: e.gift_id,
+                                    gift_name: e.text.clone(),
+                                });
+                            }
+                        }
+                        if options.len() >= 2 {
+                            let layout = platform::recommended_wish_layout(
+                                self.profile.orientation == Orientation::Landscape,
+                                false,
+                            );
+                            if let Ok(wishes) =
+                                platform::wishes_from_events(options, layout, &events)
+                            {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Viewer Wishes (local, from real gifts)")
+                                        .size(11.0)
+                                        .color(AMBER)
+                                        .strong(),
+                                );
+                                for st in wishes.leaderboard() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} - {} pts ({} gifts)",
+                                            st.label, st.points, st.gift_count
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT),
+                                    );
+                                }
+                            }
                         }
                     }
                 });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let scene_name = self
-                    .state
-                    .program_scene()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                ui.label(RichText::new(scene_name).size(12.5).color(MUTED));
-                if self.live != LiveState::Offline {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add_sized(
+                    [ui.available_width() - 64.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.chat_input)
+                        .hint_text(if self.language_id {
+                            "Katakan sesuatu..."
+                        } else {
+                            "Say something..."
+                        }),
+                );
+                let send = ui.button(self.tr2("Send", "Kirim")).clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if send && !self.chat_input.trim().is_empty() {
+                    let text = self.chat_input.trim().to_owned();
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            let room_id = self.live.state.lock().unwrap().room_id.clone();
+                            match platform::send_chat(sess, &room_id, &text) {
+                                Ok(_) => {
+                                    self.live.push("chat", &sess.username, &text);
+                                    self.chat_input.clear();
+                                }
+                                Err(e) => self.notice = Some(e),
+                            }
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.notice =
+                                Some("Sign in with your own account to send chat.".into());
+                        }
+                    }
+                }
+            });
+            if self.profile.pin_join_bar {
+                if let Some(join) = events.iter().rev().find(|e| e.kind == "join") {
                     ui.label(
-                        RichText::new(format!(
-                            "• LIVE {}",
-                            fmt_duration(self.live_elapsed().as_secs())
-                        ))
-                        .color(LIVE_RED)
-                        .strong(),
+                        egui::RichText::new(format!("Joined: {}", join.user))
+                            .size(11.0)
+                            .color(GREEN),
                     );
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Unofficial connection to your own account. Platform may restrict unofficial clients; AdiLive never claims this is safe.",
+                )
+                .size(10.5)
+                .color(AMBER),
+            );
+        });
+    }
+
+    fn source_toolbar(&mut self, ui: &mut egui::Ui) {
+        panel_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("-").clicked() {
+                    self.zoom = (self.zoom - 0.1).max(0.4);
+                }
+                ui.label(
+                    egui::RichText::new(format!("{}%", (self.zoom * 100.0) as i32))
+                        .size(11.5)
+                        .color(DIM),
+                );
+                if ui.button("+").clicked() {
+                    self.zoom = (self.zoom + 0.1).min(2.0);
+                }
+                if ui.button("Scale to Window").clicked() {
+                    self.zoom = 1.0;
+                }
+                ui.label(
+                    egui::RichText::new(self.profile.output_readout())
+                        .size(11.5)
+                        .color(DIM),
+                );
+            });
+            ui.horizontal(|ui| {
+                let Some(src) = self.selected().cloned() else {
+                    ui.label(
+                        egui::RichText::new(
+                            "No source selected - click a source in the canvas or list.",
+                        )
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    return;
+                };
+                ui.label(
+                    egui::RichText::new(&src.name)
+                        .size(12.0)
+                        .color(TEXT)
+                        .strong(),
+                );
+                if ui.button(self.tr2("Properties", "Properti")).clicked() {
+                    self.show_properties = true;
+                }
+                if ui.button(self.tr2("Filters", "Filter")).clicked() {
+                    self.show_filters = true;
+                }
+                let (cw, ch) = self.profile.orientation.canvas_size();
+                let mut x = (src.x * cw as f32) as i32;
+                let mut y = (src.y * ch as f32) as i32;
+                let mut w = (src.w * cw as f32) as i32;
+                let mut h = (src.h * ch as f32) as i32;
+                ui.label(egui::RichText::new("X").size(11.0).color(DIM));
+                let cx = ui
+                    .add(egui::DragValue::new(&mut x).range(-2000..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("Y").size(11.0).color(DIM));
+                let cy = ui
+                    .add(egui::DragValue::new(&mut y).range(-2000..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("W").size(11.0).color(DIM));
+                let cw_changed = ui
+                    .add(egui::DragValue::new(&mut w).range(10..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("H").size(11.0).color(DIM));
+                let ch_changed = ui
+                    .add(egui::DragValue::new(&mut h).range(10..=4000))
+                    .changed();
+                if cx || cy || cw_changed || ch_changed {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = x as f32 / cw as f32;
+                        s.y = y as f32 / ch as f32;
+                        s.w = w as f32 / cw as f32;
+                        s.h = h as f32 / ch as f32;
+                    }
+                }
+                if ui.button("Fit").clicked() {
+                    self.fit_source(false);
+                }
+                if ui.button("Fill").clicked() {
+                    self.fit_source(true);
+                }
+                if ui.button("Stretch").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = 0.0;
+                        s.y = 0.0;
+                        s.w = 1.0;
+                        s.h = 1.0;
+                    }
+                }
+                if ui.button("Center").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = (1.0 - s.w) / 2.0;
+                        s.y = (1.0 - s.h) / 2.0;
+                    }
+                }
+                if ui.button(self.tr2("Flip H", "Balik H")).clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.flip_h = !s.flip_h;
+                    }
+                }
+                if ui.button(self.tr2("Flip V", "Balik V")).clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.flip_v = !s.flip_v;
+                    }
+                }
+                if ui.button(self.tr2("Reset", "Atur Ulang")).clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        let kind = s.kind;
+                        let id = s.id;
+                        let name = s.name.clone();
+                        let device_id = s.device_id.clone();
+                        *s = Source::new(id, kind, id as usize);
+                        s.name = name;
+                        s.device_id = device_id;
+                    }
                 }
             });
         });
     }
 
-    fn menu_action(&mut self, action: &str, ctx: &egui::Context) {
+    fn fit_source(&mut self, fill: bool) {
+        let Some(src) = self.selected().cloned() else {
+            return;
+        };
+        // source intrinsic aspect from capture frame or image, else keep
+        let aspect = if src.kind.is_capture() {
+            self.providers
+                .state(src.id)
+                .and_then(|st| {
+                    let st = st.lock().unwrap();
+                    if st.width > 0 && st.height > 0 {
+                        Some(st.width as f32 / st.height as f32)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(16.0 / 9.0)
+        } else if src.kind == SourceKind::Image {
+            16.0 / 9.0
+        } else {
+            return;
+        };
+        let (cw, ch) = self.profile.orientation.canvas_size();
+        let canvas_aspect = cw as f32 / ch as f32;
+        let (w, h) = if (aspect > canvas_aspect) != fill {
+            (1.0, canvas_aspect / aspect)
+        } else {
+            (aspect / canvas_aspect, 1.0)
+        };
+        if let Some(s) = self.selected_mut() {
+            s.w = w;
+            s.h = h;
+            s.x = (1.0 - w) / 2.0;
+            s.y = (1.0 - h) / 2.0;
+        }
+    }
+
+    fn run_hotkey_action(&mut self, action: &str) {
         match action {
-            "save" => {
-                self.save_now();
-                self.log("Profil disimpan ke JSON lokal.");
+            "toggle_stream" => self.toggle_stream(),
+            "toggle_record" => self.toggle_record(),
+            "toggle_replay_buffer" => {
+                self.profile.replay_secs = if self.profile.replay_secs == 0 { 60 } else { 0 };
             }
-            "import" => self.import_open = true,
-            "datafolder" => {
-                let _ = std::fs::create_dir_all(&self.data_dir);
-                match updater::open_folder(&self.data_dir) {
-                    Ok(()) => self.log(format!("Folder data dibuka: {}", self.data_dir.display())),
-                    Err(e) => self.log(e),
+            "save_replay_clip" => self.save_replay(),
+            "toggle_studio_mode" => self.studio_mode = !self.studio_mode,
+            "studio_transition" => self.transition(),
+            "toggle_eco_mode" => self.eco_mode = !self.eco_mode,
+            "toggle_preview" => self.show_live_feed = !self.show_live_feed,
+            "toggle_mute_mic" => self.profile.mic_muted = !self.profile.mic_muted,
+            "toggle_mute_desktop" => self.profile.desktop_muted = !self.profile.desktop_muted,
+            "fill_source" => self.fit_source(true),
+            "toggle_source_visible" => {
+                if let Some(s) = self.selected_mut() {
+                    s.visible = !s.visible;
                 }
             }
-            "shot" => {
-                let path = PathBuf::from(&self.state.settings.output_dir)
-                    .join("adilive-screenshot.png");
-                self.request_screenshot(ctx, path);
-            }
-            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            "dupscene" => {
-                let id = self.state.preview_scene_id;
-                if self.state.duplicate_scene(id).is_some() {
-                    self.mark_dirty();
-                    self.log("Scene diduplikat.");
+            "toggle_source_lock" => {
+                if let Some(s) = self.selected_mut() {
+                    s.locked = !s.locked;
                 }
             }
-            "dupsource" => {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk menduplikat.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    let sid = self.state.preview_scene_id;
-                    if self.state.duplicate_source(sid, sel).is_some() {
-                        self.mark_dirty();
-                        self.log("Source diduplikat.");
-                    }
+            "duplicate_source" => self.duplicate_source(),
+            "remove_source" => self.delete_source(),
+            "rename_scene" => self.rename_scene = Some(self.active_scene().name.clone()),
+            "undo" => self.undo(),
+            "redo" => self.redo(),
+            "toggle_live_feed_popout_lock" => self.live_feed_popout = !self.live_feed_popout,
+            "counter_increment" => self.counter_value += 1,
+            "counter_decrement" => self.counter_value -= 1,
+            "counter_reset" => self.counter_value = 0,
+            "timer_toggle" => {
+                self.timer_started = if self.timer_started.is_some() {
+                    None
                 } else {
-                    self.log("Tidak ada source terpilih.");
-                }
+                    Some(Instant::now())
+                };
             }
-            "delsource" => {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk menghapus.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    let sid = self.state.preview_scene_id;
-                    if self.state.delete_source(sid, sel) {
-                        self.mark_dirty();
-                        self.log("Source dihapus.");
-                    }
-                } else {
-                    self.log("Tidak ada source terpilih.");
-                }
-            }
-            "studio" => {
-                self.state.studio_mode = !self.state.studio_mode;
-                self.mark_dirty();
-                self.log(if self.state.studio_mode {
-                    "Mode Studio aktif: Preview | Transition | Program."
-                } else {
-                    "Mode Studio mati: Dual Canvas 16:9 + 9:16."
-                });
-            }
-            "focus" => {
-                self.focus_editor = !self.focus_editor;
-                self.log(if self.focus_editor {
-                    "Focus editor: satu kanvas diperbesar."
-                } else {
-                    "Focus editor mati."
-                });
-            }
-            "eco" => {
-                self.state.settings.eco_mode = !self.state.settings.eco_mode;
-                self.mark_dirty();
-                self.log(if self.state.settings.eco_mode {
-                    "Eco Mode aktif: preview dijeda saat LIVE untuk hemat CPU."
-                } else {
-                    "Eco Mode mati."
-                });
-            }
-            "diag" => self.diagnostics_open = true,
-            "feedchat" => self.feed_tab = FeedTab::Chat,
-            "feedgift" => self.feed_tab = FeedTab::Gifts,
-            "goody" => self.feed_tab = FeedTab::Goody,
-            "soundboard" => self.soundboard_open = true,
-            "newscene" => {
-                self.state.add_scene();
-                self.mark_dirty();
-                self.log("Scene baru dibuat (Preview).");
-            }
-            "transition" => self.do_transition(),
-            "addsource" => self.add_source_open = true,
-            "props" => self.properties_open = true,
-            "filters" => self.filters_open = true,
-            "remote" => self.remote_open = true,
-            "replay" => {
-                if self.recorder.is_some() && self.rec_kind == RecKind::ReplayBuffer {
-                    self.stop_recording();
-                } else {
-                    self.start_recording(RecKind::ReplayBuffer);
-                }
-            }
-            "clip" => self.save_replay_clip(),
-            "vcam" => {
-                self.vcam = extras::virtual_cam_status();
-                self.log(format!("Virtual camera: {}", self.vcam.detail));
-            }
-            "update" => self.check_update(),
-            "tutorial" => self.tutorial_open = true,
-            "about" => {
-                self.settings_open = true;
-                self.settings_tab = 8;
-            }
-            "devices" => {
-                self.devices_open = true;
-                self.refresh_devices();
-            }
-            "audiosettings" => {
-                self.settings_open = true;
-                self.settings_tab = 3;
-            }
-            "addchatbox" => {
-                let sid = self.state.preview_scene_id;
-                self.state.add_source(sid, SourceKind::Chatbox);
-                self.mark_dirty();
-                self.log("Chatbox ditambahkan ke scene Preview.");
-            }
+            "soundboard_stop_all" => audio::stop_soundboard(&self.audio_state),
             _ => {}
         }
     }
 
-    // ------------------------------------------------------------ canvas
-
-    fn dual_canvas_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Dual Canvas").strong().color(TEXT));
-            let land = !self.active_portrait;
-            if ui
-                .add(
-                    egui::Button::new("Landscape (16:9)")
-                        .fill(if land { SELECTED } else { CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.active_portrait = false;
-            }
-            if ui
-                .add(
-                    egui::Button::new("Portrait (9:16)")
-                        .fill(if !land { SELECTED } else { CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.active_portrait = true;
-            }
-            if small_btn(ui, self.tr("Focus editor", "Focus editor")) {
-                self.focus_editor = !self.focus_editor;
-            }
-            if small_btn(ui, "Copy Layout: Landscape -> Portrait") {
-                let sid = self.state.preview_scene_id;
-                if let Some(scene) = self.state.scene_mut(sid) {
-                    for s in &mut scene.sources {
-                        s.px = s.x;
-                        s.py = s.y;
-                        s.pw = s.w;
-                        s.ph = s.h;
-                    }
-                    self.mark_dirty();
-                    self.log("Layout landscape disalin ke portrait untuk scene Preview.");
-                }
-            }
-            if self.state.studio_mode {
-                ui.separator();
-                ui.label(RichText::new("Mode Studio").color(AMBER).strong());
-                if fill_btn(ui, "Transition", PRIMARY) {
-                    self.do_transition();
-                }
-                egui::ComboBox::from_id_salt("transition-kind")
-                    .selected_text(self.state.transition_kind.clone())
-                    .show_ui(ui, |ui| {
-                        for k in ["Cut", "Fade", "Slide"] {
-                            if ui
-                                .selectable_value(&mut self.state.transition_kind, k.to_string(), k)
-                                .clicked()
-                            {
-                                self.mark_dirty();
-                            }
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        // click-to-bind capture: next key press becomes the binding
+        if let Some(action) = self.binding_action.clone() {
+            let captured = ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if *key == egui::Key::Escape {
+                            return Some(String::new());
                         }
-                    });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(self.tr(
-                        "TikTok belum terhubung (MediaSDK tidak dibundel)",
-                        "TikTok not connected (MediaSDK not bundled)",
-                    ))
-                    .size(11.5)
-                    .color(AMBER),
-                );
+                        let mut parts = Vec::new();
+                        if modifiers.ctrl {
+                            parts.push("Ctrl".to_string());
+                        }
+                        if modifiers.alt {
+                            parts.push("Alt".to_string());
+                        }
+                        if modifiers.shift {
+                            parts.push("Shift".to_string());
+                        }
+                        parts.push(format!("{key:?}"));
+                        return Some(parts.join("+"));
+                    }
+                }
+                None
             });
-        });
-    }
-
-    fn canvas_area(&mut self, ui: &mut egui::Ui) {
-        let avail = ui.available_rect_before_wrap();
-        // Baris bawah: zoom + source terpilih.
-        let bottom_h = 30.0;
-        let area = Rect::from_min_max(
-            avail.min,
-            Pos2::new(avail.max.x, (avail.max.y - bottom_h).max(avail.min.y + 80.0)),
-        );
-        let eco_paused = self.state.settings.eco_mode && self.live != LiveState::Offline;
-        if self.state.studio_mode {
-            // Preview kiri, Program kanan (orientasi mengikuti tab aktif).
-            let gap = 10.0;
-            let w = (area.width() - gap) / 2.0;
-            let left = Rect::from_min_size(area.min, Vec2::new(w, area.height()));
-            let right = Rect::from_min_size(
-                Pos2::new(area.min.x + w + gap, area.min.y),
-                Vec2::new(w, area.height()),
-            );
-            let preview = self.state.preview_scene().cloned();
-            let program = self.state.program_scene().cloned();
-            self.draw_canvas_slot(
-                ui,
-                left,
-                preview,
-                self.tr("Preview", "Preview"),
-                self.active_portrait,
-                false,
-                true,
-                eco_paused,
-            );
-            self.draw_canvas_slot(
-                ui,
-                right,
-                program,
-                self.tr("Program", "Program"),
-                self.active_portrait,
-                true,
-                false,
-                eco_paused,
-            );
-        } else if self.focus_editor {
-            let program = self.state.program_scene().cloned();
-            let label = if self.active_portrait {
-                "Portrait (9:16)"
-            } else {
-                "Landscape (16:9)"
-            };
-            self.draw_canvas_slot(
-                ui,
-                area,
-                program,
-                label,
-                self.active_portrait,
-                true,
-                true,
-                eco_paused,
-            );
-        } else {
-            // Dual: Landscape kiri lebar, Portrait kanan sempit.
-            let gap = 10.0;
-            let label_h = 20.0;
-            let h = area.height() - label_h;
-            let portrait_w = (h * 9.0 / 16.0).min(area.width() * 0.34);
-            let landscape_w = area.width() - portrait_w - gap;
-            let left = Rect::from_min_size(area.min, Vec2::new(landscape_w, area.height()));
-            let right = Rect::from_min_size(
-                Pos2::new(area.min.x + landscape_w + gap, area.min.y),
-                Vec2::new(portrait_w, area.height()),
-            );
-            let program = self.state.program_scene().cloned();
-            self.draw_canvas_slot(
-                ui,
-                left,
-                program.clone(),
-                "Landscape (16:9)",
-                false,
-                true,
-                !self.active_portrait,
-                eco_paused,
-            );
-            self.draw_canvas_slot(
-                ui,
-                right,
-                program,
-                "Portrait (9:16)",
-                true,
-                true,
-                self.active_portrait,
-                eco_paused,
-            );
-        }
-        // Baris kontrol bawah kanvas.
-        let bottom = Rect::from_min_max(
-            Pos2::new(avail.min.x, avail.max.y - bottom_h),
-            avail.max,
-        );
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
-        child.horizontal(|ui| {
-            if small_btn(ui, "−") {
-                self.canvas_zoom = (self.canvas_zoom - 0.1).clamp(0.25, 2.0);
-            }
-            ui.label(format!("{:.0}%", self.canvas_zoom * 100.0));
-            if small_btn(ui, "+") {
-                self.canvas_zoom = (self.canvas_zoom + 0.1).clamp(0.25, 2.0);
-            }
-            if small_btn(ui, "Scale to Window") {
-                self.canvas_zoom = 1.0;
-                self.canvas_pan = Vec2::ZERO;
-            }
-            if self.canvas_zoom > 1.0 {
-                if small_btn(ui, "←") { self.canvas_pan.x += 40.0; }
-                if small_btn(ui, "→") { self.canvas_pan.x -= 40.0; }
-                if small_btn(ui, "↑") { self.canvas_pan.y += 40.0; }
-                if small_btn(ui, "↓") { self.canvas_pan.y -= 40.0; }
-            }
-            ui.separator();
-            let sel_name = self
-                .state
-                .selected_source(self.state.preview_scene_id)
-                .or_else(|| self.state.selected_source(self.state.program_scene_id))
-                .map(|s| s.name.clone());
-            match sel_name {
-                Some(name) => ui.label(
-                    RichText::new(format!("{}: {name}", self.tr("Source terpilih", "Selected")))
-                        .color(TEXT),
-                ),
-                None => ui.label(
-                    RichText::new(self.tr("Tidak ada source terpilih", "No source selected"))
-                        .color(MUTED),
-                ),
-            };
-            if small_btn(ui, "Properties") {
-                self.properties_open = true;
-            }
-            if small_btn(ui, "Filters") {
-                self.filters_open = true;
-            }
-            if small_btn(ui, self.tr("Tambah source", "Add source")) {
-                self.add_source_open = true;
-            }
-        });
-        ui.allocate_rect(avail, Sense::hover());
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_canvas_slot(
-        &mut self,
-        ui: &mut egui::Ui,
-        slot: Rect,
-        scene: Option<Scene>,
-        label: &str,
-        portrait: bool,
-        is_program: bool,
-        interactive: bool,
-        eco_paused: bool,
-    ) {
-        let label_rect = Rect::from_min_size(slot.min, Vec2::new(slot.width(), 18.0));
-        let painter = ui.painter().clone();
-        let border_color = if is_program { LIVE_RED } else { GREEN };
-        painter.text(
-            label_rect.min + Vec2::new(2.0, 2.0),
-            Align2::LEFT_TOP,
-            label,
-            FontId::proportional(12.5),
-            if interactive { TEXT } else { MUTED },
-        );
-        if let Some(sc) = &scene {
-            painter.text(
-                Pos2::new(label_rect.max.x - 2.0, label_rect.min.y + 2.0),
-                Align2::RIGHT_TOP,
-                truncate(&sc.name, 28),
-                FontId::proportional(12.0),
-                MUTED,
-            );
-        }
-        let body = Rect::from_min_max(
-            Pos2::new(slot.min.x, slot.min.y + 20.0),
-            slot.max,
-        );
-        // Fit aspect di dalam body, terapkan zoom.
-        let aspect = if portrait { 9.0 / 16.0 } else { 16.0 / 9.0 };
-        let mut w = body.width();
-        let mut h = w / aspect;
-        if h > body.height() {
-            h = body.height();
-            w = h * aspect;
-        }
-        w *= self.canvas_zoom;
-        h *= self.canvas_zoom;
-        let pan = if self.canvas_zoom > 1.0 { self.canvas_pan } else { Vec2::ZERO };
-        let canvas = Rect::from_center_size(body.center() + pan, Vec2::new(w, h));
-        let Some(scene) = scene else { return };
-        let scene_id = scene.id;
-        let drag = draw_canvas(
-            ui,
-            canvas,
-            &scene,
-            portrait,
-            is_program,
-            interactive,
-            self.state.selected_source_id,
-            &self.capture_textures,
-            &self.capture_statuses,
-            body,
-            CanvasOverlay {
-                live: self.live,
-                viewers: self.viewers,
-                show_viewers: self.state.settings.show_viewer_count,
-                watermark: self.state.settings.watermark_text.clone(),
-                gift_banner: self
-                    .gift_banner
-                    .as_ref()
-                    .filter(|(_, t)| t.elapsed() < Duration::from_secs(4))
-                    .map(|(txt, _)| txt.clone()),
-                pause_secs: self.pause_started.map(|t| t.elapsed().as_secs()),
-                eco_paused,
-                chat_lines: self
-                    .feed
-                    .iter()
-                    .filter(|e| e.kind == FeedKind::Chat)
-                    .rev()
-                    .take(6)
-                    .map(|e| format!("{}: {}", e.user, e.text))
-                    .collect(),
-                transition_alpha: if self.state.transition_kind == "Fade" {
-                    self.transition_started.and_then(|t| {
-                        let dur = (self.state.transition_ms.max(1)) as f32 / 1000.0;
-                        let p = t.elapsed().as_secs_f32() / dur;
-                        if p < 1.0 { Some(1.0 - p) } else { None }
-                    })
-                } else {
-                    None
-                },
-                transition_slide: if self.state.transition_kind == "Slide" {
-                    self.transition_started.and_then(|t| {
-                        let dur = (self.state.transition_ms.max(1)) as f32 / 1000.0;
-                        let p = t.elapsed().as_secs_f32() / dur;
-                        if p < 1.0 { Some(p) } else { None }
-                    })
-                } else {
-                    None
-                },
-                chat_font_size: self.state.settings.chatbox_font_size,
-                time_secs: self.started.elapsed().as_secs_f32(),
-            },
-        );
-        painter.rect_stroke(
-            canvas,
-            egui::CornerRadius::same(2),
-            Stroke::new(if interactive { 1.6 } else { 1.0 }, border_color),
-            egui::StrokeKind::Outside,
-        );
-        if let Some((source_id, delta_norm, clicked, pad)) = drag {
-            if clicked {
-                self.state.selected_source_id = Some(source_id);
-            }
-            if let Some(pad) = pad {
-                self.play_pad(pad);
-            }
-            if delta_norm != Vec2::ZERO {
-                if let Some(sc) = self.state.scene_mut(scene_id) {
-                    if let Some(src) = sc.sources.iter_mut().find(|s| s.id == source_id) {
-                        if !src.locked {
-                            if portrait && src.pw > 0.0 {
-                                src.px = (src.px + delta_norm.x).clamp(-0.2, 1.0);
-                                src.py = (src.py + delta_norm.y).clamp(-0.2, 1.0);
-                            } else if portrait {
-                                // Pertama kali digeser di portrait: materialisasi layout portrait.
-                                let (mx, my, mw, mh) = portrait_map(src);
-                                src.px = (mx + delta_norm.x).clamp(-0.2, 1.0);
-                                src.py = (my + delta_norm.y).clamp(-0.2, 1.0);
-                                src.pw = mw;
-                                src.ph = mh;
-                            } else {
-                                src.x = (src.x + delta_norm.x).clamp(-0.2, 1.0);
-                                src.y = (src.y + delta_norm.y).clamp(-0.2, 1.0);
-                            }
-                            self.mark_dirty();
-                        }
-                    }
+            if let Some(binding) = captured {
+                if !binding.is_empty() {
+                    self.profile.hotkeys.insert(action, binding);
                 }
+                self.binding_action = None;
             }
-        }
-        // Kanvas kosong: tombol tambah source cepat.
-        if scene.sources.is_empty() && interactive {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(canvas.shrink(16.0)));
-            child.vertical_centered(|ui| {
-                ui.add_space(canvas.height() * 0.30);
-                ui.label(
-                    RichText::new(self.tr("Tambah source", "Add a source"))
-                        .size(16.0)
-                        .color(MUTED),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for kind in [
-                        SourceKind::DisplayCapture,
-                        SourceKind::WindowCapture,
-                        SourceKind::GameCapture,
-                        SourceKind::Camera,
-                        SourceKind::Browser,
-                        SourceKind::Text,
-                    ] {
-                        if small_btn(ui, kind.label()) {
-                            self.state.add_source(scene_id, kind);
-                            self.mark_dirty();
-                        }
-                    }
-                });
-            });
-        }
-    }
-}
-
-struct CanvasOverlay {
-    live: LiveState,
-    viewers: u32,
-    show_viewers: bool,
-    watermark: String,
-    gift_banner: Option<String>,
-    pause_secs: Option<u64>,
-    eco_paused: bool,
-    chat_lines: Vec<String>,
-    transition_alpha: Option<f32>,
-    transition_slide: Option<f32>,
-    chat_font_size: f32,
-    time_secs: f32,
-}
-
-fn portrait_map(src: &Source) -> (f32, f32, f32, f32) {
-    if src.pw > 0.0 {
-        return (src.px, src.py, src.pw, src.ph);
-    }
-    // Pemetaan crop-tengah landscape -> portrait.
-    let scale = 1.15;
-    let cx = src.x + src.w / 2.0;
-    let w = (src.w * scale).min(1.0);
-    let x = (0.5 + (cx - 0.5) * scale - w / 2.0).clamp(0.0, (1.0 - w).max(0.0));
-    (x, src.y, w, src.h)
-}
-
-/// Gambar satu kanvas; mengembalikan (source_id, delta ternormalisasi, clicked)
-/// untuk interaksi drag/klik bila interactive.
-fn draw_canvas(
-    ui: &mut egui::Ui,
-    canvas: Rect,
-    scene: &Scene,
-    portrait: bool,
-    is_program: bool,
-    interactive: bool,
-    selected: Option<u64>,
-    textures: &HashMap<u64, (u64, egui::TextureHandle)>,
-    statuses: &HashMap<u64, capture::CaptureStatus>,
-    clip: Rect,
-    ov: CanvasOverlay,
-) -> Option<(u64, Vec2, bool, Option<usize>)> {
-    let mut painter = ui.painter_at(canvas);
-    painter.set_clip_rect(clip.intersect(canvas));
-    painter.rect_filled(canvas, egui::CornerRadius::same(2), CANVAS_BG);
-    // Gradasi halus + grid.
-    let bands = 24;
-    for i in 0..bands {
-        let f = i as f32 / bands as f32;
-        let y0 = canvas.min.y + canvas.height() * f;
-        let y1 = canvas.min.y + canvas.height() * (i + 1) as f32 / bands as f32;
-        let c = Color32::from_rgb(
-            (5.0 + f * 8.0) as u8,
-            (7.0 + f * 10.0) as u8,
-            (14.0 + f * 20.0) as u8,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(canvas.min.x, y0), Pos2::new(canvas.max.x, y1)),
-            egui::CornerRadius::ZERO,
-            c,
-        );
-    }
-    let grid = Color32::from_rgba_unmultiplied(0x26, 0x2D, 0x3E, 90);
-    for i in 1..4 {
-        let x = canvas.min.x + canvas.width() * i as f32 / 4.0;
-        painter.line_segment(
-            [Pos2::new(x, canvas.min.y), Pos2::new(x, canvas.max.y)],
-            Stroke::new(0.6_f32, grid),
-        );
-        let y = canvas.min.y + canvas.height() * i as f32 / 4.0;
-        painter.line_segment(
-            [Pos2::new(canvas.min.x, y), Pos2::new(canvas.max.x, y)],
-            Stroke::new(0.6_f32, grid),
-        );
-    }
-    // Safe area.
-    painter.rect_stroke(
-        canvas.shrink(canvas.width().min(canvas.height()) * 0.04),
-        egui::CornerRadius::same(2),
-        Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(0x8B, 0x97, 0xAC, 70)),
-        egui::StrokeKind::Inside,
-    );
-
-    let mut result: Option<(u64, Vec2, bool, Option<usize>)> = None;
-    for src in scene.sources.iter().filter(|s| s.visible) {
-        let (nx, ny, nw, nh) = if portrait {
-            portrait_map(src)
-        } else {
-            (src.x, src.y, src.w, src.h)
-        };
-        let slide_dx = if is_program {
-            ov.transition_slide.map(|p| (1.0 - p) * canvas.width()).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let rect = Rect::from_min_size(
-            Pos2::new(
-                canvas.min.x + nx * canvas.width() + slide_dx,
-                canvas.min.y + ny * canvas.height(),
-            ),
-            Vec2::new(nw * canvas.width(), nh * canvas.height()),
-        );
-        let alpha = (src.opacity.clamp(0.0, 1.0) * 255.0) as u8;
-        let bright = 1.0 + src.filter_brightness.clamp(-0.5, 0.5);
-        let base = Color32::from_rgba_unmultiplied(
-            (src.color[0] as f32 * bright).min(255.0) as u8,
-            (src.color[1] as f32 * bright).min(255.0) as u8,
-            (src.color[2] as f32 * bright).min(255.0) as u8,
-            alpha,
-        );
-        let capture_status = statuses.get(&src.id);
-        let fill = if (capture::is_capture_kind(src.kind) || src.kind == SourceKind::Image) && !textures.contains_key(&src.id) {
-            Color32::from_rgba_unmultiplied(18, 22, 30, alpha)
-        } else { base };
-        painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
-        if let Some((_, tex)) = textures.get(&src.id) {
-            painter.image(
-                tex.id(),
-                rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::from_rgba_unmultiplied(
-                    (255.0 * bright).min(255.0) as u8,
-                    (255.0 * bright).min(255.0) as u8,
-                    (255.0 * bright).min(255.0) as u8,
-                    alpha,
-                ),
-            );
-        } else if capture::is_capture_kind(src.kind) || src.kind == SourceKind::Image {
-            let msg = capture_status.map(|st| st.label()).unwrap_or_else(|| "Memulai capture…".into());
-            let max_chars = ((rect.width() / 7.0) as usize).clamp(18, 72);
-            let mut lines: Vec<String> = Vec::new();
-            let mut line = String::new();
-            for word in msg.split_whitespace() {
-                if line.chars().count() + word.chars().count() + 1 > max_chars && !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                    if lines.len() >= 5 { break; }
-                }
-                if !line.is_empty() { line.push(' '); }
-                line.push_str(word);
-            }
-            if lines.len() < 6 && !line.is_empty() { lines.push(line); }
-            let start_y = rect.center().y - (lines.len() as f32 * 16.0) / 2.0;
-            for (i, text) in lines.iter().enumerate() {
-                painter.text(Pos2::new(rect.center().x, start_y + i as f32 * 16.0), Align2::CENTER_CENTER, text, FontId::proportional(12.5), if capture_status.is_some_and(|st| st.is_error()) { AMBER } else { MUTED });
-            }
-        } else {
-            draw_source_glyph(&painter, rect, src, &ov);
-        }
-        // Badge + nama.
-        let badge = src.kind.badge();
-        let badge_rect = Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::new(44.0, 15.0));
-        painter.rect_filled(
-            badge_rect,
-            egui::CornerRadius::same(3),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
-        );
-        painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            badge,
-            FontId::proportional(9.5),
-            TEXT,
-        );
-        if src.kind != SourceKind::Text && rect.height() > 34.0 {
-            painter.text(
-                Pos2::new(rect.min.x + 6.0, rect.max.y - 5.0),
-                Align2::LEFT_BOTTOM,
-                truncate(&src.name, 30),
-                FontId::proportional(11.5),
-                TEXT,
-            );
-        }
-        if src.locked {
-            painter.text(
-                Pos2::new(rect.max.x - 6.0, rect.min.y + 5.0),
-                Align2::RIGHT_TOP,
-                "LOCK",
-                FontId::proportional(9.5),
-                LIVE_RED,
-            );
-        }
-        let is_sel = selected == Some(src.id);
-        painter.rect_stroke(
-            rect,
-            egui::CornerRadius::same(4),
-            Stroke::new(
-                if is_sel { 2.0 } else { 0.8 },
-                if is_sel {
-                    if src.locked { LIVE_RED } else { PRIMARY }
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 60)
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        if interactive {
-            let resp = ui.interact(
-                rect,
-                egui::Id::new(("adilive-src", scene.id, src.id, portrait)),
-                Sense::click_and_drag(),
-            );
-            if resp.clicked() || resp.dragged() {
-                let delta = if resp.dragged() {
-                    Vec2::new(
-                        resp.drag_delta().x / canvas.width().max(1.0),
-                        resp.drag_delta().y / canvas.height().max(1.0),
-                    )
-                } else {
-                    Vec2::ZERO
-                };
-                let pad = if src.kind == SourceKind::Soundboard && resp.clicked() {
-                    resp.interact_pointer_pos().and_then(|pos| {
-                        let cols = 3;
-                        let rows = 2;
-                        let pad_w = (rect.width() - 24.0) / cols as f32;
-                        let pad_h = (rect.height() - 40.0) / rows as f32;
-                        let mut found = None;
-                        for i in 0..6 {
-                            let x = rect.min.x + 8.0 + (i % cols) as f32 * (pad_w + 4.0);
-                            let y = rect.min.y + 26.0 + (i / cols) as f32 * (pad_h + 4.0);
-                            if Rect::from_min_size(Pos2::new(x, y), Vec2::new(pad_w, pad_h)).contains(pos) {
-                                found = Some(i);
-                            }
-                        }
-                        found
-                    })
-                } else {
-                    None
-                };
-                result = Some((src.id, delta, resp.clicked(), pad));
-            }
-        }
-    }
-
-    if ov.eco_paused && is_program {
-        painter.rect_filled(
-            canvas,
-            egui::CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(3, 3, 4, 215),
-        );
-        painter.text(
-            canvas.center() - Vec2::new(0.0, 14.0),
-            Align2::CENTER_CENTER,
-            "Eco Mode",
-            FontId::proportional(26.0),
-            GREEN,
-        );
-        painter.text(
-            canvas.center() + Vec2::new(0.0, 16.0),
-            Align2::CENTER_CENTER,
-            "Preview dijeda untuk hemat CPU — LIVE tetap jalan",
-            FontId::proportional(13.0),
-            MUTED,
-        );
-    }
-
-    if is_program && ov.live != LiveState::Offline {
-        let badge = Rect::from_min_size(canvas.min + Vec2::new(10.0, 10.0), Vec2::new(58.0, 22.0));
-        painter.rect_filled(badge, egui::CornerRadius::same(4), LIVE_RED);
-        painter.text(
-            badge.center(),
-            Align2::CENTER_CENTER,
-            "• LIVE",
-            FontId::proportional(12.5),
-            Color32::WHITE,
-        );
-        if ov.show_viewers {
-            painter.text(
-                Pos2::new(badge.max.x + 8.0, badge.center().y),
-                Align2::LEFT_CENTER,
-                format!("{} penonton (lokal)", ov.viewers),
-                FontId::proportional(12.0),
-                TEXT,
-            );
-        }
-    }
-    if is_program && ov.live == LiveState::Paused {
-        painter.rect_filled(
-            canvas,
-            egui::CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(3, 3, 4, 205),
-        );
-        painter.text(
-            canvas.center() - Vec2::new(0.0, 26.0),
-            Align2::CENTER_CENTER,
-            "LIVE SEDANG DIJEDA",
-            FontId::proportional(if portrait { 24.0 } else { 34.0 }),
-            TEXT,
-        );
-        painter.text(
-            canvas.center() + Vec2::new(0.0, 8.0),
-            Align2::CENTER_CENTER,
-            "Sebentar ya, host lagi jeda. Jangan ke mana-mana!",
-            FontId::proportional(14.0),
-            MUTED,
-        );
-        if let Some(secs) = ov.pause_secs {
-            painter.text(
-                canvas.center() + Vec2::new(0.0, 34.0),
-                Align2::CENTER_CENTER,
-                format!("Jeda {}", fmt_duration(secs)),
-                FontId::proportional(13.0),
-                AMBER,
-            );
-        }
-    }
-    if is_program {
-        if let Some(banner) = &ov.gift_banner {
-            let w = (banner.chars().count() as f32 * 7.5 + 28.0).min(canvas.width() - 20.0);
-            let rect = Rect::from_center_size(
-                Pos2::new(canvas.center().x, canvas.max.y - 34.0),
-                Vec2::new(w, 30.0),
-            );
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(15),
-                Color32::from_rgba_unmultiplied(0x5D, 0x1C, 0x23, 230),
-            );
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                truncate(banner, 52),
-                FontId::proportional(13.0),
-                TEXT,
-            );
-        }
-        if !ov.watermark.trim().is_empty() {
-            painter.text(
-                canvas.max - Vec2::new(10.0, 8.0),
-                Align2::RIGHT_BOTTOM,
-                &ov.watermark,
-                FontId::proportional(12.0),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 140),
-            );
-        }
-        if let Some(alpha) = ov.transition_alpha {
-            painter.rect_filled(
-                canvas,
-                egui::CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (alpha.clamp(0.0, 1.0) * 220.0) as u8),
-            );
-        }
-    }
-    result
-}
-
-fn draw_source_glyph(painter: &egui::Painter, rect: Rect, src: &Source, ov: &CanvasOverlay) {
-    let c = rect.center();
-    let dim = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
-    match src.kind {
-        SourceKind::Camera | SourceKind::PhoneCast => {
-            let r = (rect.height() * 0.20).min(rect.width() * 0.20).max(8.0);
-            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.7), r, dim);
-            painter.circle_filled(Pos2::new(c.x, c.y + r * 1.5), r * 1.7, dim);
-            if src.kind == SourceKind::PhoneCast {
-                painter.rect_stroke(
-                    rect.shrink(rect.width() * 0.18),
-                    egui::CornerRadius::same(10),
-                    Stroke::new(2.0_f32, dim),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    Pos2::new(c.x, rect.max.y - 22.0),
-                    Align2::CENTER_BOTTOM,
-                    "Phone Cast belum terhubung",
-                    FontId::proportional(11.0),
-                    TEXT,
-                );
-            }
-        }
-        SourceKind::GameCapture => {
-            let r = rect.height().min(rect.width()) * 0.16;
-            painter.circle_stroke(c, r, Stroke::new(1.6_f32, dim));
-            painter.line_segment(
-                [Pos2::new(c.x - r * 1.6, c.y), Pos2::new(c.x + r * 1.6, c.y)],
-                Stroke::new(1.2_f32, dim),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 1.6), Pos2::new(c.x, c.y + r * 1.6)],
-                Stroke::new(1.2_f32, dim),
-            );
-        }
-        SourceKind::WindowCapture | SourceKind::DisplayCapture | SourceKind::Browser => {
-            let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 20.0));
-            painter.rect_filled(
-                bar,
-                egui::CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-            );
-            for i in 0..3 {
-                painter.circle_filled(
-                    Pos2::new(rect.min.x + 34.0 + i as f32 * 14.0, rect.min.y + 10.0),
-                    4.0,
-                    [LIVE_RED, AMBER, GREEN][i],
-                );
-            }
-            let label = if src.kind == SourceKind::Browser {
-                truncate(&src.url, 44)
-            } else {
-                truncate(&src.device, 44)
-            };
-            painter.text(
-                Pos2::new(rect.min.x + 82.0, rect.min.y + 10.0),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(11.0),
-                TEXT,
-            );
-        }
-        SourceKind::Text => {
-            let size = (src.font_size * rect.height() / 140.0).clamp(11.0, 38.0);
-            let mut text = src.text.clone();
-            if src.scrolling_text && !text.is_empty() {
-                let shift = (ov.time_secs * 4.0) as usize % text.chars().count().max(1);
-                let chars: Vec<char> = text.chars().collect();
-                text = chars[shift..]
-                    .iter()
-                    .chain(chars[..shift].iter())
-                    .collect();
-            }
-            painter.text(
-                c,
-                Align2::CENTER_CENTER,
-                truncate(&text, 60),
-                FontId::proportional(size),
-                TEXT,
-            );
-        }
-        SourceKind::Image => {
-            let base = rect.max.y - rect.height() * 0.18;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rect.min.x + rect.width() * 0.12, base),
-                    Pos2::new(rect.min.x + rect.width() * 0.42, rect.min.y + rect.height() * 0.30),
-                    Pos2::new(rect.min.x + rect.width() * 0.62, base),
-                ],
-                dim,
-                Stroke::NONE,
-            ));
-            painter.circle_filled(
-                Pos2::new(rect.min.x + rect.width() * 0.78, rect.min.y + rect.height() * 0.28),
-                rect.height() * 0.09,
-                AMBER,
-            );
-            if !src.path.is_empty() {
-                painter.text(
-                    Pos2::new(c.x, rect.max.y - 20.0),
-                    Align2::CENTER_BOTTOM,
-                    truncate(&src.path, 34),
-                    FontId::proportional(10.5),
-                    TEXT,
-                );
-            }
-        }
-        SourceKind::Chatbox => {
-            if !src.text.trim().is_empty() {
-                painter.text(
-                    Pos2::new(rect.min.x + 8.0, rect.min.y + 8.0),
-                    Align2::LEFT_TOP,
-                    truncate(&src.text, 32),
-                    FontId::proportional((src.font_size * 0.55).clamp(10.0, 22.0)),
-                    TEXT,
-                );
-            }
-            let font = ov.chat_font_size.clamp(9.0, 30.0);
-            let mut y = rect.min.y + 26.0;
-            for line in ov.chat_lines.iter().rev() {
-                if y > rect.max.y - 14.0 {
-                    break;
-                }
-                painter.text(
-                    Pos2::new(rect.min.x + 8.0, y),
-                    Align2::LEFT_TOP,
-                    truncate(line, ((rect.width() / (font * 0.55)) as usize).clamp(8, 48)),
-                    FontId::proportional(font),
-                    TEXT,
-                );
-                y += font + 5.0;
-            }
-            if ov.chat_lines.is_empty() {
-                painter.text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    truncate("Chat akan tampil di sini", ((rect.width() / 6.5) as usize).clamp(8, 30)).as_str(),
-                    FontId::proportional(12.0),
-                    MUTED,
-                );
-            }
-        }
-        SourceKind::Soundboard => {
-            let cols = 3;
-            let rows = 2;
-            let pad_w = (rect.width() - 24.0) / cols as f32;
-            let pad_h = (rect.height() - 40.0) / rows as f32;
-            let colors = [PRIMARY, LIVE_RED, GREEN, AMBER, Color32::from_rgb(0x7C, 0x3A, 0xED), Color32::from_rgb(0x0E, 0xA5, 0xB7)];
-            for i in 0..6 {
-                let x = rect.min.x + 8.0 + (i % cols) as f32 * (pad_w + 4.0);
-                let y = rect.min.y + 26.0 + (i / cols) as f32 * (pad_h + 4.0);
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(pad_w, pad_h)),
-                    egui::CornerRadius::same(5),
-                    colors[i],
-                );
-            }
-        }
-        SourceKind::CaptureCard => {
-            painter.text(
-                c,
-                Align2::CENTER_CENTER,
-                format!("HDMI · {}", truncate(&src.device, 30)),
-                FontId::proportional(14.0),
-                TEXT,
-            );
-        }
-        SourceKind::Color => {}
-    }
-}
-
-impl AdiLiveApp {
-    // --------------------------------------------------------- live feed
-
-    fn live_feed_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            section_title(ui, "Live Feed");
-            if self.live != LiveState::Offline {
-                ui.label(
-                    RichText::new(format!(
-                        "• {}",
-                        fmt_duration(self.live_elapsed().as_secs())
-                    ))
-                    .color(LIVE_RED)
-                    .strong()
-                    .size(12.0),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "Pengaturan") {
-                    self.settings_open = true;
-                    self.settings_tab = 0;
-                }
-                if small_btn(ui, "Goody") {
-                    self.feed_tab = FeedTab::Goody;
-                }
-            });
-        });
-        // Counter bisa diklik mengganti isi kolom (in-panel).
-        ui.horizontal(|ui| {
-            let counters = [
-                (FeedTab::Viewers, format!("Penonton {}", self.viewers)),
-                (FeedTab::Chat, format!("Like {}", self.likes)),
-                (FeedTab::Gifts, format!("Koin {}", self.session_coins)),
-                (FeedTab::Goody, "Goody".to_string()),
-            ];
-            for (tab, label) in counters {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(label).size(12.5).color(TEXT))
-                            .fill(if self.feed_tab == tab { SELECTED } else { CARD })
-                            .stroke(Stroke::new(1.0_f32, BORDER)),
-                    )
-                    .clicked()
-                {
-                    self.feed_tab = tab;
-                }
-            }
-        });
-        ui.label(
-            RichText::new(self.tr(
-                "Feed lokal (simulasi) — belum dari TikTok",
-                "Local feed (simulated) — not from TikTok yet",
-            ))
-            .size(11.0)
-            .color(AMBER),
-        );
-        // Pin comment lokal berlatar amber.
-        if !self.state.pinned_text.trim().is_empty() {
-            egui::Frame::default()
-                .fill(Color32::from_rgb(0x3A, 0x2A, 0x08))
-                .stroke(Stroke::new(1.0_f32, AMBER))
-                .inner_margin(egui::Margin::same(6))
-                .corner_radius(egui::CornerRadius::same(5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Pin: {}", self.state.pinned_text))
-                                .size(12.0)
-                                .color(TEXT),
-                        );
-                        if small_btn(ui, "Lepas") {
-                            self.state.pinned_text.clear();
-                            for e in &mut self.feed {
-                                e.pinned = false;
-                            }
-                            self.mark_dirty();
-                        }
-                    });
-                });
-        }
-        let input_h = 64.0;
-        let list_h = (ui.available_height() - input_h).max(80.0);
-        let feed_top = ui.cursor().min.y;
-        egui::ScrollArea::vertical()
-            .id_salt("live-feed-scroll")
-            .max_height(list_h)
-            .stick_to_bottom(true)
-            .show(ui, |ui| match self.feed_tab {
-                FeedTab::Chat | FeedTab::Gifts => {
-                    let mut pin_id: Option<u64> = None;
-                    for entry in &self.feed {
-                        if self.feed_tab == FeedTab::Gifts && entry.kind != FeedKind::Gift {
-                            continue;
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            let (tag, color) = match entry.kind {
-                                FeedKind::Chat => ("", TEXT),
-                                FeedKind::Gift => ("[Gift] ", AMBER),
-                                FeedKind::Follow => ("+ ", GREEN),
-                                FeedKind::Share => ("↗ ", PRIMARY),
-                                FeedKind::Join => ("→ ", MUTED),
-                                FeedKind::System => ("• ", AMBER),
-                            };
-                            let body = if entry.kind == FeedKind::Gift {
-                                format!(
-                                    "{tag}{} mengirim {} ({} koin)",
-                                    entry.user, entry.gift_name, entry.coins
-                                )
-                            } else if entry.text.is_empty() {
-                                format!("{tag}{}", entry.user)
-                            } else {
-                                format!("{tag}{}: {}", entry.user, entry.text)
-                            };
-                            ui.label(RichText::new(body).size(12.5).color(color));
-                            if entry.kind == FeedKind::Chat && small_btn(ui, "Pin") {
-                                pin_id = Some(entry.id);
-                            }
-                        });
-                    }
-                    if self.feed.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Komentar, follow, gift, dan share akan tampil di sini.",
-                            )
-                            .color(MUTED),
-                        );
-                    }
-                    if let Some(id) = pin_id {
-                        for e in &mut self.feed {
-                            e.pinned = e.id == id;
-                            if e.pinned {
-                                self.state.pinned_text =
-                                    format!("{}: {}", e.user, e.text);
-                            }
-                        }
-                        self.mark_dirty();
-                        self.log("Komentar dipin (lokal).");
-                    }
-                }
-                FeedTab::Viewers => {
-                    ui.label(
-                        RichText::new(format!(
-                            "Penonton terdeteksi lokal (maks tampil 20): {}",
-                            self.known_viewers.len()
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                    let mut copy_name: Option<String> = None;
-                    for name in self.known_viewers.iter().take(20) {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(name).size(12.5).color(TEXT));
-                            if small_btn(ui, "Salin") {
-                                copy_name = Some(name.clone());
-                            }
-                        });
-                    }
-                    if let Some(name) = copy_name {
-                        ui.ctx().copy_text(name.clone());
-                        self.log(format!("Nama penonton disalin: {name}"));
-                    }
-                    if self.known_viewers.is_empty() {
-                        ui.label(RichText::new("Belum ada penonton (LIVE lokal belum jalan).").color(MUTED));
-                    }
-                }
-                FeedTab::Goody => self.goody_panel(ui),
-            });
-        let used = ui.cursor().min.y - feed_top;
-        if used < list_h {
-            ui.add_space(list_h - used);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            let hint = self.tr("Tulis komentar sebagai host…", "Comment as host…");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.chat_input)
-                    .hint_text(hint)
-                    .desired_width(ui.available_width() - 64.0),
-            );
-            let send = fill_btn(ui, "Send", PRIMARY)
-                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if send && !self.chat_input.trim().is_empty() {
-                let text = self.chat_input.trim().to_string();
-                self.chat_input.clear();
-                let host = if self.state.settings.tiktok_username.trim().is_empty() {
-                    "Host".to_string()
-                } else {
-                    self.state.settings.tiktok_username.clone()
-                };
-                // Peserta Goody: host tidak ikut undian sendiri.
-                self.add_feed(FeedKind::Chat, &host, &text, "", 0);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if small_btn(ui, "Tes gift Rose (lokal)") {
-                self.add_feed(FeedKind::Gift, "penonton_lokal", "", "Rose", 1);
-            }
-            if small_btn(ui, "Tes gift Perfume (lokal)") {
-                self.add_feed(FeedKind::Gift, "penonton_lokal", "", "Perfume", 20);
-            }
-            let mut sim = self.state.settings.sim_feed_enabled;
-            if ui.checkbox(&mut sim, "Simulasi feed").changed() {
-                self.state.settings.sim_feed_enabled = sim;
-                self.mark_dirty();
-            }
-            if small_btn(ui, "Bersihkan") {
-                self.feed.clear();
-                self.log("Feed lokal dibersihkan.");
-            }
-        });
-    }
-
-    fn goody_panel(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Goody Bag (lokal)");
-        ui.label(
-            RichText::new(format!(
-                "Saldo poin lokal: {} · undian dari peserta chat lokal, tanpa API TikTok",
-                self.state.coin_balance
-            ))
-            .size(11.5)
-            .color(MUTED),
-        );
-        if small_btn(ui, "Tambah 100 poin lokal") {
-            self.state.coin_balance = self.state.coin_balance.saturating_add(100);
-            self.mark_dirty();
-            self.log("100 poin lokal ditambahkan (poin ini hanya di AdiLive, bukan koin TikTok).");
-        }
-        if self.goody.active {
-            let elapsed = self.goody_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            let remain = (self.goody.duration_secs as u64).saturating_sub(elapsed);
-            ui.label(
-                RichText::new(format!(
-                    "Aktif: {} poin · {} pemenang · peserta {} · sisa {}",
-                    self.goody.coins,
-                    self.goody.winners_count,
-                    self.goody.entries.len(),
-                    fmt_duration(remain)
-                ))
-                .color(GREEN),
-            );
-            ui.horizontal_wrapped(|ui| {
-                if fill_btn(ui, "Undi Pemenang", PRIMARY) {
-                    self.draw_goody();
-                }
-                if small_btn(ui, "Batalkan (refund)") {
-                    self.state.coin_balance += self.goody.coins;
-                    self.goody.active = false;
-                    self.mark_dirty();
-                    self.log("Goody Bag dibatalkan, poin lokal dikembalikan.");
-                }
-            });
-            for e in self.goody.entries.iter().take(20) {
-                ui.label(RichText::new(format!("• {e}")).size(12.0).color(TEXT));
-            }
-        } else {
-            ui.horizontal(|ui| {
-                ui.label("Poin");
-                ui.add(egui::DragValue::new(&mut self.goody_coins_input).range(1..=100000));
-                ui.label("Pemenang");
-                ui.add(egui::DragValue::new(&mut self.goody_winners_input).range(1..=50));
-                ui.label("Menit");
-                ui.add(egui::DragValue::new(&mut self.goody_minutes_input).range(1..=60));
-            });
-            if fill_btn(ui, "Buat Goody Bag", PRIMARY) {
-                self.create_goody();
-            }
-            if !self.goody.winners.is_empty() {
-                egui::Frame::default()
-                    .fill(Color32::from_rgb(0x0C, 0x2B, 0x1A))
-                    .stroke(Stroke::new(1.0_f32, GREEN))
-                    .inner_margin(egui::Margin::same(6))
-                    .corner_radius(egui::CornerRadius::same(5))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Pemenang: {} ({} poin/orang)",
-                                self.goody.winners.join(", "),
-                                self.goody.coins_per_winner()
-                            ))
-                            .color(TEXT),
-                        );
-                        if small_btn(ui, "Salin Nama") {
-                            ui.ctx().copy_text(self.goody.winners.join(", "));
-                            self.log("Nama pemenang Goody Bag disalin.");
-                        }
-                    });
-            }
-        }
-        if !self.state.goody_history.is_empty() {
-            ui.separator();
-            ui.label(RichText::new("Riwayat").size(12.0).color(MUTED));
-            for h in self.state.goody_history.iter().rev().take(5) {
-                ui.label(RichText::new(h).size(11.5).color(MUTED));
-            }
-        }
-    }
-
-    // -------------------------------------------------------------- dock
-
-    fn dock(&mut self, ui: &mut egui::Ui) {
-        let total_w = ui.available_width();
-        let scenes_w = (total_w * 0.17).clamp(170.0, 250.0);
-        let sources_w = (total_w * 0.24).clamp(220.0, 340.0);
-        let controls_w = (total_w * 0.20).clamp(200.0, 300.0);
-        let mixer_w = (total_w - scenes_w - sources_w - controls_w - 24.0).max(240.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(scenes_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| panel_frame().show(ui, |ui| self.scenes_dock(ui)),
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(sources_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| panel_frame().show(ui, |ui| self.sources_dock(ui)),
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(mixer_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| panel_frame().show(ui, |ui| self.mixer_dock(ui)),
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(controls_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| panel_frame().show(ui, |ui| self.controls_dock(ui)),
-            );
-        });
-    }
-
-    fn scenes_dock(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Scenes");
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new("16:9")
-                        .fill(if !self.active_portrait { SELECTED } else { CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.active_portrait = false;
-            }
-            if ui
-                .add(
-                    egui::Button::new("9:16")
-                        .fill(if self.active_portrait { SELECTED } else { CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.active_portrait = true;
-            }
-            let mut dual = !self.state.studio_mode && !self.focus_editor;
-            if ui.checkbox(&mut dual, "Dual Canvas").changed() {
-                if dual {
-                    self.state.studio_mode = false;
-                    self.focus_editor = false;
-                } else {
-                    self.focus_editor = true;
-                }
-                self.mark_dirty();
-            }
-        });
-        let list_h = (ui.available_height() - 34.0).max(40.0);
-        egui::ScrollArea::vertical()
-            .id_salt("scenes-scroll")
-            .max_height(list_h)
-            .show(ui, |ui| {
-                let scenes: Vec<(u64, String)> = self
-                    .state
-                    .scenes
-                    .iter()
-                    .map(|s| (s.id, s.name.clone()))
-                    .collect();
-                for (id, name) in scenes {
-                    let is_preview = id == self.state.preview_scene_id;
-                    let is_program = id == self.state.program_scene_id;
-                    ui.horizontal(|ui| {
-                        let tag = if is_program {
-                            "• "
-                        } else if is_preview {
-                            "◑ "
-                        } else {
-                            "  "
-                        };
-                        let resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(format!("{tag}{}", truncate(&name, 24)))
-                                    .size(12.5)
-                                    .color(TEXT),
-                            )
-                            .fill(if is_preview { SELECTED } else { PANEL })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_program { LIVE_RED } else { BORDER },
-                            )),
-                        );
-                        if resp.clicked() {
-                            self.state.preview_scene_id = id;
-                            if !self.state.studio_mode {
-                                self.state.program_scene_id = id;
-                            }
-                            self.mark_dirty();
-                        }
-                        if resp.double_clicked() {
-                            self.state.program_scene_id = id;
-                            self.mark_dirty();
-                            self.log(format!("Scene \"{name}\" langsung ke Program."));
-                        }
-                    });
-                }
-            });
-        // Rename inline untuk scene Preview.
-        if let Some(editing) = self.renaming_scene {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.scene_rename)
-                        .desired_width(ui.available_width() - 92.0),
-                );
-                if small_btn(ui, "OK") {
-                    let new_name = self.scene_rename.trim().to_string();
-                    if !new_name.is_empty() {
-                        if let Some(sc) = self.state.scene_mut(editing) {
-                            sc.name = new_name;
-                        }
-                        self.mark_dirty();
-                    }
-                    self.renaming_scene = None;
-                }
-                if small_btn(ui, "Batal") {
-                    self.renaming_scene = None;
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            if small_btn(ui, "+") {
-                self.state.add_scene();
-                self.mark_dirty();
-            }
-            if small_btn(ui, "Hapus") {
-                let id = self.state.preview_scene_id;
-                if self.state.delete_scene(id) {
-                    self.mark_dirty();
-                    self.log("Scene dihapus.");
-                } else {
-                    self.log("Scene terakhir tidak bisa dihapus.");
-                }
-            }
-            if small_btn(ui, "Naik") {
-                let id = self.state.preview_scene_id;
-                if self.state.move_scene(id, -1) {
-                    self.mark_dirty();
-                }
-            }
-            if small_btn(ui, "Turun") {
-                let id = self.state.preview_scene_id;
-                if self.state.move_scene(id, 1) {
-                    self.mark_dirty();
-                }
-            }
-            if small_btn(ui, "Edit") {
-                self.renaming_scene = Some(self.state.preview_scene_id);
-                self.scene_rename = self
-                    .state
-                    .preview_scene()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-            }
-            if small_btn(ui, "Duplikat") {
-                let id = self.state.preview_scene_id;
-                if self.state.duplicate_scene(id).is_some() {
-                    self.mark_dirty();
-                }
-            }
-        });
-    }
-
-    fn sources_dock(&mut self, ui: &mut egui::Ui) {
-        let scene_id = if self.state.studio_mode {
-            self.state.preview_scene_id
-        } else {
-            self.state.program_scene_id
-        };
-        let scene_name = self
-            .state
-            .scene(scene_id)
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        section_title(
-            ui,
-            &format!("Sources — {}", truncate(&scene_name, 22)),
-        );
-        let list_h = (ui.available_height() - 34.0).max(40.0);
-        egui::ScrollArea::vertical()
-            .id_salt("sources-scroll")
-            .max_height(list_h)
-            .show(ui, |ui| {
-                let sources: Vec<Source> = self
-                    .state
-                    .scene(scene_id)
-                    .map(|s| s.sources.clone())
-                    .unwrap_or_default();
-                if sources.is_empty() {
-                    ui.label(RichText::new(self.tr("Tidak ada source", "No sources")).color(MUTED));
-                }
-                // Urutan tampil: paling atas = layer teratas (terakhir digambar).
-                for src in sources.iter().rev() {
-                    let selected = self.state.selected_source_id == Some(src.id);
-                    ui.horizontal(|ui| {
-                        if small_btn(ui, if src.visible { "Lihat" } else { "Sembunyi" }) {
-                            if src.locked {
-                                self.log("Source terkunci — buka kunci dulu untuk mengubahnya.");
-                            } else if let Some(sc) = self.state.scene_mut(scene_id) {
-                                if let Some(s) =
-                                    sc.sources.iter_mut().find(|s| s.id == src.id)
-                                {
-                                    s.visible = !s.visible;
-                                }
-                            }
-                            self.mark_dirty();
-                        }
-                        if small_btn(ui, if src.locked { "Terkunci" } else { "Kunci" }) {
-                            if let Some(sc) = self.state.scene_mut(scene_id) {
-                                if let Some(s) =
-                                    sc.sources.iter_mut().find(|s| s.id == src.id)
-                                {
-                                    s.locked = !s.locked;
-                                }
-                            }
-                            self.mark_dirty();
-                        }
-                        let resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(format!(
-                                    "[{}] {}",
-                                    src.kind.badge(),
-                                    truncate(&src.name, 26)
-                                ))
-                                .size(12.5)
-                                .color(if src.visible { TEXT } else { MUTED }),
-                            )
-                            .fill(if selected { SELECTED } else { PANEL })
-                            .stroke(Stroke::new(1.0_f32, BORDER)),
-                        );
-                        if resp.clicked() {
-                            self.state.selected_source_id = Some(src.id);
-                        }
-                        if resp.double_clicked() {
-                            self.state.selected_source_id = Some(src.id);
-                            self.properties_open = true;
-                        }
-                    });
-                }
-            });
-        ui.horizontal(|ui| {
-            if small_btn(ui, "+") {
-                self.add_source_open = true;
-            }
-            if small_btn(ui, "Hapus") {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk menghapus.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    if self.state.delete_source(scene_id, sel) {
-                        self.mark_dirty();
-                        self.log("Source dihapus.");
-                    }
-                }
-            }
-            if small_btn(ui, "Set") {
-                self.properties_open = true;
-            }
-            if small_btn(ui, "Naik") {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk mengubah urutan.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    // Naik layer = geser ke akhir daftar gambar.
-                    if self.state.move_source(scene_id, sel, 1) {
-                        self.mark_dirty();
-                    }
-                }
-            }
-            if small_btn(ui, "Turun") {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk mengubah urutan.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    if self.state.move_source(scene_id, sel, -1) {
-                        self.mark_dirty();
-                    }
-                }
-            }
-            if small_btn(ui, "Duplikat") {
-                if self.selected_source_locked() {
-                    self.log("Source terkunci — buka kunci dulu untuk menduplikat.");
-                } else if let Some(sel) = self.state.selected_source_id {
-                    if self.state.duplicate_source(scene_id, sel).is_some() {
-                        self.mark_dirty();
-                    }
-                }
-            }
-        });
-    }
-
-    fn mixer_dock(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            section_title(ui, "Audio Mixer");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "Set") {
-                    self.settings_open = true;
-                    self.settings_tab = 3;
-                }
-                if small_btn(ui, "+") {
-                    let id = self.state.alloc_id();
-                    let n = self.state.mixer.len() + 1;
-                    self.state
-                        .mixer
-                        .push(AudioChannel::new(id, &format!("Channel {n}"), "Perangkat audio"));
-                    self.mark_dirty();
-                }
-            });
-        });
-        let audio_status = self.audio_engine.status();
-        let levels: HashMap<u64, f32> = audio_status.channels.iter()
-            .map(|c| (c.id, c.level.peak.max(c.level.rms * 1.4).clamp(0.0, 1.0))).collect();
-        let channel_info: HashMap<u64, String> = audio_status.channels.iter().map(|c| {
-            let txt = if c.capturing {
-                format!("● {}", c.active_device.clone().unwrap_or_else(|| c.requested_device.clone()))
-            } else if let Some(e) = &c.error {
-                format!("○ {}", truncate(e, 52))
-            } else {
-                format!("○ {}", c.requested_device)
-            };
-            (c.id, txt)
-        }).collect();
-        let audio_devices: Vec<String> = self.audio_engine.devices().iter().map(|d| d.name.clone()).collect();
-        let mixer_len = self.state.mixer.len();
-        let mut mixer_log: Option<String> = None;
-        let list_h = (ui.available_height() - 6.0).max(40.0);
-        egui::ScrollArea::vertical()
-            .id_salt("mixer-scroll")
-            .max_height(list_h)
-            .show(ui, |ui| {
-                let mut remove_id: Option<u64> = None;
-                for ch in self.state.mixer.iter_mut() {
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::TextEdit::singleline(&mut ch.name).desired_width(120.0)).changed() { self.dirty = true; }
-                        // VU meter dari level PCM perangkat asli.
-                        let level = if ch.muted { 0.0 } else { levels.get(&ch.id).copied().unwrap_or(0.0) };
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(110.0, 10.0),
-                            Sense::hover(),
-                        );
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, egui::CornerRadius::same(2), CARD);
-                        let segs = 18;
-                        for i in 0..segs {
-                            let f = i as f32 / segs as f32;
-                            if f > level {
-                                break;
-                            }
-                            let x = rect.min.x + rect.width() * f;
-                            let w = rect.width() / segs as f32 - 1.5;
-                            let color = if f < 0.65 {
-                                GREEN
-                            } else if f < 0.85 {
-                                AMBER
-                            } else {
-                                LIVE_RED
-                            };
-                            painter.rect_filled(
-                                Rect::from_min_size(
-                                    Pos2::new(x, rect.min.y + 1.0),
-                                    Vec2::new(w, rect.height() - 2.0),
-                                ),
-                                egui::CornerRadius::ZERO,
-                                color,
-                            );
-                        }
-                        ui.label(
-                            RichText::new(if ch.muted {
-                                "mute".to_string()
-                            } else {
-                                format!("{:.1} dB", ch.gain_db)
-                            })
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                    });
-                    ui.label(RichText::new(channel_info.get(&ch.id).cloned().unwrap_or_else(|| ch.device.clone())).size(10.5).color(MUTED));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Balance").size(10.5).color(MUTED));
-                        if ui.add(egui::Slider::new(&mut ch.balance, -1.0..=1.0).show_value(false)).changed() { self.dirty = true; }
-                        egui::ComboBox::from_id_salt(("mixer-device", ch.id))
-                            .selected_text(truncate(&ch.device, 26))
-                            .width(170.0)
-                            .show_ui(ui, |ui| {
-                                for dev in &audio_devices {
-                                    if ui.selectable_value(&mut ch.device, dev.clone(), dev).clicked() {
-                                        self.dirty = true;
-                                    }
-                                }
-                                if audio_devices.is_empty() {
-                                    ui.label("Tidak ada perangkat terdeteksi — Refresh");
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        let slider = ui.add(
-                            egui::Slider::new(&mut ch.gain_db, -60.0..=18.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        if slider.changed() {
-                            self.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(if ch.muted { "Mute" } else { "Suara" })
-                                    .fill(if ch.muted { LIVE_MUTED } else { CARD })
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                            )
-                            .clicked()
-                        {
-                            ch.muted = !ch.muted;
-                            self.dirty = true;
-                        }
-                        if small_btn(ui, ch.monitor.label()) {
-                            ch.monitor = ch.monitor.next();
-                            self.dirty = true;
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, field) in [
-                            ("Noise Suppr.", &mut ch.noise_suppression),
-                            ("Compressor", &mut ch.compressor),
-                            ("Limiter", &mut ch.limiter),
-                        ] {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(label).size(10.5).color(
-                                        if *field { TEXT } else { MUTED },
-                                    ))
-                                    .fill(if *field { SELECTED } else { PANEL })
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                                )
-                                .clicked()
-                            {
-                                *field = !*field;
-                                self.dirty = true;
-                            }
-                        }
-                        if small_btn(ui, "Hapus") {
-                            remove_id = Some(ch.id);
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                if let Some(id) = remove_id {
-                    if mixer_len > 1 {
-                        self.state.mixer.retain(|c| c.id != id);
-                        self.dirty = true;
-                    } else {
-                        mixer_log = Some("Channel terakhir tidak bisa dihapus — mixer butuh minimal 1 channel.".into());
-                    }
-                }
-            });
-        if let Some(msg) = mixer_log {
-            self.log(msg);
-        }
-    }
-
-    fn controls_dock(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Controls");
-        let w = ui.available_width();
-        ui.horizontal(|ui| {
-            let (label, fill) = if self.live == LiveState::Offline {
-                (self.tr("Mulai LIVE", "Start Streaming"), LIVE_MUTED)
-            } else {
-                (self.tr("Akhiri LIVE", "End Streaming"), LIVE_RED)
-            };
-            if ui
-                .add_sized(
-                    Vec2::new(w * 0.58, 30.0),
-                    egui::Button::new(RichText::new(label).strong().color(TEXT))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                if self.live == LiveState::Offline {
-                    self.broadcast_open = true;
-                } else {
-                    self.end_live();
-                }
-            }
-            if ui
-                .add_sized(
-                    Vec2::new(w * 0.38, 30.0),
-                    egui::Button::new(RichText::new(self.tr("Atur siaran", "Manage Broadcast")).size(12.0).color(TEXT))
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.broadcast_open = true;
-            }
-        });
-        if self.live != LiveState::Offline {
-            let (label, fill) = if self.live == LiveState::Paused {
-                (self.tr("Lanjutkan LIVE", "Resume LIVE"), GREEN)
-            } else {
-                (self.tr("Pause LIVE", "Pause LIVE"), CARD)
-            };
-            if ui
-                .add_sized(
-                    Vec2::new(w, 28.0),
-                    egui::Button::new(RichText::new(label).strong().color(TEXT))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.toggle_pause();
-            }
-        }
-        let rec_label = if self.recorder.is_some() && self.rec_kind == RecKind::Normal {
-            format!(
-                "Stop rekam {}",
-                fmt_duration(
-                    self.recorder
-                        .as_ref()
-                        .map(|r| r.elapsed().as_secs())
-                        .unwrap_or(0)
-                )
-            )
-        } else {
-            self.tr("Mulai rekam", "Start Recording").to_string()
-        };
-        if ui
-            .add_sized(
-                Vec2::new(w, 28.0),
-                egui::Button::new(RichText::new(rec_label).color(TEXT))
-                    .fill(if self.recorder.is_some() && self.rec_kind == RecKind::Normal {
-                        LIVE_MUTED
-                    } else {
-                        CARD
-                    })
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .clicked()
-        {
-            self.toggle_record();
-        }
-        ui.horizontal(|ui| {
-            let replay_on =
-                self.recorder.is_some() && self.rec_kind == RecKind::ReplayBuffer;
-            if ui
-                .add_sized(
-                    Vec2::new(w * 0.49, 26.0),
-                    egui::Button::new(
-                        RichText::new(if replay_on {
-                            "Segmen: ON"
-                        } else {
-                            "Klip Segmen"
-                        })
-                        .size(12.0)
-                        .color(TEXT),
-                    )
-                    .fill(if replay_on { SELECTED } else { CARD })
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                if replay_on {
-                    self.stop_recording();
-                } else {
-                    self.start_recording(RecKind::ReplayBuffer);
-                }
-            }
-            if ui
-                .add_sized(
-                    Vec2::new(w * 0.49, 26.0),
-                    egui::Button::new(RichText::new("Clip LIVE").size(12.0).color(TEXT))
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.save_replay_clip();
-            }
-        });
-        if ui
-            .add_sized(
-                Vec2::new(w, 28.0),
-                egui::Button::new(
-                    RichText::new(self.tr("Mode Studio", "Studio Mode")).color(TEXT),
-                )
-                .fill(if self.state.studio_mode { SELECTED } else { CARD })
-                .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .clicked()
-        {
-            self.state.studio_mode = !self.state.studio_mode;
-            self.mark_dirty();
-        }
-        if ui
-            .add_sized(
-                Vec2::new(w, 28.0),
-                egui::Button::new(
-                    RichText::new(self.tr("Pengaturan", "Settings")).color(TEXT),
-                )
-                .fill(CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .clicked()
-        {
-            self.settings_open = true;
-        }
-        ui.horizontal(|ui| {
-            let bw = (w - 4.0) / 2.0;
-            if ui
-                .add_sized(
-                    Vec2::new(bw, 26.0),
-                    egui::Button::new(RichText::new("Refresh").size(12.0).color(TEXT))
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.refresh_devices();
-            }
-            if ui
-                .add_sized(
-                    Vec2::new(bw, 26.0),
-                    egui::Button::new(RichText::new("Account").size(12.0).color(TEXT))
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                )
-                .clicked()
-            {
-                self.account_open = true;
-            }
-        });
-        ui.label(
-            RichText::new(format!(
-                "Virtual camera: {}",
-                if self.vcam.available {
-                    "terdeteksi"
-                } else {
-                    "belum tersedia"
-                }
-            ))
-            .size(11.0)
-            .color(MUTED),
-        );
-    }
-
-    // --------------------------------------------------------- status bar
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (pill, color) = match self.live {
-                LiveState::Offline => (self.tr("• Luring", "• Offline"), LIVE_RED),
-                LiveState::LiveLocal => ("• LIVE lokal", GREEN),
-                LiveState::Paused => ("• LIVE dijeda", AMBER),
-            };
-            ui.label(RichText::new(pill).color(color).strong().size(12.5));
-            if self.recorder.is_some() {
-                ui.label(
-                    RichText::new(format!(
-                        "• REC {}",
-                        fmt_duration(
-                            self.recorder
-                                .as_ref()
-                                .map(|r| r.elapsed().as_secs())
-                                .unwrap_or(0)
-                        )
-                    ))
-                    .color(LIVE_RED)
-                    .size(12.0),
-                );
-            }
-            ui.label(
-                RichText::new(truncate(&self.status, 90))
-                    .size(11.5)
-                    .color(MUTED),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "Set") {
-                    self.settings_open = true;
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(self.tr("Masuk", "Sign In"))
-                                .size(12.0)
-                                .color(TEXT),
-                        )
-                        .fill(LIVE_MUTED)
-                        .stroke(Stroke::new(1.0_f32, BORDER)),
-                    )
-                    .clicked()
-                {
-                    self.account_open = true;
-                }
-                let cpu = self
-                    .cpu_percent
-                    .map(|c| format!("{c:.0}%"))
-                    .unwrap_or_else(|| "—".into());
-                let enc_fps = self.recorder.as_ref().and_then(|r| {
-                    let e = r.elapsed().as_secs_f32();
-                    if e > 0.5 {
-                        Some(format!("{:.0}", r.frames() as f32 / e))
-                    } else {
-                        None
-                    }
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "Target {} kbps · {} FPS | Sent — kbps · Encoder {} FPS · Preview {:.0} FPS · Drops — · CPU {} · GPU —",
-                        self.state.settings.bitrate_kbps,
-                        self.state.settings.rec_fps,
-                        enc_fps.as_deref().unwrap_or("—"),
-                        self.fps_ema,
-                        cpu
-                    ))
-                    .size(11.0)
-                    .color(MUTED),
-                );
-            });
-        });
-    }
-}
-
-// ================================================================ windows
-
-fn combo(ui: &mut egui::Ui, id: &str, current: &mut String, options: &[&str]) -> bool {
-    let mut changed = false;
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(current.clone())
-        .show_ui(ui, |ui| {
-            for opt in options {
-                if ui
-                    .selectable_value(current, opt.to_string(), *opt)
-                    .clicked()
-                {
-                    changed = true;
-                }
-            }
-        });
-    changed
-}
-
-fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(190.0, 20.0),
-            egui::Label::new(RichText::new(label).size(12.5).color(MUTED)),
-        );
-        add(ui);
-    });
-    ui.add_space(2.0);
-}
-
-impl AdiLiveApp {
-    fn windows(&mut self, ctx: &egui::Context) {
-        self.welcome_window(ctx);
-        self.broadcast_window(ctx);
-        self.account_window(ctx);
-        self.settings_window(ctx);
-        self.properties_window(ctx);
-        self.filters_window(ctx);
-        self.add_source_window(ctx);
-        self.soundboard_window(ctx);
-        self.remote_window(ctx);
-        self.diagnostics_window(ctx);
-        self.tutorial_window(ctx);
-        self.import_window(ctx);
-        self.devices_window(ctx);
-        self.summary_window(ctx);
-        self.update_popup_window(ctx);
-    }
-
-    fn welcome_window(&mut self, ctx: &egui::Context) {
-        if !self.welcome_open {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Selamat datang")
+        // scene switch Ctrl+1..9 (fixed, like reference)
+        let scene = ctx.input(|i| {
+            if !i.modifiers.ctrl {
+                return None;
+            }
+            [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ]
+            .iter()
+            .position(|k| i.key_pressed(*k))
+        });
+        if let Some(idx) = scene {
+            self.switch_scene(idx);
+        }
+        // bindable actions
+        let mut fired: Vec<String> = Vec::new();
+        for (action, binding) in self.profile.hotkeys.clone() {
+            let Some((ctrl, alt, shift, key_name)) = extras::parse_hotkey(&binding) else {
+                continue;
+            };
+            let pressed = ctx.input(|i| {
+                i.modifiers.ctrl == ctrl
+                    && i.modifiers.alt == alt
+                    && i.modifiers.shift == shift
+                    && i.events.iter().any(|ev| {
+                        matches!(ev,
+                        egui::Event::Key { key, pressed: true, .. }
+                        if format!("{key:?}").to_uppercase() == key_name)
+                    })
+            });
+            if pressed {
+                fired.push(action);
+            }
+        }
+        for action in fired {
+            self.run_hotkey_action(&action);
+        }
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn open_folder(path: &str) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+impl AdiLive {
+    fn dialogs(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
+        // ---------- detached Studio Preview (reference: separate
+        // Program/Preview window, F11 fullscreen) ----------
+        if self.detached_preview {
+            let scene_idx = if self.detached_program {
+                self.program_scene
+            } else {
+                self.profile.active_scene
+            }
+            .min(self.profile.scenes.len().saturating_sub(1));
+            let orient = self.profile.orientation;
+            let (cw, ch) = orient.canvas_size();
+            let tex = self.render_texture(ctx, scene_idx, 2, orient);
+            let title = if self.detached_program {
+                self.tr2("AdiLive - Studio Preview (Program)", "AdiLive - Pratinjau Studio (Program)")
+            } else {
+                self.tr2("AdiLive - Studio Preview", "AdiLive - Pratinjau Studio")
+            };
+            let hint = self.tr2(
+                "F11 fullscreen - close window to hide",
+                "F11 layar penuh - tutup jendela untuk menyembunyikan",
+            );
+            let scene_name = self.profile.scenes[scene_idx].name.clone();
+            let streaming = stats.streaming;
+            let mut close = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("detached-studio-preview"),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([960.0, 600.0]),
+                |ui, _class| {
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        close = true;
+                    }
+                    if ui.ctx().input(|i| i.key_pressed(egui::Key::F11)) {
+                        let fs = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                    }
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(5, 6, 10))
+                                .inner_margin(egui::Margin::same(4)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&scene_name)
+                                        .color(TEXT)
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{cw}x{ch}"))
+                                        .color(DIM)
+                                        .size(11.5),
+                                );
+                                if streaming {
+                                    ui.label(
+                                        egui::RichText::new("LIVE")
+                                            .color(RED)
+                                            .strong()
+                                            .size(12.0),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(hint).color(DIM).size(11.0),
+                                        );
+                                    },
+                                );
+                            });
+                            let avail = ui.available_size();
+                            let aspect = cw as f32 / ch as f32;
+                            let mut size = avail;
+                            if size.x / size.y.max(1.0) > aspect {
+                                size.x = size.y * aspect;
+                            } else {
+                                size.y = size.x / aspect;
+                            }
+                            let rect = egui::Rect::from_center_size(
+                                ui.available_rect_before_wrap().center(),
+                                size,
+                            );
+                            ui.painter().image(
+                                tex,
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        });
+                },
+            );
+            if close {
+                self.detached_preview = false;
+            }
+        }
+        if self.live_feed_popout {
+            let stats = stats.clone();
+            let orient = self.profile.orientation;
+            let fps = self.profile.fps;
+            let popout_opacity = self.profile.popout_opacity.clamp(0.3, 1.0);
+            let popout_top = self.profile.popout_always_on_top;
+            let popout_click = self.profile.popout_click_through;
+            let mut close = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("live-feed-popout"),
+                egui::ViewportBuilder::default()
+                    .with_title("AdiLive - Live Feed")
+                    .with_inner_size([340.0, 520.0])
+                    .with_window_level(if popout_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    })
+                    .with_transparent(popout_opacity < 1.0),
+                |ui, _class| {
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        close = true;
+                    }
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::MousePassthrough(popout_click));
+                    let alpha = (popout_opacity * 255.0) as u8;
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(11, 14, 20, alpha))
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show_inside(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Live Feed")
+                                .color(TEXT)
+                                .strong()
+                                .size(15.0),
+                        );
+                        ui.separator();
+                        let rows = [
+                            (
+                                "Status",
+                                if stats.streaming {
+                                    format!("LIVE {}", fmt_duration(stats.stream_secs))
+                                } else {
+                                    "Offline".into()
+                                },
+                            ),
+                            (
+                                "Recording",
+                                if stats.recording {
+                                    fmt_duration(stats.record_secs)
+                                } else {
+                                    "Off".into()
+                                },
+                            ),
+                            (
+                                "Stream bitrate",
+                                format!("{} kbps", stats.stream_bitrate_kbps),
+                            ),
+                            ("Encoded frames", stats.encoded_frames.to_string()),
+                            ("Dropped frames", stats.dropped_frames.to_string()),
+                            ("Canvas", format!("{} - {} FPS", orient.label(), fps)),
+                        ];
+                        for (k, v) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                                    },
+                                );
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Session events")
+                                .size(11.0)
+                                .color(DIM)
+                                .strong(),
+                        );
+                        if stats.events.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No events yet. Start recording or streaming.")
+                                    .size(11.5)
+                                    .color(DIM),
+                            );
+                        } else {
+                            for ev in stats.events.iter().rev().take(30) {
+                                ui.label(egui::RichText::new(ev).size(11.5).color(TEXT));
+                            }
+                        }
+                    });
+                },
+            );
+            if close {
+                self.live_feed_popout = false;
+            }
+        }
+        if self.show_soundboard {
+            self.soundboard_dialog(ctx);
+        }
+        // Host notices float top-right (reference style), auto-expire
+        // after 8s, dismissible; never block the canvas like a modal.
+        if let Some(notice) = self.notice.clone() {
+            let changed = self
+                .notice_seen
+                .as_ref()
+                .map(|(t, _)| t != &notice)
+                .unwrap_or(true);
+            if changed {
+                self.notice_seen = Some((notice.clone(), Instant::now()));
+            }
+            let age = self
+                .notice_seen
+                .as_ref()
+                .map(|(_, t)| t.elapsed())
+                .unwrap_or_default();
+            if age >= Duration::from_secs(8) {
+                self.notice = None;
+                self.notice_seen = None;
+            } else {
+                // Slide-in from the right + fade (250ms), fade out in
+                // the last 400ms. Repaint only while animating.
+                let age_s = age.as_secs_f32();
+                let fade_in = ease_out(age_s / 0.25);
+                let fade_out = ease_out((8.0 - age_s) / 0.4);
+                let alpha = fade_in.min(fade_out);
+                if age_s < 0.3 || age_s > 7.5 {
+                    ctx.request_repaint();
+                }
+                let slide = (1.0 - fade_in) * 24.0;
+                let mut dismiss = false;
+                egui::Area::new(egui::Id::new("host-notice"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0 + slide, 64.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.set_opacity(alpha);
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .stroke(egui::Stroke::new(1.0, BLUE))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&notice).color(TEXT).size(12.5),
+                                    );
+                                    if ui.small_button("x").clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                    });
+                if dismiss {
+                    self.notice = None;
+                    self.notice_seen = None;
+                }
+            }
+        }
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new(self.tr2("About AdiLive", "Tentang AdiLive"))
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.heading("AdiLive 1.0.11");
+                    ui.label(self.tr2("Lightweight native Rust live studio for Windows.", "Studio LIVE Rust native ringan untuk Windows."));
+                    ui.label(self.tr2("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.", "Scene, capture layar/jendela/kamera, mixer audio, rekaman MP4 dan streaming RTMP/RTMPS dengan Server URL dan stream key milikmu."));
+                    ui.add_space(6.0);
+                    ui.label(self.tr2("AdiLive is independent software. It is not affiliated with TikTok, ByteDance, or any streaming platform.", "AdiLive software independen. Tidak berafiliasi dengan TikTok, ByteDance, atau platform streaming mana pun."));
+                    ui.label(self.tr2("Open source under MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT).", "Open source MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT)."));
+                });
+            self.show_about = open;
+        }
+        if self.show_shortcuts {
+            let mut open = true;
+            egui::Window::new(self.tr2("Keyboard Shortcuts", "Pintasan Keyboard"))
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    for (k, v) in [
+                        ("Ctrl+1-9", "Switch scene"),
+                        ("Ctrl+R", "Start/stop recording"),
+                        ("Ctrl+Shift+L", "Start/stop streaming"),
+                        ("Ctrl+P", "Pause LIVE (local)"),
+                        ("Ctrl+D", "Duplicate selected source"),
+                        ("Delete", "Delete selected source"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(k).strong().color(TEXT));
+                            ui.label(egui::RichText::new(v).color(DIM));
+                        });
+                    }
+                });
+            self.show_shortcuts = open;
+        }
+        if self.show_import {
+            let mut open = true;
+            egui::Window::new(self.tr2("Import Profile", "Impor Profil"))
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(self.tr2("Profile / OBS / Streamlabs / .ttls file path:", "Path file profil / OBS / Streamlabs / .ttls:"));
+                    ui.text_edit_singleline(&mut self.import_path);
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Import", "Impor")).clicked() {
+                            match std::fs::read_to_string(self.import_path.trim())
+                                .map_err(|e| e.to_string())
+                                .and_then(|t| {
+                                    serde_json::from_str::<Profile>(&t).map_err(|e| e.to_string())
+                                })
+                                .or_else(|_| {
+                                    let mut next = self.profile.next_id;
+                                    extras::import_collection(self.import_path.trim(), &mut next)
+                                        .map(|(scenes, kind)| {
+                                            let mut p = self.profile.clone();
+                                            p.scenes = scenes;
+                                            p.active_scene = 0;
+                                            p.next_id = next;
+                                            self.notice =
+                                                Some(format!("Imported {kind} collection."));
+                                            p
+                                        })
+                                }) {
+                                Ok(mut p) => {
+                                    if p.scenes.is_empty() {
+                                        self.notice = Some("Profile has no scenes.".into());
+                                    } else {
+                                        if p.record_dir.is_empty() {
+                                            p.record_dir = default_record_dir();
+                                        }
+                                        p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+                                        self.program_scene = p.active_scene;
+                                        self.profile = p;
+                                        self.selected_source = None;
+                                        self.sync_providers();
+                                        self.restart_audio();
+                                        self.notice = Some("Profile imported.".into());
+                                        self.show_import = false;
+                                    }
+                                }
+                                Err(e) => self.notice = Some(format!("Import failed: {e}")),
+                            }
+                        }
+                        if ui.button(self.tr2("Cancel", "Batal")).clicked() {
+                            self.show_import = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_import = false;
+            }
+        }
+        if let Some(mut name) = self.rename_scene.clone() {
+            let mut open = true;
+            egui::Window::new(self.tr2("Rename Scene", "Ganti Nama Scene"))
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut name);
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Rename", "Ganti Nama")).clicked() {
+                            if !name.trim().is_empty() {
+                                self.active_scene_mut().name = name.trim().to_string();
+                            }
+                            self.rename_scene = None;
+                        }
+                        if ui.button(self.tr2("Cancel", "Batal")).clicked() {
+                            self.rename_scene = None;
+                        }
+                    });
+                });
+            if self.rename_scene.is_some() {
+                self.rename_scene = Some(name);
+            }
+            if !open {
+                self.rename_scene = None;
+            }
+        }
+        if self.show_add_source {
+            self.add_source_dialog(ctx);
+        }
+        if self.show_properties {
+            self.properties_dialog(ctx);
+        }
+        if self.show_filters {
+            self.filters_dialog(ctx);
+        }
+        if self.show_settings {
+            self.settings_dialog(ctx, stats);
+        }
+        if self.show_signin {
+            self.signin_dialog(ctx);
+        }
+        if self.show_manage_broadcast {
+            self.manage_broadcast_dialog(ctx);
+        }
+        if self.show_boost {
+            self.boost_dialog(ctx);
+        }
+        if self.show_account {
+            self.account_dialog(ctx);
+        }
+        if self.show_welcome {
+            self.welcome_dialog(ctx);
+        }
+        if self.show_tutorial {
+            self.tutorial_dialog(ctx);
+        }
+        if self.show_goody_bag {
+            self.goody_bag_dialog(ctx);
+        }
+        if self.show_live_summary {
+            self.live_summary_dialog(ctx);
+        }
+        if self.show_extras {
+            self.extras_window(ctx);
+        }
+        if self.show_selftest {
+            self.selftest_window(ctx);
+        }
+        if self.show_extension_hub {
+            self.extension_hub_dialog(ctx);
+        }
+        if self.show_camera_devices {
+            self.camera_devices_dialog(ctx);
+        }
+        if self.phone_popup.is_some() {
+            self.phone_popup_dialog(ctx);
+        }
+        if self.show_live_feed_settings {
+            self.live_feed_settings_dialog(ctx);
+        }
+    }
+
+    fn run_selftest(&mut self) {
+        let (connected, events) = {
+            let st = self.live.state.lock().unwrap();
+            (st.connected, st.events.len())
+        };
+        let stats = self.engine.stats.lock().unwrap().clone();
+        let facts = diagnostics::AppFacts {
+            signed_in: self.session.is_some(),
+            live_connected: connected,
+            live_events: events,
+            streaming: stats.streaming,
+            recording: stats.recording,
+        };
+        self.selftest_checks = diagnostics::run_hardware(facts, &self.profile.record_dir.clone());
+        let manual = self
+            .selftest_checks
+            .iter()
+            .filter(|c| c.status == diagnostics::Status::Manual)
+            .count();
+        if self.selftest_manual.len() != manual {
+            self.selftest_manual = vec![false; manual];
+        }
+        self.selftest_status = "Self-test finished. Tick MANUAL items after testing them on this laptop/account, then Export Report and send the file.".into();
+    }
+
+    fn selftest_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_selftest;
+        egui::Window::new(self.tr2("Self-Test / Diagnostics", "Tes Mandiri / Diagnostik"))
             .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(
-                egui::Frame::default()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(egui::Margin::same(18))
-                    .corner_radius(egui::CornerRadius::same(12)),
-            )
+            .default_size([720.0, 560.0])
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("  Selamat datang  ")
-                        .size(11.5)
-                        .color(TEXT)
-                        .background_color(SELECTED),
-                );
-                ui.label(
-                    RichText::new(format!("Selamat datang di AdiLive v{}", model::VERSION))
-                        .size(22.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new(
-                        "Studio LIVE desktop ringan: Dual Canvas 16:9 + 9:16, scenes/sources, \
-                         audio mixer, Live Feed, Goody Bag, Pause LIVE, dan rekaman lokal via ffmpeg.",
-                    )
-                    .color(MUTED),
-                );
-                ui.add_space(8.0);
-                row(ui, "Bahasa / Language", |ui| {
-                    for lang in ["Bahasa Indonesia"] {
-                        let sel = self.state.settings.language == lang;
-                        if ui
-                            .add(
-                                egui::Button::new(lang)
-                                    .fill(if sel { PRIMARY } else { PANEL })
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                            )
-                            .clicked()
-                        {
-                            self.state.settings.language = lang.to_string();
-                            self.mark_dirty();
+                ui.label(self.tr2("Hardware checks run locally. Account/LIVE items only your laptop/account can prove: test them, tick MANUAL items, export the report and send it. The report never contains your session or stream key.", "Cek hardware jalan lokal. Item akun/LIVE hanya laptop/akunmu yang bisa membuktikan: tes, centang item MANUAL, ekspor laporan lalu kirim. Laporan tidak pernah berisi session atau stream key."));
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr2("Run Self-Test", "Jalankan Tes Mandiri")).clicked() {
+                        self.run_selftest();
+                    }
+                    if ui.button(self.tr2("Export Report (.txt)", "Ekspor Laporan (.txt)")).clicked() {
+                        if self.selftest_checks.is_empty() {
+                            self.run_selftest();
+                        }
+                        let text = diagnostics::report_text(
+                            &self.selftest_checks,
+                            &self.selftest_manual,
+                        ) + &self.diag_ring.report_section();
+                        let dir = PathBuf::from(&self.profile.record_dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let path = dir.join("AdiLive-SelfTest.txt");
+                        match std::fs::write(&path, text) {
+                            Ok(()) => {
+                                self.selftest_status =
+                                    format!("Report saved: {}", path.display());
+                            }
+                            Err(e) => {
+                                self.selftest_status = format!("Export failed: {e}");
+                            }
                         }
                     }
                 });
-                row(ui, "Skala UI", |ui| {
-                    let mut scale_pct = (self.state.settings.ui_scale * 100.0).round() as i32;
-                    egui::ComboBox::from_id_salt("welcome-scale")
-                        .selected_text(format!("{scale_pct}%"))
-                        .show_ui(ui, |ui| {
-                            for p in [100, 125, 150] {
-                                if ui.selectable_value(&mut scale_pct, p, format!("{p}%")).clicked() {
-                                    self.state.settings.ui_scale = p as f32 / 100.0;
-                                    ctx.set_zoom_factor(self.state.settings.ui_scale);
-                                    self.mark_dirty();
+                if !self.selftest_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.selftest_status).color(DIM).size(11.5));
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "LIVE Diagnostics samples ({} recent / {} minute snapshots; CPU/GPU - = not read, never fake 0%)",
+                        self.diag_ring.recent.len(),
+                        self.diag_ring.minute.len()
+                    ))
+                    .strong()
+                    .color(TEXT)
+                    .size(12.0),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("diag_samples")
+                    .max_height(120.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.diag_ring.recent.is_empty() {
+                            ui.label(self.tr2("Samples appear once per second while AdiLive runs.", "Sampel muncul tiap detik selama AdiLive jalan."));
+                        }
+                        for sample in &self.diag_ring.recent {
+                            ui.label(
+                                egui::RichText::new(sample.row())
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(DIM),
+                            );
+                        }
+                    });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut manual_idx = 0usize;
+                    let mut group = "";
+                    for c in self.selftest_checks.clone() {
+                        if c.group != group {
+                            group = c.group;
+                            ui.label(egui::RichText::new(group).strong().color(TEXT));
+                        }
+                        ui.horizontal(|ui| {
+                            let color = match c.status {
+                                diagnostics::Status::Pass => GREEN,
+                                diagnostics::Status::Fail => RED,
+                                diagnostics::Status::Warn => AMBER,
+                                diagnostics::Status::Manual => DIM,
+                            };
+                            ui.label(
+                                egui::RichText::new(c.status.label())
+                                    .color(color)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            if c.status == diagnostics::Status::Manual {
+                                if let Some(done) = self.selftest_manual.get_mut(manual_idx) {
+                                    ui.checkbox(done, "");
                                 }
+                                manual_idx += 1;
                             }
+                            ui.label(format!("{} - {}", c.name, c.detail));
                         });
-                    if small_btn(ui, "Kembalikan ke 100%") {
-                        self.state.settings.ui_scale = 1.0;
-                        ctx.set_zoom_factor(1.0);
-                        self.mark_dirty();
                     }
                 });
-                ui.label(
-                    RichText::new(
-                        "Perbesar teks dan kontrol aplikasi. Ctrl+0 mengembalikan skala ke 100%.",
-                    )
-                    .size(11.5)
-                    .color(MUTED),
+            });
+        self.show_selftest = open;
+    }
+
+    fn save_replay(&mut self) {
+        let dir = PathBuf::from(&self.profile.record_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("AdiLive-replay-{secs}.mp4"));
+        let want = if self.profile.replay_secs == 0 {
+            30
+        } else {
+            self.profile.replay_secs
+        };
+        self.engine.send(EngineCmd::SaveReplay { secs: want, path });
+        self.notice = Some("Saving replay clip...".into());
+    }
+
+    fn tick_extras(&mut self) {
+        // live snapshot for chatbox/counter sources + pin/viewer/TTS
+        let (events, viewers, likes) = {
+            let st = self.live.state.lock().unwrap();
+            (st.events.clone(), st.viewers, st.likes)
+        };
+        // Cursor on monotonic seq: ring caps at 300 so length-based
+        // cursor froze TTS/observe forever once full.
+        for ev in events.iter().filter(|e| e.seq > self.last_event_seq) {
+            self.live_extras.observe(&ev.kind, &ev.user);
+            // Per-event alert sound (built-in pad, into the mix)
+            let pad = match ev.kind.as_str() {
+                "gift" => &self.profile.alert_sound_gift,
+                "follow" => &self.profile.alert_sound_follow,
+                _ => "",
+            };
+            if !pad.is_empty() {
+                let _ = audio::play_soundboard(
+                    &self.audio_state,
+                    &format!("builtin:{pad}"),
+                    0.8,
                 );
-                ui.add_space(6.0);
-                egui::Frame::default()
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(egui::Margin::same(10))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Status koneksi TikTok")
-                                .strong()
-                                .color(TEXT),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "TikTok MediaSDK belum terhubung dan tidak dibundel AdiLive, \
-                                 jadi belum ada login/stream asli ke TikTok. Semua fitur lokal \
-                                 (canvas, mixer, rekaman, feed simulasi) bisa dipakai sekarang.",
-                            )
-                            .size(12.0)
-                            .color(MUTED),
-                        );
-                    });
-                ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(
-                            Vec2::new(130.0, 34.0),
-                            egui::Button::new(
-                                RichText::new(self.tr("Mulai", "Get Started"))
-                                    .strong()
-                                    .color(TEXT),
-                            )
-                            .fill(PRIMARY),
-                        )
-                        .clicked()
+            }
+            if self.profile.tts_enabled
+                && matches!(ev.kind.as_str(), "gift" | "follow" | "chat")
+                && !extras::tts_user_blocked(&self.profile.tts_blocked_users, &ev.user)
+            {
+                if self.tts.is_none() {
+                    self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                }
+                if let Some(tts) = &self.tts {
+                    tts.speak(&format!("{} {}", ev.user, ev.text));
+                }
+            }
+        }
+        if let Some(last) = events.last() {
+            self.last_event_seq = self.last_event_seq.max(last.seq);
+        }
+        let gifts = events.iter().filter(|e| e.kind == "gift").count() as u64;
+        extras::set_live_snapshot(extras::LiveSnapshot {
+            chat: events
+                .iter()
+                .filter(|e| e.kind == "chat" || e.kind == "gift" || e.kind == "follow")
+                .map(|e| (e.user.clone(), e.text.clone()))
+                .collect(),
+            viewers,
+            likes,
+            gifts,
+            pinned: self.live_extras.pinned.clone(),
+            counter_value: self.counter_value,
+            counter_label: "WINSTRIKE".into(),
+            timer_started: self.timer_started,
+            timer_label: "Timer".into(),
+        });
+        // auto-scene switcher (1s poll, Windows foreground window)
+        if self.profile.auto_scene_enabled
+            && self.last_auto_check.elapsed() > Duration::from_secs(1)
+        {
+            self.last_auto_check = Instant::now();
+            let title = extras::foreground_window_title();
+            if !title.is_empty() {
+                if let Some(scene_name) =
+                    extras::auto_scene_match(&self.profile.auto_scene_rules, &title)
+                {
+                    if let Some(idx) = self
+                        .profile
+                        .scenes
+                        .iter()
+                        .position(|s| s.name == scene_name)
                     {
-                        self.state.welcomed = true;
-                        self.welcome_open = false;
-                        self.mark_dirty();
-                        self.save_now();
+                        if idx != self.profile.active_scene {
+                            self.switch_scene(idx);
+                        }
+                    }
+                }
+            }
+        }
+        // web remote service lifecycle + actions
+        if self.profile.web_remote_enabled && self.web_remote.is_none() {
+            match webremote::WebRemote::start(self.profile.web_remote_port) {
+                Ok(r) => {
+                    self.extras_status = format!("Web Remote: {}", r.url());
+                    self.web_remote = Some(r);
+                }
+                Err(e) => {
+                    self.extras_status = e;
+                    self.profile.web_remote_enabled = false;
+                }
+            }
+        }
+        if !self.profile.web_remote_enabled && self.web_remote.is_some() {
+            if let Some(r) = self.web_remote.take() {
+                r.stop();
+            }
+        }
+        if let Some(remote) = &self.web_remote {
+            {
+                let stats = self.engine.stats.lock().unwrap();
+                let mut st = remote.state.lock().unwrap();
+                st.scenes = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+                st.active_scene = self.profile.active_scene;
+                st.streaming = stats.streaming;
+                st.recording = stats.recording;
+                st.mic_muted = self.profile.mic_muted;
+                st.desktop_muted = self.profile.desktop_muted;
+                st.viewers = viewers;
+            }
+            for action in remote.drain_actions() {
+                match action {
+                    webremote::RemoteAction::SwitchScene(i) => self.switch_scene(i),
+                    webremote::RemoteAction::ToggleMicMute => {
+                        self.profile.mic_muted = !self.profile.mic_muted
+                    }
+                    webremote::RemoteAction::ToggleDesktopMute => {
+                        self.profile.desktop_muted = !self.profile.desktop_muted
+                    }
+                    webremote::RemoteAction::ToggleRecord => self.toggle_record(),
+                    webremote::RemoteAction::ToggleStream => self.toggle_stream(),
+                    webremote::RemoteAction::SaveReplay => self.save_replay(),
+                    webremote::RemoteAction::Transition => self.transition(),
+                    webremote::RemoteAction::TogglePauseLive => self.pause_live = !self.pause_live,
+                    webremote::RemoteAction::ToggleStudioMode => {
+                        self.studio_mode = !self.studio_mode
+                    }
+                    webremote::RemoteAction::SoundboardStopAll => {
+                        audio::stop_soundboard(&self.audio_state)
+                    }
+                    webremote::RemoteAction::CounterIncrement => self.counter_value += 1,
+                    webremote::RemoteAction::SoundPad(i) => {
+                        if let Some(pad) = self.profile.soundboard.get(i).cloned() {
+                            let _ =
+                                audio::play_soundboard(&self.audio_state, &pad.path, pad.volume);
+                        }
+                    }
+                }
+            }
+        }
+        // ReaStream receiver lifecycle (restart when identifier changes)
+        if let Some(rx) = &self.reastream_rx {
+            if rx.identifier
+                != extras::normalize_reastream_identifier(&self.profile.reastream_identifier)
+            {
+                if let Some(old) = self.reastream_rx.take() {
+                    old.stop();
+                }
+            }
+        }
+        if self.profile.reastream_enabled && self.reastream_rx.is_none() {
+            match extras::ReaStreamReceiver::start(
+                extras::REASTREAM_PORT,
+                self.profile.reastream_identifier.clone(),
+                self.audio_state.clone(),
+            ) {
+                Ok(rx) => self.reastream_rx = Some(rx),
+                Err(e) => {
+                    self.extras_status = e;
+                    self.profile.reastream_enabled = false;
+                }
+            }
+        }
+        if !self.profile.reastream_enabled && self.reastream_rx.is_some() {
+            if let Some(rx) = self.reastream_rx.take() {
+                rx.stop();
+            }
+        }
+    }
+
+    fn extras_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Extras: Remote / Plugins / Cast / Guest", "Ekstra: Remote / Plugin / Cast / Tamu"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Web Remote / Local API").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.web_remote_enabled, "Enable Web Remote (phone browser, token QR)");
+                    if let Some(remote) = &self.web_remote {
+                        ui.label(egui::RichText::new(remote.url()).size(11.5).color(GREEN));
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Counter & Timer").strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.button("-1").clicked() { self.counter_value -= 1; }
+                        ui.label(format!("WINSTRIKE {}", self.counter_value));
+                        if ui.button("+1").clicked() { self.counter_value += 1; }
+                        if ui.button(self.tr2("Reset", "Atur Ulang")).clicked() { self.counter_value = 0; }
+                        if ui.button(if self.timer_started.is_some() { "Stop Timer" } else { "Start Timer" }).clicked() {
+                            self.timer_started = if self.timer_started.is_some() { None } else { Some(Instant::now()) };
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Pin Comment + Viewers").strong().color(TEXT));
+                    if let Some((u, t)) = self.live_extras.pinned.clone() {
+                        ui.label(format!("Pinned: {u}: {t}"));
+                        if ui.button(self.tr2("Unpin", "Lepas pin")).clicked() { self.live_extras.unpin(); }
+                    }
+                    ui.label(egui::RichText::new(format!(
+                        "Recent viewers ({}): {}",
+                        self.live_extras.viewers_seen.len(),
+                        self.live_extras.viewers_seen.join(", ")
+                    )).size(11.5).color(DIM));
+                    let last_chat = {
+                        let st = self.live.state.lock().unwrap();
+                        st.events.iter().rev().find(|e| e.kind == "chat").map(|e| (e.user.clone(), e.text.clone()))
+                    };
+                    if let Some((u, t)) = last_chat {
+                        if ui.button(format!("Pin latest chat ({u})")).clicked() {
+                            self.live_extras.pin(&u, &t);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("LIVE Goal (official goal bar)").strong().color(TEXT));
+                    ui.label(egui::RichText::new("Creates/pins/cancels the official LIVE Goal for your own LIVE via unofficial endpoints (own account, session stays on this PC). The platform may refuse (signing/eligibility/region); refusals are shown, never faked. Unofficial-client risk applies.").size(11.0).color(AMBER));
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Description", "Deskripsi"));
+                        ui.add(egui::TextEdit::singleline(&mut self.goal_description).desired_width(220.0).hint_text("e.g. 50 Roses = wheel spin"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Gift id", "ID gift"));
+                        ui.add(egui::TextEdit::singleline(&mut self.goal_gift_id).desired_width(90.0).hint_text("e.g. 5655"));
+                        ui.label("Target");
+                        ui.add(egui::DragValue::new(&mut self.goal_target).range(1..=999999));
+                    });
+                    ui.label(egui::RichText::new("Gift id: use the id from a real gift event / gift catalog for your room. One subgoal here; platform allows up to 3.").size(11.0).color(DIM));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Create / Activate Goal", "Buat / Aktifkan Goal")).clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let gift_id: u64 = self.goal_gift_id.trim().parse().unwrap_or(0);
+                                    let subs = vec![platform::LiveGoalSubgoal {
+                                        gift_id,
+                                        kind: 1,
+                                        target: self.goal_target as u64,
+                                    }];
+                                    let existing = self.goal_state.as_ref().map(|g| g.goal_id.clone());
+                                    match platform::commit_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &self.goal_description.clone(),
+                                        &subs,
+                                        platform::LIVE_GOAL_STATUS_ACTIVE,
+                                        existing.as_deref().filter(|g| !g.is_empty()),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = state.summary();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => {
+                                    self.show_signin = true;
+                                    self.goal_status = "Sign in with your own account first.".into();
+                                }
+                            }
+                        }
+                        if ui.button(self.tr2("Refresh Goal", "Segarkan Goal")).clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    match platform::fetch_live_goal(sess, &room_id) {
+                                        Ok(state) => {
+                                            self.goal_status = state.summary();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                        if ui.button("Pin Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let (goal_id, sub_id) = match &self.goal_state {
+                                        Some(g) => (
+                                            g.goal_id.clone(),
+                                            g.subgoals.first().map(|s| s.0.clone()),
+                                        ),
+                                        None => (String::new(), None),
+                                    };
+                                    match platform::pin_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &goal_id,
+                                        sub_id.as_deref(),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = format!("Pinned. {}", state.summary());
+                                            if !state.goal_id.is_empty() {
+                                                self.goal_state = Some(state);
+                                            }
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                        if ui.button("Cancel Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let existing = self.goal_state.as_ref().map(|g| g.goal_id.clone());
+                                    match platform::commit_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &self.goal_description.clone(),
+                                        &[],
+                                        platform::LIVE_GOAL_STATUS_CANCEL,
+                                        existing.as_deref().filter(|g| !g.is_empty()),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = "LIVE Goal cancelled.".into();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                    });
+                    if let Some(state) = &self.goal_state {
+                        ui.label(egui::RichText::new(state.summary()).size(11.5).color(TEXT));
+                    }
+                    if !self.goal_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.goal_status).size(11.5).color(AMBER));
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Official LIVE Studio Panels (local handoff)").strong().color(TEXT));
+                    ui.label(egui::RichText::new("Opens the panel in your own running TikTok LIVE Studio via its localhost Stream Deck channel. Eligibility, payment and guest choice stay in the official app; nothing is sent to a third party. LIVE Studio must be running and signed in.").size(11.0).color(DIM));
+                    ui.horizontal_wrapped(|ui| {
+                        for panel in extras::StudioPanel::all() {
+                            if ui.button(panel.label()).clicked() {
+                                self.studio_panel_status = match extras::open_studio_panel(panel) {
+                                    Ok(msg) => msg,
+                                    Err(e) => e,
+                                };
+                            }
+                        }
+                    });
+                    if !self.studio_panel_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.studio_panel_status).size(11.5).color(AMBER));
+                    }
+                    ui.label(egui::RichText::new(platform::SIGNING_POSTURE).size(11.0).color(DIM));
+                    ui.separator();
+                    ui.label(egui::RichText::new(self.tr2("Plugins (local, sandboxed)", "Plugin (lokal, sandboxed)")).strong().color(TEXT));
+                    let plugins_dir = profile_path().parent().map(|p| p.join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"));
+                    ui.label(egui::RichText::new(format!("Folder: {}", plugins_dir.display())).size(11.0).color(DIM));
+                    if ui.button(self.tr2("Install Example Clock Plugin", "Pasang Contoh Plugin Jam")).clicked() {
+                        match extras::install_example_plugin(&plugins_dir) {
+                            Ok(_) => self.extras_status = "Example plugin installed.".into(),
+                            Err(e) => self.extras_status = e,
+                        }
+                    }
+                    match extras::scan_plugins(&plugins_dir) {
+                        Ok(plugins) => {
+                            for plugin in plugins {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{} v{} ({})", plugin.manifest.name, plugin.manifest.version, plugin.manifest.kind));
+                                    if ui.button(self.tr2("Add as Source", "Tambah sebagai Sumber")).clicked() {
+                                        let mut src = self.profile.new_source(SourceKind::PluginOverlay);
+                                        src.name = plugin.manifest.name.clone();
+                                        src.media_path = plugin.entry_path.display().to_string();
+                                        self.active_scene_mut().sources.push(src);
+                                        self.sync_providers();
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => { ui.label(egui::RichText::new(e).color(AMBER).size(11.5)); }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Mobile Cast (scrcpy / AirPlay)").strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Phone IP:port (Wi-Fi)", "IP:port HP (Wi-Fi)"));
+                        ui.text_edit_singleline(&mut self.cast_addr);
+                    });
+                    ui.horizontal(|ui| {
+                        for kind in [extras::CastKind::AndroidUsb, extras::CastKind::AndroidWifi, extras::CastKind::AndroidUsbWebcam, extras::CastKind::IphoneAirPlay, extras::CastKind::IphoneUsb] {
+                            if ui.button(kind.label()).clicked() {
+                                self.phone_popup = Some(kind);
+                                self.bonjour_cache = None;
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new("scrcpy is Apache-2.0 (install separately or place next to AdiLive). AirPlay receivers are GPL and are only launched if you installed one yourself.").size(11.0).color(DIM));
+                    ui.separator();
+                    ui.label(egui::RichText::new("Multi-Guest").strong().color(TEXT));
+                    ui.label(egui::RichText::new(extras::guest_invite_text(&extras::local_ip())).size(11.5).color(DIM));
+                    if ui.button("Add Guest Feed Source").clicked() {
+                        let mut src = self.profile.new_source(SourceKind::Guest);
+                        src.name = "Guest".into();
+                        src.device_id = extras::GUEST_RTMP_PORT.to_string();
+                        self.active_scene_mut().sources.push(src);
+                        self.sync_providers();
+                    }
+                    ui.label(egui::RichText::new("Platform co-host invite has no verified lawful endpoint; guest feed above is real RTMP. Invite errors are shown honestly, never faked.").size(11.0).color(DIM));
+                    ui.separator();
+                    ui.label(egui::RichText::new("Auto-Scene Switcher").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.auto_scene_enabled, "Switch scene by foreground window title");
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Window contains", "Jendela mengandung"));
+                        ui.text_edit_singleline(&mut self.auto_rule_window);
+                        ui.label("Scene");
+                        ui.text_edit_singleline(&mut self.auto_rule_scene);
+                        if ui.button("Add Rule").clicked() {
+                            self.profile.auto_scene_rules.push(extras::AutoSceneRule {
+                                window_contains: self.auto_rule_window.clone(),
+                                scene_name: self.auto_rule_scene.clone(),
+                            });
+                        }
+                    });
+                    for rule in self.profile.auto_scene_rules.clone() {
+                        ui.label(egui::RichText::new(format!("\"{}\" -> {}", rule.window_contains, rule.scene_name)).size(11.5).color(DIM));
+                    }
+                    if !self.extras_status.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(&self.extras_status).size(11.5).color(AMBER));
                     }
                 });
             });
         if !open {
-            self.state.welcomed = true;
-            self.welcome_open = false;
-            self.mark_dirty();
+            self.show_extras = false;
         }
     }
 
-    fn broadcast_window(&mut self, ctx: &egui::Context) {
-        if !self.broadcast_open {
-            return;
+
+    fn scrcpy_bundled_present(&self) -> bool {
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                for cand in [
+                    dir.join("scrcpy").join("scrcpy.exe"),
+                    dir.join("scrcpy.exe"),
+                    dir.join("scrcpy").join("scrcpy"),
+                    dir.join("scrcpy"),
+                ] {
+                    if cand.exists() {
+                        return true;
+                    }
+                }
+            }
         }
-        let mut open = self.broadcast_open;
-        egui::Window::new(self.tr("Atur siaran", "Manage Broadcast"))
+        false
+    }
+
+    fn extension_hub_dialog(&mut self, ctx: &egui::Context) {
+        if self.hub_facts.is_none() {
+            let plugins_dir = profile_path()
+                .parent()
+                .map(|p| p.join("plugins"))
+                .unwrap_or_else(|| PathBuf::from("plugins"));
+            self.hub_facts = Some(extras::ExtensionFacts {
+                scrcpy: self.scrcpy_bundled_present() || extras::scrcpy_available().is_some(),
+                cameras: capture::list_cameras().len(),
+                face_model: true, // YuNet model is embedded in the exe
+                browser_engine: browser::browser_engine_available(),
+                plugins: extras::scan_plugins(&plugins_dir)
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+                airplay_receiver: extras::airplay_receiver_available().is_some(),
+                bonjour: extras::bonjour_status().0,
+                virtual_camera: self.profile.virtual_camera,
+            });
+        }
+        let facts = self.hub_facts.unwrap();
+        let mut open = true;
+        let mut action: Option<&str> = None;
+        egui::Window::new(self.tr("extension_hub"))
             .open(&mut open)
             .collapsible(false)
             .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new(
-                        "TikTok MediaSDK belum terhubung — tombol di bawah memulai LIVE lokal \
-                         (preview + feed lokal), bukan stream ke TikTok.",
+                    egui::RichText::new(
+                        "Components are bundled with AdiLive or detected on this PC. \
+                         Nothing is downloaded silently and no restart is needed.",
                     )
-                    .color(AMBER)
-                    .size(12.0),
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.separator();
+                for comp in extras::extension_components(facts) {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            4.0,
+                            if comp.ready { GREEN } else { AMBER },
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(comp.name).strong().color(TEXT).size(12.5),
+                            );
+                            ui.label(egui::RichText::new(&comp.status).size(11.0).color(DIM));
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let label = match comp.name {
+                                    n if n.starts_with("Mobile Casting") => Some(("Open", "camera")),
+                                    n if n.starts_with("Direct USB") => Some(("Open", "webcam")),
+                                    n if n.starts_with("iPhone AirPlay") => Some(("Open", "airplay")),
+                                    n if n.starts_with("Camera") => Some(("Open", "camera")),
+                                    n if n.starts_with("Viewer Wishes") => Some(("Settings", "livefeed")),
+                                    n if n.starts_with("Plugins") => Some(("Manage", "extras")),
+                                    _ => None,
+                                };
+                                if let Some((label, act)) = label {
+                                    if ui.button(label).clicked() {
+                                        action = Some(act);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    ui.separator();
+                }
+                if ui.button(self.tr2("Refresh status", "Segarkan status")).clicked() {
+                    action = Some("refresh");
+                }
+            });
+        match action {
+            Some("refresh") => self.hub_facts = None,
+            Some("camera") => self.show_camera_devices = true,
+            Some("webcam") => self.phone_popup = Some(extras::CastKind::AndroidUsbWebcam),
+            Some("airplay") => self.phone_popup = Some(extras::CastKind::IphoneAirPlay),
+            Some("livefeed") => self.show_live_feed_settings = true,
+            Some("extras") => self.show_extras = true,
+            _ => {}
+        }
+        if !open {
+            self.show_extension_hub = false;
+            self.hub_facts = None;
+        }
+    }
+
+    fn camera_devices_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut add_camera: Option<(String, String)> = None;
+        let mut popup: Option<extras::CastKind> = None;
+        let mut refresh = false;
+        egui::Window::new(self.tr("camera_devices"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(self.tr2("Cameras / capture cards", "Kamera / capture card")).strong().color(TEXT),
+                );
+                let cameras = capture::list_cameras();
+                if cameras.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No camera detected. Plug in a webcam/capture card, then Refresh.",
+                        )
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                }
+                for cam in &cameras {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&cam.name).size(12.0).color(TEXT));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button(self.tr2("Add as Source", "Tambah sebagai Sumber")).clicked() {
+                                    add_camera = Some((cam.id.clone(), cam.name.clone()));
+                                }
+                            },
+                        );
+                    });
+                }
+                if ui.button(self.tr("refresh_devices")).clicked() {
+                    refresh = true;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(self.tr2("Phone cast", "Cast HP")).strong().color(TEXT));
+                for kind in [
+                    extras::CastKind::AndroidUsb,
+                    extras::CastKind::AndroidWifi,
+                    extras::CastKind::AndroidUsbWebcam,
+                    extras::CastKind::IphoneUsb,
+                    extras::CastKind::IphoneAirPlay,
+                ] {
+                    if ui.button(kind.label()).clicked() {
+                        popup = Some(kind);
+                    }
+                }
+                if !self.cast_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.cast_status).size(11.5).color(AMBER));
+                }
+            });
+        if refresh {
+            self.refresh_devices();
+        }
+        if let Some((id, name)) = add_camera {
+            let mut src = self.profile.new_source(SourceKind::Camera);
+            src.name = name;
+            src.device_id = id;
+            self.active_scene_mut().sources.push(src);
+            self.sync_providers();
+            self.notice = Some("Camera source added.".into());
+        }
+        if let Some(kind) = popup {
+            self.phone_popup = Some(kind);
+            self.bonjour_cache = None;
+        }
+        if !open {
+            self.show_camera_devices = false;
+        }
+    }
+
+    fn phone_popup_dialog(&mut self, ctx: &egui::Context) {
+        let kind = match self.phone_popup {
+            Some(k) => k,
+            None => return,
+        };
+        if kind == extras::CastKind::IphoneAirPlay && self.bonjour_cache.is_none() {
+            self.bonjour_cache = Some(extras::bonjour_status());
+        }
+        let mut open = true;
+        let mut launch = false;
+        let mut disconnect = false;
+        let mut add_mobile_cast = false;
+        let mut recheck_bonjour = false;
+        let mut iphone_connect = false;
+        let mut iphone_disconnect = false;
+        egui::Window::new(kind.label())
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                match kind {
+                    extras::CastKind::AndroidUsb => {
+                        ui.label(self.tr2("1. Enable USB debugging on the Android phone.", "1. Aktifkan USB debugging di HP Android."));
+                        ui.label(self.tr2("2. Connect the USB data cable and approve the prompt on the phone.", "2. Sambungkan kabel data USB dan setujui prompt di HP."));
+                        ui.label(self.tr2("3. Start, then add the scrcpy window as Window/Game Capture.", "3. Mulai, lalu tambahkan jendela scrcpy sebagai Window/Game Capture."));
+                    }
+                    extras::CastKind::AndroidWifi => {
+                        ui.label(self.tr2("Phone and PC must be on the same Wi-Fi. First connect once by USB and run adb tcpip, or use the phone's wireless debugging address.", "HP dan PC harus satu Wi-Fi. Sambungkan sekali via USB dan jalankan adb tcpip, atau pakai alamat wireless debugging HP."));
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Phone IP:port", "IP:port HP"));
+                            ui.text_edit_singleline(&mut self.cast_addr);
+                        });
+                    }
+                    extras::CastKind::AndroidUsbWebcam => {
+                        ui.label(self.tr2("Android 14+: the phone camera becomes a webcam over USB (scrcpy camera source). Enable USB debugging and approve on the phone.", "Android 14+: kamera HP jadi webcam via USB (scrcpy camera source). Aktifkan USB debugging dan setujui di HP."));
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Lens", "Lensa"));
+                            if ui.selectable_label(self.cast_camera_back, "Back").clicked() {
+                                self.cast_camera_back = true;
+                            }
+                            if ui.selectable_label(!self.cast_camera_back, "Front").clicked() {
+                                self.cast_camera_back = false;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Rotation", "Rotasi"));
+                            for rot in [0u32, 90, 180, 270] {
+                                if ui
+                                    .selectable_label(
+                                        self.cast_rotation == rot,
+                                        format!("{rot}"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cast_rotation = rot;
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.cast_mic, "Phone microphone");
+                    }
+                    extras::CastKind::IphoneUsb => {
+                        ui.label(self.tr2(
+                            "1. iOS 17.4+, Developer Mode on (Settings > Privacy & Security), Apple Devices/iTunes installed by you.",
+                            "1. iOS 17.4+, Developer Mode nyala (Pengaturan > Privasi & Keamanan), Apple Devices/iTunes kamu pasang sendiri.",
+                        ));
+                        ui.label(self.tr2(
+                            "2. Connect USB, unlock iPhone, tap Trust This Computer.",
+                            "2. Sambungkan USB, buka kunci iPhone, ketuk Trust This Computer.",
+                        ));
+                        ui.label(self.tr2(
+                            "3. Connect adds the iPhone USB source; status shows below and in source Properties.",
+                            "3. Connect menambahkan sumber iPhone USB; status tampil di bawah dan di Properties sumber.",
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr2("Connect", "Sambungkan")).clicked() {
+                                iphone_connect = true;
+                            }
+                            if ui.button(self.tr2("Disconnect", "Putuskan")).clicked() {
+                                iphone_disconnect = true;
+                            }
+                            if ui.button(self.tr2("Check Service", "Cek Service")).clicked() {
+                                let (_ok, msg) = extras::iphone_usb_preflight();
+                                self.iphone_usb_status = msg;
+                            }
+                        });
+                        // Live status from the iPhone USB provider, if present.
+                        let iphone_src = self
+                            .profile
+                            .scenes
+                            .iter()
+                            .flat_map(|sc| sc.sources.iter())
+                            .find(|src| src.kind == SourceKind::IphoneUsb)
+                            .map(|src| src.id);
+                        if let Some(id) = iphone_src {
+                            if let Some(state) = self.providers.state(id) {
+                                let st = state.lock().unwrap();
+                                if st.running {
+                                    ui.label(egui::RichText::new(format!(
+                                        "Live - {}x{} - {:.0} FPS",
+                                        st.width, st.height, st.fps
+                                    )).size(11.5).color(GREEN));
+                                } else if let Some(err) = &st.error {
+                                    ui.label(egui::RichText::new(err).size(11.5).color(AMBER));
+                                }
+                            }
+                        } else if !self.iphone_usb_status.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&self.iphone_usb_status)
+                                    .size(11.5)
+                                    .color(AMBER),
+                            );
+                        }
+                        if ui.button(self.tr2("Add Mobile Cast (RTMP) Source", "Tambah Sumber Mobile Cast (RTMP)")).clicked() {
+                            add_mobile_cast = true;
+                        }
+                    }
+                    extras::CastKind::IphoneAirPlay => {
+                        if let Some((running, status)) = &self.bonjour_cache {
+                            ui.label(
+                                egui::RichText::new(status)
+                                    .size(12.0)
+                                    .color(if *running { GREEN } else { AMBER }),
+                            );
+                        }
+                        if ui.button(self.tr2("Re-check Bonjour", "Cek Ulang Bonjour")).clicked() {
+                            recheck_bonjour = true;
+                        }
+                        ui.label(self.tr2("On iPhone: Control Center > Screen Mirroring > AdiLive (same Wi-Fi). AirPlay receivers are GPL, so AdiLive only launches one you installed yourself (e.g. UxPlay).", "Di iPhone: Control Center > Screen Mirroring > AdiLive (Wi-Fi sama). Receiver AirPlay itu GPL, jadi AdiLive hanya menjalankan yang kamu pasang sendiri (mis. UxPlay)."));
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if kind != extras::CastKind::IphoneUsb
+                        && ui.button(self.tr2("Start", "Mulai")).clicked()
+                    {
+                        launch = true;
+                    }
+                    if self.cast_child.is_some() && ui.button("Disconnect / Putuskan").clicked() {
+                        disconnect = true;
+                    }
+                });
+                if !self.cast_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.cast_status).size(11.5).color(DIM));
+                }
+            });
+        if recheck_bonjour {
+            self.bonjour_cache = None;
+        }
+        if iphone_connect {
+            let exists = self
+                .active_scene_mut()
+                .sources
+                .iter()
+                .any(|src| src.kind == SourceKind::IphoneUsb);
+            if !exists {
+                let src = self.profile.new_source(SourceKind::IphoneUsb);
+                self.active_scene_mut().sources.push(src);
+            }
+            self.sync_providers();
+            self.iphone_usb_status =
+                "iPhone USB source added. Follow the status in this popup / Properties.".into();
+        }
+        if iphone_disconnect {
+            for scene in &mut self.profile.scenes {
+                scene.sources.retain(|src| src.kind != SourceKind::IphoneUsb);
+            }
+            self.sync_providers();
+            self.iphone_usb_status = "iPhone USB disconnected.".into();
+        }
+        if add_mobile_cast {
+            let src = self.profile.new_source(SourceKind::MobileCast);
+            self.active_scene_mut().sources.push(src);
+            self.sync_providers();
+            self.cast_status =
+                "Mobile Cast source added. Publish RTMP from your phone app to this PC (see source Properties).".into();
+        }
+        if disconnect {
+            if let Some(mut child) = self.cast_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.cast_status = "Disconnected.".into();
+            }
+        }
+        if launch {
+            if let Some(mut old) = self.cast_child.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            let opts = extras::CastOptions {
+                camera_back: self.cast_camera_back,
+                rotation: self.cast_rotation,
+                mic: self.cast_mic,
+            };
+            match extras::launch_cast_child(kind, &self.cast_addr.clone(), opts) {
+                Ok((child, msg)) => {
+                    self.cast_child = Some(child);
+                    self.cast_status = msg;
+                }
+                Err(e) => self.cast_status = e,
+            }
+        }
+        if !open {
+            self.phone_popup = None;
+        }
+    }
+
+    fn live_feed_settings_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Live Feed Settings / LIVE Widgets", "Pengaturan Live Feed / Widget LIVE"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new(self.tr2("Event filter", "Filter event")).strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        for (value, label) in [
+                            ("all", "All"),
+                            ("chat", "Chat"),
+                            ("gifts", "Gifts"),
+                            ("activity", "Activity"),
+                        ] {
+                            if ui
+                                .selectable_label(self.profile.live_feed_filter == value, label)
+                                .clicked()
+                            {
+                                self.profile.live_feed_filter = value.to_string();
+                            }
+                        }
+                    });
+                    ui.checkbox(&mut self.profile.live_feed_show_join, "Show join events");
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Event text size", "Ukuran teks event"));
+                        ui.add(
+                            egui::Slider::new(&mut self.profile.live_feed_font_px, 9.0..=20.0)
+                                .suffix(" px"),
+                        );
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Widgets").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.alert_box, "Alert Box");
+                    ui.checkbox(
+                        &mut self.profile.viewer_wishes,
+                        "Viewer Wishes (local standings from real gifts)",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Chatbox messages", "Pesan chatbox"));
+                        ui.add(
+                            egui::DragValue::new(&mut self.profile.chatbox_message_limit)
+                                .range(1..=200),
+                        );
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new(self.tr2("Alert sound per event", "Suara alert per event")).strong().color(TEXT));
+                    for (label, field) in [
+                        ("Gift sound", 0usize),
+                        ("Follow sound", 1usize),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            let current = if field == 0 {
+                                self.profile.alert_sound_gift.clone()
+                            } else {
+                                self.profile.alert_sound_follow.clone()
+                            };
+                            egui::ComboBox::from_id_salt(label)
+                                .selected_text(if current.is_empty() {
+                                    "Off".to_string()
+                                } else {
+                                    current.clone()
+                                })
+                                .show_ui(ui, |ui| {
+                                    let mut pick = |ui: &mut egui::Ui, value: &str, text: &str| {
+                                        if ui.selectable_label(current == value, text).clicked() {
+                                            if field == 0 {
+                                                self.profile.alert_sound_gift =
+                                                    value.to_string();
+                                            } else {
+                                                self.profile.alert_sound_follow =
+                                                    value.to_string();
+                                            }
+                                        }
+                                    };
+                                    pick(ui, "", "Off");
+                                    for pad in audio::BUILTIN_PADS {
+                                        pick(ui, pad, pad);
+                                    }
+                                });
+                            let test_pad = if field == 0 {
+                                self.profile.alert_sound_gift.clone()
+                            } else {
+                                self.profile.alert_sound_follow.clone()
+                            };
+                            if !test_pad.is_empty() && ui.button(self.tr2("Test", "Tes")).clicked() {
+                                let _ = audio::play_soundboard(
+                                    &self.audio_state,
+                                    &format!("builtin:{test_pad}"),
+                                    0.8,
+                                );
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Custom CSS (Alert Box / Chatbox)").strong().color(TEXT));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.profile.alert_custom_css)
+                            .desired_rows(4)
+                            .hint_text(".alert { color: #fff; }"),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Stored in your profile and applied to overlay styling where supported; it never leaves this PC.",
+                        )
+                        .size(11.0)
+                        .color(DIM),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud");
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Blocked users (comma separated)", "Pengguna diblokir (pisah koma)"));
+                        ui.text_edit_singleline(&mut self.profile.tts_blocked_users);
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new(self.tr2("Pop-out window", "Jendela pop-out")).strong().color(TEXT));
+                    let lbl_top = self.tr2("Always on top / pin", "Selalu di atas / pin");
+                    ui.checkbox(&mut self.profile.popout_always_on_top, lbl_top);
+                    ui.checkbox(
+                        &mut self.profile.popout_click_through,
+                        "Click-through (unlock here or Ctrl+Shift+L)",
+                    );
+                    ui.checkbox(&mut self.profile.pin_join_bar, "Pinned Join Bar");
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Opacity", "Opasitas"));
+                        ui.add(
+                            egui::Slider::new(&mut self.profile.popout_opacity, 0.3..=1.0),
+                        );
+                    });
+                    if ui.button("Pop out Live Feed").clicked() {
+                        self.live_feed_popout = true;
+                    }
+                });
+            });
+        if !open {
+            self.show_live_feed_settings = false;
+        }
+    }
+
+    fn welcome_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr("welcome"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Language / Bahasa")
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.horizontal(|ui| {
+                    if ui.radio(!self.language_id, "English").clicked() {
+                        self.language_id = false;
+                        self.profile.language_id = false;
+                    }
+                    if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
+                        self.language_id = true;
+                        self.profile.language_id = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(if self.language_id {
+                        "Bahasa Indonesia aktif di seluruh label utama."
+                    } else {
+                        "English is active across the main labels."
+                    })
+                    .size(11.5)
+                    .color(DIM),
                 );
                 ui.add_space(6.0);
-                panel_frame().show(ui, |ui| {
-                    section_title(ui, "LIVE lokal");
-                    row(ui, "Judul LIVE", |ui| {
-                        if ui.add(egui::TextEdit::singleline(&mut self.state.settings.stream_title).desired_width(320.0)).changed() { self.mark_dirty(); }
-                    });
-                    row(ui, "Target bitrate (kbps)", |ui| {
-                        if ui.add(egui::Slider::new(&mut self.state.settings.bitrate_kbps, 1500..=10000).trailing_fill(true)).changed() { self.mark_dirty(); }
-                        ui.label(RichText::new("status lokal").size(11.0).color(MUTED));
-                    });
-                    row(ui, "Username (host lokal)", |ui| {
-                        if ui.add(egui::TextEdit::singleline(&mut self.state.settings.tiktok_username).desired_width(240.0)).changed() { self.mark_dirty(); }
-                    });
-                    ui.label(RichText::new("Tidak ada pilihan encoder/kategori/delay di sini karena stream ke TikTok belum terhubung.").size(11.0).color(MUTED));
-                });
-                ui.add_space(10.0);
+                ui.label(egui::RichText::new("UI scale").strong().color(TEXT));
                 ui.horizontal(|ui| {
-                    if self.live == LiveState::Offline {
+                    for scale in [1.0f32, 1.1, 1.25, 1.5] {
                         if ui
-                            .add_sized(
-                                Vec2::new(220.0, 36.0),
-                                egui::Button::new(
-                                    RichText::new(self.tr("Mulai LIVE lokal", "Start local LIVE"))
-                                        .strong()
-                                        .color(TEXT),
-                                )
-                                .fill(LIVE_RED),
+                            .radio(
+                                (self.ui_scale - scale).abs() < 0.01,
+                                format!("{}%", (scale * 100.0) as i32),
                             )
                             .clicked()
                         {
-                            self.start_live_local();
+                            self.ui_scale = scale;
+                            self.profile.ui_scale_percent = (scale * 100.0) as u32;
+                            ctx.set_pixels_per_point(scale);
                         }
-                    } else if ui
-                        .add_sized(
-                            Vec2::new(220.0, 36.0),
-                            egui::Button::new(
-                                RichText::new(self.tr("Akhiri LIVE", "End LIVE"))
-                                    .strong()
-                                    .color(TEXT),
-                            )
-                            .fill(LIVE_MUTED),
+                    }
+                });
+                if ui.button(self.tr2("Reset scale 100% (Ctrl+0)", "Reset skala 100% (Ctrl+0)")).clicked() {
+                    self.ui_scale = 1.0;
+                    self.profile.ui_scale_percent = 100;
+                    ctx.set_pixels_per_point(1.0);
+                }
+            });
+        if !open {
+            self.show_welcome = false;
+        }
+    }
+
+    fn tutorial_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr("tutorial"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                for (i, step) in [
+                    "Sign in with your own account (Sign In button, QR or browser session).",
+                    "Pick Landscape or Portrait in the Scenes dock.",
+                    "Add sources with + in the Sources dock (Game/Window/Display Capture, Camera, Browser, Media).",
+                    "Check Desktop Audio and Mic/Aux levels in the Audio Mixer.",
+                    "Record a short test and play it back to check crop, overlay and sound.",
+                    "Open Manage Broadcast, set title/category, create the LIVE room.",
+                    "Press Start Streaming. Watch chat/gifts in Live Feed; Pause LIVE is local only.",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.label(format!("{}. {}", i + 1, step));
+                }
+            });
+        if !open {
+            self.show_tutorial = false;
+        }
+    }
+
+    fn goody_bag_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Goody Bag (Local)", "Goody Bag (Lokal)"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Local draw from unique chatters in this session. No coins, no platform API; the official Goody Bag depends on platform eligibility.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                let events = self.live.state.lock().unwrap().events.clone();
+                let mut chatters: Vec<String> = Vec::new();
+                for e in events.iter().filter(|e| e.kind == "chat") {
+                    if !chatters.contains(&e.user) {
+                        chatters.push(e.user.clone());
+                    }
+                }
+                ui.label(format!("Unique chatters: {}", chatters.len()));
+                if ui.button(self.tr2("Draw Winner", "Undi Pemenang")).clicked() {
+                    if chatters.is_empty() {
+                        self.goody_winner = "No chatters yet. Connect Live Feed first.".into();
+                    } else {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as usize)
+                            .unwrap_or(0);
+                        self.goody_winner = format!("Winner: {}", chatters[seed % chatters.len()]);
+                    }
+                }
+                if !self.goody_winner.is_empty() {
+                    ui.label(egui::RichText::new(&self.goody_winner).strong().color(AMBER));
+                }
+            });
+        if !open {
+            self.show_goody_bag = false;
+        }
+    }
+
+    fn live_summary_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("LIVE Summary", "Ringkasan LIVE"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                let events = self.live.state.lock().unwrap().events.clone();
+                let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+                ui.label(format!(
+                    "Chats {} - Gifts {} - Follows {} - Joins {}",
+                    count("chat"),
+                    count("gift"),
+                    count("follow"),
+                    count("join")
+                ));
+                let mut gifters: Vec<(String, u64)> = Vec::new();
+                for e in events.iter().filter(|e| e.kind == "gift") {
+                    let pts = e.diamond_count * e.gift_count.max(1);
+                    if let Some(g) = gifters.iter_mut().find(|g| g.0 == e.user) {
+                        g.1 += pts;
+                    } else {
+                        gifters.push((e.user.clone(), pts));
+                    }
+                }
+                gifters.sort_by(|a, b| b.1.cmp(&a.1));
+                if !gifters.is_empty() {
+                    ui.label(egui::RichText::new(self.tr2("Top Gifters", "Top Gifter")).strong().color(TEXT));
+                    for (user, pts) in gifters.iter().take(10) {
+                        ui.label(format!("{user} - {pts} pts"));
+                    }
+                }
+                if ui.button(self.tr2("Copy Summary", "Salin Ringkasan")).clicked() {
+                    let text = format!(
+                        "AdiLive LIVE Summary: chats {} gifts {} follows {} joins {}",
+                        count("chat"),
+                        count("gift"),
+                        count("follow"),
+                        count("join")
+                    );
+                    ui.ctx().copy_text(text);
+                    self.notice = Some("Summary copied.".into());
+                }
+            });
+        if !open {
+            self.show_live_summary = false;
+        }
+    }
+
+    fn start_qr_thread(&mut self) {
+        // Legacy fallback only, gated: a persisted cooldown (set on
+        // platform rate-limit / expiry) blocks new attempts even
+        // after restarting the app.
+        if let platform::QrGate::CoolingDown { remaining_secs } =
+            platform::qr_gate(self.profile.qr_cooldown_until_unix, platform::now_unix())
+        {
+            self.qr_status = format!(
+                "QR panel dikunci {} menit {} detik lagi (cooldown percobaan platform). Pakai cara utama: Login di Jendela TikTok.",
+                remaining_secs / 60,
+                remaining_secs % 60
+            );
+            return;
+        }
+        self.qr_cancel.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.qr_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.qr_rx = Some(rx);
+        self.qr_texture = None;
+        self.qr_status = "Membuat satu kode QR...".into();
+        std::thread::spawn(move || {
+            // ONE QR per explicit click. No auto-refresh: an expired
+            // or rate-limited QR stops here and locks behind a
+            // cooldown instead of inviting repeated scans into the
+            // platform's "Maximum number of attempts" refusal.
+            let mut qr = match platform::qr_login_start() {
+                Ok(qr) => qr,
+                Err(e) => {
+                    let _ = tx.send(QrEvent::Error(
+                        format!("{e} Pakai cara utama: Login di Jendela TikTok."),
+                        platform::QR_RETRY_COOLDOWN_SECS,
+                    ));
+                    return;
+                }
+            };
+            if platform::qr_start_decision(qr.csrf_missing)
+                == platform::QrStartDecision::AbortNoCsrf
+            {
+                // Proven 2026-12-26: without passport_csrf_token the
+                // phone confirm is refused. Do not show or poll a
+                // QR that cannot succeed; that only burns attempts.
+                let _ = tx.send(QrEvent::Error(
+                    format!(
+                        "Platform tidak memberi token QR untuk jaringan ini, jadi QR panel tidak ditampilkan (konfirmasi di HP pasti ditolak). Pakai cara utama: Login di Jendela TikTok. [{}]",
+                        platform::qr_diag(&qr)
+                    ),
+                    platform::QR_RETRY_COOLDOWN_SECS,
+                ));
+                return;
+            }
+            if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
+                return;
+            }
+            let _ = tx.send(QrEvent::Status(format!(
+                "Scan sekali saja, lalu ketuk Konfirmasi di HP. QR ini tidak diperbarui otomatis. [{}]",
+                platform::qr_diag(&qr)
+            )));
+            let mut transient_shown = false;
+            let mut first_poll = true;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                if first_poll {
+                    first_poll = false;
+                } else {
+                    std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match platform::qr_login_poll(&mut qr) {
+                    Ok(platform::QrPoll::Confirmed(session)) => {
+                        let _ = tx.send(QrEvent::Done(session));
+                        return;
+                    }
+                    Ok(platform::QrPoll::Expired) => {
+                        let _ = tx.send(QrEvent::Error(
+                            "QR kedaluwarsa dan tidak dibuat ulang otomatis (supaya percobaanmu tidak dibatasi platform). Pakai cara utama: Login di Jendela TikTok.".into(),
+                            platform::QR_RETRY_COOLDOWN_SECS,
+                        ));
+                        return;
+                    }
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::Scanned)) => {
+                        let _ = tx.send(QrEvent::Status(
+                            "Sudah discan! Sekarang ketuk Konfirmasi / Confirm di aplikasi TikTok HP kamu.".into(),
+                        ));
+                    }
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::RateLimited(desc))) => {
+                        // First rate-limit = stop. Polling/scanning
+                        // through it only extends the cooldown.
+                        let _ = tx.send(QrEvent::Error(
+                            format!(
+                                "Platform membatasi percobaan QR ({desc}). QR panel berhenti dan dikunci 10 menit — jangan scan lagi. Pakai cara utama: Login di Jendela TikTok. [{}]",
+                                platform::qr_diag(&qr)
+                            ),
+                            platform::QR_RATE_LIMIT_COOLDOWN_SECS,
+                        ));
+                        return;
+                    }
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::Transient(msg))) => {
+                        if !transient_shown {
+                            transient_shown = true;
+                            let _ = tx.send(QrEvent::Status(msg));
+                        }
+                    }
+                    Ok(platform::QrPoll::Waiting(_)) => {}
+                    Err(e) => {
+                        let _ = tx.send(QrEvent::Error(
+                            format!("{e} Pakai cara utama: Login di Jendela TikTok."),
+                            platform::QR_RETRY_COOLDOWN_SECS,
+                        ));
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_auto_import(&mut self, wait_for_browser_login: bool) {
+        self.auto_cancel.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.auto_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.auto_rx = Some(rx);
+        self.auto_status = "Mencari sesi TikTok di browser kamu...".into();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            // Sessions the platform already rejected this run
+            // (stale Brave session found before the isolated
+            // login completes). Previously verification ran on
+            // the UI thread and failure ended polling forever,
+            // so a stale session permanently blocked login.
+            let mut rejected: Vec<String> = Vec::new();
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match browser_login::scan_browsers() {
+                    (Some((browser, mut session)), _report) => {
+                        let fingerprint = session
+                            .cookies
+                            .get("sessionid")
+                            .cloned()
+                            .unwrap_or_default();
+                        if rejected.contains(&fingerprint) {
+                            // Already rejected; keep waiting for
+                            // the fresh isolated-profile login.
+                        } else {
+                            match platform::fetch_account(&mut session) {
+                                Ok(_name) => {
+                                    let _ = tx.send(AutoEvent::Found(browser, session));
+                                    return;
+                                }
+                                Err(e) => {
+                                    rejected.push(fingerprint);
+                                    if !wait_for_browser_login {
+                                        let _ = tx.send(AutoEvent::Error(format!(
+                                            "Sesi dari {browser} ditolak platform (mungkin kedaluwarsa): {e} Login ulang di browser lalu coba lagi."
+                                        )));
+                                        return;
+                                    }
+                                    let _ = tx.send(AutoEvent::Status(format!(
+                                        "Sesi lama dari {browser} ditolak platform, diabaikan. Menunggu kamu selesai login di jendela TikTok... otomatis terdeteksi."
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    (None, report) => {
+                        if !wait_for_browser_login {
+                            let _ = tx.send(AutoEvent::Error(format!(
+                                "Belum ada akun TikTok yang login di browser. Hasil cek: {}. Ketuk tombol di bawah: AdiLive membuka tiktok.com/login, kamu login di sana, sisanya otomatis.",
+                                report.join("; ")
+                            )));
+                            return;
+                        }
+                        let _ = tx.send(AutoEvent::Status(format!(
+                            "Menunggu kamu selesai login di browser... otomatis terdeteksi. Hasil cek terakhir: {}",
+                            report.join("; ")
+                        )));
+                    }
+                }
+                if wait_for_browser_login && Instant::now() > deadline {
+                    let _ = tx.send(AutoEvent::Error(
+                        "Menunggu login browser kehabisan waktu (5 menit). Coba lagi.".into(),
+                    ));
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
+
+    fn signin_dialog(&mut self, ctx: &egui::Context) {
+        // Drain QR thread events.
+        let qr_events: Vec<QrEvent> = match &self.qr_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for ev in qr_events {
+                match ev {
+                    QrEvent::Qr(url) => {
+                        match qrcode::QrCode::new(url.as_bytes()) {
+                            Ok(code) => {
+                                let modules = code.to_colors();
+                                let w = code.width();
+                                let scale = 6usize;
+                                let mut pixels =
+                                    vec![egui::Color32::WHITE; w * scale * w * scale];
+                                for y in 0..w {
+                                    for x in 0..w {
+                                        if modules[y * w + x] == qrcode::Color::Dark {
+                                            for dy in 0..scale {
+                                                for dx in 0..scale {
+                                                    pixels[(y * scale + dy) * (w * scale)
+                                                        + x * scale
+                                                        + dx] = egui::Color32::BLACK;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let image =
+                                    egui::ColorImage::new([w * scale, w * scale], pixels);
+                                self.qr_texture = Some(ctx.load_texture(
+                                    "qr-login",
+                                    image,
+                                    egui::TextureOptions::NEAREST,
+                                ));
+                            }
+                            Err(e) => self.qr_status = format!("QR gagal digambar: {e}"),
+                        }
+                    }
+                    QrEvent::Status(s) => self.qr_status = s,
+                    QrEvent::Done(session) => {
+                        let name = session.username.clone();
+                        let _ = platform::save_session(&session);
+                        self.session = Some(session);
+                        self.qr_rx = None;
+                        self.qr_texture = None;
+                        self.show_signin = false;
+                        self.notice = Some(format!("Login sebagai @{name}"));
+                    }
+                    QrEvent::Error(e, cooldown_secs) => {
+                        self.qr_status = e;
+                        self.qr_rx = None;
+                        self.qr_texture = None;
+                        if cooldown_secs > 0 {
+                            self.profile.qr_cooldown_until_unix = platform::qr_cooldown_until(
+                                platform::now_unix(),
+                                cooldown_secs,
+                            );
+                            save_profile(&self.profile);
+                        }
+                    }
+                }
+            }
+            if self.qr_rx.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        // Drain auto-import events; verify account before offering it.
+        let auto_events: Vec<AutoEvent> = match &self.auto_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for ev in auto_events {
+                match ev {
+                    AutoEvent::Status(s) => self.auto_status = s,
+                    AutoEvent::Found(browser, session) => {
+                        // Already verified against the platform in
+                        // the polling thread; offer confirmation.
+                        self.auto_rx = None;
+                        self.auto_status = format!(
+                            "Akun terdeteksi dari {browser}: @{}. Pastikan ini akun kamu, lalu ketuk Pakai Akun Ini.",
+                            session.username
+                        );
+                        self.pending_session = Some((browser, session));
+                    }
+                    AutoEvent::Error(e) => {
+                        self.auto_status = e;
+                        self.auto_rx = None;
+                    }
+                }
+            }
+            if self.auto_rx.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        let mut open = true;
+        egui::Window::new(self.tr2("Sign In", "Masuk"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Login pakai akun kamu sendiri saja. Koneksi unofficial: platform bisa membatasi client unofficial, AdiLive tidak pernah mengklaim ini aman, tidak pernah minta password, dan sesi hanya disimpan di PC ini (penyimpanan terproteksi Windows).",
+                    )
+                    .size(11.5)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Cara utama (disarankan): Login di Jendela TikTok")
+                        .strong()
+                        .size(15.0)
+                        .color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "1. Centang kotak persetujuan di bawah.\n2. Ketuk tombol besar \"Login di Jendela TikTok\".\n3. Jendela TikTok asli terbuka: scan QR di jendela itu pakai HP, atau login pakai password di sana.\n4. Selesai login, biarkan jendelanya terbuka sebentar: AdiLive mengambil sesinya otomatis dan jendelanya tertutup sendiri. Kalau status di bawah tidak berubah lebih dari 10 detik, tutup jendela TikTok-nya — sesi tetap diambil.",
+                    )
+                    .size(12.0)
+                    .color(DIM),
+                );
+                ui.checkbox(
+                    &mut self.auto_consent,
+                    "Saya setuju AdiLive membaca sesi TikTok dari browser saya sendiri di PC ini",
+                );
+                if !self.auto_consent {
+                    ui.label(
+                        egui::RichText::new("Centang dulu kotak di atas, tombol loginnya langsung aktif.")
+                            .size(11.5)
+                            .color(AMBER),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        self.auto_consent && self.auto_rx.is_none(),
+                        egui::Button::new(
+                            egui::RichText::new("Login di Jendela TikTok (QR/Password) + Otomatis")
+                                .strong()
+                                .size(14.0),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                    )
+                    .clicked()
+                {
+                    // Proven pattern: isolated login window (own
+                    // profile, real visible QR page), then poll
+                    // that profile + user browsers.
+                    match browser_login::open_login_window() {
+                        Ok(_) => {}
+                        Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
+                    }
+                    self.start_auto_import(true);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Sudah login TikTok di Edge/Chrome/Brave/Firefox?")
+                            .size(11.5)
+                            .color(DIM),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.auto_consent && self.auto_rx.is_none(),
+                            egui::Button::new("Ambil Sesi dari Browser Otomatis"),
                         )
                         .clicked()
                     {
-                        self.end_live();
-                        self.broadcast_open = false;
+                        self.start_auto_import(false);
                     }
-                    if small_btn(ui, self.tr("Tutup", "Close")) {
-                        self.broadcast_open = false;
+                    if self.auto_rx.is_some() && ui.button("Batal").clicked() {
+                        self.auto_cancel.store(true, Ordering::SeqCst);
+                        self.auto_rx = None;
+                        self.auto_status = "Dibatalkan.".into();
                     }
                 });
-            });
-        self.broadcast_open = open && self.broadcast_open;
-    }
-
-    fn account_window(&mut self, ctx: &egui::Context) {
-        if !self.account_open {
-            return;
-        }
-        let mut open = self.account_open;
-        egui::Window::new(self.tr("Akun TikTok", "TikTok Account"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(480.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Status: belum terhubung / belum login")
+                if !self.auto_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.auto_status).size(11.5).color(DIM));
+                }
+                if let Some((browser, session)) = &self.pending_session {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Terdeteksi dari {browser}: @{} ({})",
+                            session.username, session.display_name
+                        ))
                         .strong()
-                        .color(AMBER),
-                );
-                ui.label(
-                    RichText::new(
-                        "AdiLive tidak membundel TikTok MediaSDK dan belum punya jalur login \
-                         resmi. Username di bawah hanya dipakai sebagai nama host lokal.",
-                    )
-                    .color(MUTED)
-                    .size(12.0),
-                );
-                ui.add_space(6.0);
-                row(ui, "Username TikTok", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(
-                                &mut self.state.settings.tiktok_username,
-                            )
-                            .hint_text("@username")
-                            .desired_width(240.0),
-                        )
-                        .changed()
-                    {
-                        self.mark_dirty();
-                    }
-                });
-            });
-        self.account_open = open;
-    }
-
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let mut open = self.settings_open;
-        egui::Window::new(self.tr("Pengaturan", "Settings"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_size(Vec2::new(780.0, 540.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(150.0);
-                        let tabs_en = [
-                            "General", "Broadcast", "Output", "Audio", "Video",
-                            "Adaptive", "Hotkeys", "Updates", "About",
-                        ];
-                        for (i, tab) in SETTINGS_TABS.iter().enumerate() {
-                            let label = if self.en() { tabs_en[i] } else { tab };
-                            if ui
-                                .add_sized(
-                                    Vec2::new(146.0, 28.0),
-                                    egui::Button::new(
-                                        RichText::new(label).size(12.5).color(TEXT),
-                                    )
-                                    .fill(if self.settings_tab == i {
-                                        PRIMARY
-                                    } else {
-                                        PANEL
-                                    })
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                                )
-                                .clicked()
-                            {
-                                self.settings_tab = i;
+                        .color(TEXT),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Pakai Akun Ini").clicked() {
+                            if let Some((_, session)) = self.pending_session.take() {
+                                let name = session.username.clone();
+                                let _ = platform::save_session(&session);
+                                self.session = Some(session);
+                                // Session captured; close the
+                                // isolated login window for her.
+                                browser_login::close_login_window();
+                                self.show_signin = false;
+                                self.notice = Some(format!("Login sebagai @{name}"));
                             }
                         }
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings-scroll")
-                            .max_height(440.0)
-                            .show(ui, |ui| self.settings_tab_content(ui, ctx));
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if fill_btn(ui, self.tr("Simpan sekarang", "Save now"), PRIMARY) {
-                        self.save_now();
-                        self.log(format!(
-                            "Pengaturan disimpan ke {}",
-                            self.config_path.display()
-                        ));
-                    }
-                    if small_btn(ui, self.tr("Reset ke bawaan", "Reset to defaults")) {
-                        let output_dir = self.state.settings.output_dir.clone();
-                        self.state.settings = model::Settings::default();
-                        self.state.settings.output_dir = output_dir;
-                        ctx.set_zoom_factor(1.0);
-                        self.mark_dirty();
-                        self.log("Pengaturan direset ke bawaan (scenes/sources tidak diubah).");
-                    }
-                    if small_btn(ui, self.tr("Buka folder data", "Open data folder")) {
-                        let _ = updater::open_folder(&self.data_dir);
-                    }
-                    ui.label(
-                        RichText::new(format!("Profil: {}", self.config_path.display()))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                });
-            });
-        self.settings_open = open;
-    }
-
-    fn settings_tab_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut deferred: Vec<String> = Vec::new();
-        {
-        let s = &mut self.state.settings;
-        match self.settings_tab {
-            0 => {
-                section_title(ui, "Umum");
-                row(ui, "Bahasa antarmuka", |ui| {
-                    for lang in ["Bahasa Indonesia"] {
-                        let sel = s.language == lang;
-                        if ui
-                            .add(
-                                egui::Button::new(lang)
-                                    .fill(if sel { PRIMARY } else { PANEL })
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                            )
-                            .clicked()
-                        {
-                            s.language = lang.to_string();
-                            self.dirty = true;
+                        if ui.button("Bukan Akun Saya").clicked() {
+                            self.pending_session = None;
+                            self.auto_status =
+                                "Dibatalkan. Login akun yang benar di browser, lalu coba lagi."
+                                    .into();
                         }
-                    }
-                });
-                row(ui, "Skala UI", |ui| {
-                    let mut pct = (s.ui_scale * 100.0).round() as i32;
-                    egui::ComboBox::from_id_salt("set-scale")
-                        .selected_text(format!("{pct}%"))
-                        .show_ui(ui, |ui| {
-                            for p in [100, 125, 150] {
-                                if ui.selectable_value(&mut pct, p, format!("{p}%")).clicked() {
-                                    s.ui_scale = p as f32 / 100.0;
-                                    ctx.set_zoom_factor(s.ui_scale);
-                                    self.dirty = true;
+                    });
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    "Cara lama: QR di panel AdiLive (tidak disarankan)",
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Jujur: QR panel ini sering dibatasi platform (\"Maximum number of attempts reached\") dan konfirmasi di HP bisa ditolak. Cara utama di atas jauh lebih bisa diandalkan. Kalau tetap mau coba: satu QR saja, scan sekali, jangan diulang-ulang — kena batas = dikunci 10 menit.",
+                        )
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "1. Buka aplikasi TikTok di HP (sudah login akun kamu).\n2. Ketuk Profil (kanan bawah) > menu garis tiga (kanan atas) > Kode QR saya / My QR code.\n3. Ketuk ikon scan di pojok, arahkan ke QR di sini.\n4. Ketuk Konfirmasi di HP.",
+                        )
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    let gate = platform::qr_gate(
+                        self.profile.qr_cooldown_until_unix,
+                        platform::now_unix(),
+                    );
+                    ui.horizontal(|ui| {
+                        match gate {
+                            platform::QrGate::Allowed => {
+                                if self.qr_rx.is_none()
+                                    && ui
+                                        .button("Saya paham, tampilkan QR sekali saja")
+                                        .clicked()
+                                {
+                                    self.start_qr_thread();
                                 }
                             }
-                        });
-                    ui.label(RichText::new("Ctrl+0 = 100%").size(11.0).color(MUTED));
-                });
-                if ui.checkbox(&mut s.auto_save, "Simpan profil otomatis (JSON lokal)").changed() {
-                    self.dirty = true;
-                }
-                if ui.checkbox(&mut s.start_studio_mode, "Mulai dengan Mode Studio").changed() {
-                    self.dirty = true;
-                }
-                ui.separator();
-                section_title(ui, "Overlay / Chat");
-                row(ui, "Ukuran font chatbox", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.chatbox_font_size, 10.0..=28.0)).changed() {
-                        self.dirty = true;
-                    }
-                });
-                if ui.checkbox(&mut s.show_gift_banner, "Tampilkan banner gift di Program").changed() {
-                    self.dirty = true;
-                }
-                if ui.checkbox(&mut s.show_viewer_count, "Tampilkan jumlah penonton di Program").changed() {
-                    self.dirty = true;
-                }
-                if ui.checkbox(&mut s.sim_feed_enabled, "Simulasi feed lokal saat LIVE lokal").changed() {
-                    self.dirty = true;
-                }
-                row(ui, "Watermark", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.watermark_text).desired_width(200.0)).changed() {
-                        self.dirty = true;
-                    }
-                });
-                ui.separator();
-                if small_btn(ui, "Impor OBS / Backup profil…") {
-                    self.import_open = true;
-                }
-            }
-            1 => {
-                section_title(ui, "Siaran");
-                ui.label(RichText::new("Stream asli ke TikTok belum terhubung (MediaSDK tidak dibundel, tidak ada login). LIVE berjalan lokal; judul dan target bitrate di bawah dipakai tampilan/status LIVE lokal.").size(11.5).color(AMBER));
-                row(ui, "Judul LIVE", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.stream_title).desired_width(320.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Target bitrate (kbps)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.bitrate_kbps, 1500..=10000).trailing_fill(true)).changed() { self.dirty = true; }
-                });
-                row(ui, "Username TikTok (nama host lokal)", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.tiktok_username).desired_width(240.0)).changed() { self.dirty = true; }
-                });
-            }
-            2 => {
-                section_title(ui, "Keluaran / Rekaman");
-                row(ui, "Folder rekaman", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.output_dir).desired_width(380.0)).changed() { self.dirty = true; }
-                });
-                row(ui, "Format", |ui| {
-                    if combo(ui, "set-recfmt", &mut s.rec_format, &["mp4", "webm"]) { self.dirty = true; }
-                    ui.label(RichText::new("MP4 = H.264/AAC · WebM = VP9/Opus (ffmpeg)").size(11.0).color(MUTED));
-                });
-                row(ui, "Orientasi rekaman", |ui| {
-                    if combo(ui, "set-recori", &mut s.rec_orientation, &["16:9", "9:16"]) { self.dirty = true; }
-                });
-                row(ui, "Bitrate rekaman (kbps)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.rec_bitrate_kbps, 1000..=20000).trailing_fill(true)).changed() { self.dirty = true; }
-                });
-                row(ui, "FPS rekaman", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.rec_fps, 5..=60)).changed() { self.dirty = true; }
-                });
-                row(ui, "Bitrate audio (kbps)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.rec_audio_bitrate_kbps, 64..=320)).changed() { self.dirty = true; }
-                });
-                row(ui, "Awalan nama file", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.filename_prefix).desired_width(200.0)).changed() { self.dirty = true; }
-                });
-                ui.horizontal(|ui| {
-                    if small_btn(ui, "Buka folder rekaman") {
-                        let dir = PathBuf::from(&s.output_dir);
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = updater::open_folder(&dir);
-                    }
-                    if let Some(last) = &self.last_recording {
-                        ui.label(RichText::new(format!("Terakhir: {}", last.display())).size(11.0).color(MUTED));
-                    }
-                });
-                ui.label(RichText::new("Rekaman = canvas AdiLive + frame capture asli + audio campuran mixer via ffmpeg.").size(11.0).color(MUTED));
-            }
-            3 => {
-                section_title(ui, "Audio");
-                row(ui, "Gain master (dB)", |ui| {
-                    if ui.add(egui::Slider::new(&mut s.master_gain_db, -30.0..=12.0)).changed() { self.dirty = true; }
-                });
-                if small_btn(ui, "Tes suara (nada 660 Hz)") {
-                    match play_pad_sound(3, &self.data_dir) {
-                        Ok(p) => deferred.push(format!("Nada tes diputar via {p}.")),
-                        Err(e) => self.log(e),
-                    }
-                }
-                ui.label(RichText::new("Perangkat dipilih per channel di Audio Mixer (dropdown perangkat nyata). Audio via ffmpeg bawaan: gain/mute/balance/filter/monitor diterapkan ke mix rekaman. Desktop Windows butuh Stereo Mix/virtual cable bila tersedia.").size(11.0).color(MUTED));
-            }
-            4 => {
-                section_title(ui, "Video");
-                ui.label(RichText::new("Kanvas: Landscape 1280×720 dan Portrait 720×1280 (Dual Canvas). Rekaman mengikuti orientasi di tab Keluaran.").size(12.0).color(MUTED));
-                ui.separator();
-                section_title(ui, "Virtual Camera");
-                ui.label(RichText::new(&self.vcam.detail).size(12.0).color(MUTED));
-                ui.label(RichText::new("Output virtual camera belum dihubungkan — status di atas hanya deteksi, bukan kamera yang bisa dipilih aplikasi lain.").size(11.0).color(AMBER));
-                if small_btn(ui, "Cek ulang virtual camera") {
-                    self.vcam = extras::virtual_cam_status();
-                }
-            }
-            5 => {
-                section_title(ui, "Adaptif & Performa");
-                if ui.checkbox(&mut s.eco_mode, "Eco Mode (jeda preview saat LIVE)").changed() { self.dirty = true; }
-                if ui.checkbox(&mut s.game_perf_mode, "Game Performance Mode (preview ±10 FPS)").changed() { self.dirty = true; }
-                row(ui, "Port remote control", |ui| {
-                    if ui.add(egui::DragValue::new(&mut s.remote_port).range(1024..=65535)).changed() { self.dirty = true; }
-                });
-            }
-            6 => {
-                section_title(ui, "Pintasan (di dalam aplikasi)");
-                ui.label(RichText::new("Hotkey global OS belum dihubungkan; pintasan ini aktif saat jendela AdiLive fokus. Format: Ctrl+Shift+L, F9, Alt+R.").size(11.5).color(MUTED));
-                for (label, field) in [
-                    ("Mulai/Akhiri LIVE", &mut s.hotkey_live),
-                    ("Rekam/Stop", &mut s.hotkey_record),
-                    ("Pause/Lanjutkan", &mut s.hotkey_pause),
-                    ("Transition", &mut s.hotkey_transition),
-                ] {
-                    row(ui, label, |ui| {
-                        if ui.add(egui::TextEdit::singleline(field).desired_width(160.0)).changed() {
-                            self.dirty = true;
+                            platform::QrGate::CoolingDown { remaining_secs } => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(format!(
+                                        "QR dikunci, coba lagi dalam {}:{:02}",
+                                        remaining_secs / 60,
+                                        remaining_secs % 60
+                                    )),
+                                );
+                                ui.ctx()
+                                    .request_repaint_after(Duration::from_secs(1));
+                            }
                         }
-                        let ok = extras::parse_hotkey(field).is_some();
-                        ui.label(RichText::new(if ok { "valid" } else { "tidak dikenal" }).size(11.0).color(if ok { GREEN } else { LIVE_RED }));
-                    });
-                }
-                ui.label(RichText::new("Tetap: Ctrl+S simpan · Ctrl+0 skala 100% · Ctrl+1..9 pilih scene Preview").size(11.5).color(MUTED));
-            }
-            7 => {
-                section_title(ui, "Pembaruan");
-                row(ui, "Repo GitHub", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut s.repo).desired_width(280.0)).changed() { self.dirty = true; }
-                });
-                if ui.checkbox(&mut s.auto_check_update, "Cek pembaruan saat aplikasi dibuka").changed() { self.dirty = true; }
-                ui.horizontal(|ui| {
-                    if fill_btn(ui, "Cek pembaruan sekarang", PRIMARY) {
-                        deferred.push("__check_update__".to_string());
-                    }
-                    if small_btn(ui, "Buka halaman Releases") {
-                        let url = updater::releases_page(&s.repo);
-                        if let Err(e) = updater::open_url(&url) {
-                            deferred.push(e);
-                        }
-                    }
-                });
-                ui.label(RichText::new(&self.update_status).size(12.0).color(MUTED));
-                if !s.skipped_update_version.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Versi dilewati: {}", s.skipped_update_version)).size(12.0).color(MUTED));
-                        if small_btn(ui, "Batalkan lewati") {
-                            s.skipped_update_version.clear();
-                            self.dirty = true;
+                        if self.qr_rx.is_some() && ui.button("Berhenti").clicked() {
+                            self.qr_cancel.store(true, Ordering::SeqCst);
+                            self.qr_rx = None;
+                            self.qr_texture = None;
+                            self.qr_status = "Dibatalkan.".into();
                         }
                     });
-                }
-                ui.label(RichText::new("Popup update hanya muncul bila ada versi baru, dan ditunda selama LIVE/rekaman. AdiLive tidak memasang apa pun diam-diam.").size(11.0).color(MUTED));
-            }
-            _ => {
-                section_title(ui, "Tentang AdiLive");
-                ui.label(RichText::new(format!("AdiLive v{} — studio LIVE desktop Rust egui/eframe (glow).", model::VERSION)).color(TEXT));
-                ui.label(RichText::new("AdiLive tidak berafiliasi dengan TikTok/ByteDance. Nama TikTok hanya disebut untuk menjelaskan status koneksi. TikTok MediaSDK tidak dibundel dan belum terhubung; belum ada login/stream asli ke TikTok.").size(12.0).color(MUTED));
-                ui.label(RichText::new(format!("Folder data: {}", self.data_dir.display())).size(12.0).color(MUTED));
-                ui.label(RichText::new(format!("Profil JSON: {}", self.config_path.display())).size(12.0).color(MUTED));
-                ui.horizontal(|ui| {
-                    if small_btn(ui, "Diagnostik…") {
-                        self.diagnostics_open = true;
+                    if let Some(tex) = &self.qr_texture {
+                        ui.image((tex.id(), egui::vec2(220.0, 220.0)));
                     }
-                    if small_btn(ui, "Tutorial…") {
-                        self.tutorial_open = true;
-                    }
-                    if small_btn(ui, "Cek pembaruan") {
-                        deferred.push("__check_update__".to_string());
+                    if !self.qr_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.qr_status).size(11.5).color(DIM),
+                        );
                     }
                 });
+                ui.add_space(10.0);
                 ui.separator();
-                ui.label(RichText::new("Log terakhir").size(12.0).color(MUTED));
-                for line in self.log.iter().rev().take(12) {
-                    ui.label(RichText::new(line).size(11.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new("Cara manual (cadangan terakhir)").strong().color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Tempel Cookie header dari browser kamu sendiri (DevTools > Network > request tiktok.com > Cookie). Tetap hanya di PC ini.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.cookie_paste)
+                        .hint_text("sessionid=...; tt_csrf_token=...")
+                        .desired_rows(3),
+                );
+                if ui.button("Login dengan Cookie Manual").clicked() {
+                    match platform::Session::from_cookie_header(&self.cookie_paste) {
+                        Ok(mut session) => match platform::fetch_account(&mut session) {
+                            Ok(name) => {
+                                let _ = platform::save_session(&session);
+                                self.session = Some(session);
+                                self.cookie_paste.clear();
+                                self.show_signin = false;
+                                self.notice = Some(format!("Login sebagai {name}"));
+                            }
+                            Err(e) => self.qr_status = e,
+                        },
+                        Err(e) => self.qr_status = e,
+                    }
                 }
-            }
-        }
-        }
-        for msg in deferred {
-            if msg == "__check_update__" {
-                self.check_update();
-            } else {
-                self.log(msg);
-            }
+            });
+        if !open {
+            self.show_signin = false;
+            self.qr_cancel.store(true, Ordering::SeqCst);
+            self.auto_cancel.store(true, Ordering::SeqCst);
+            self.qr_rx = None;
+            self.auto_rx = None;
         }
     }
 
-}
-
-impl AdiLiveApp {
-    fn selected_scene_id(&self) -> u64 {
-        // Source terpilih bisa di scene Preview atau Program.
-        if let Some(sel) = self.state.selected_source_id {
-            for sc in &self.state.scenes {
-                if sc.sources.iter().any(|s| s.id == sel) {
-                    return sc.id;
-                }
-            }
-        }
-        self.state.preview_scene_id
-    }
-
-    fn selected_source_locked(&self) -> bool {
-        let Some(sel) = self.state.selected_source_id else { return false };
-        self.state.scenes.iter().flat_map(|sc| &sc.sources).any(|s| s.id == sel && s.locked)
-    }
-
-    fn properties_window(&mut self, ctx: &egui::Context) {
-        if !self.properties_open {
-            return;
-        }
-        let mut open = self.properties_open;
-        let scene_id = self.selected_scene_id();
-        let device_lists = self.device_lists.clone();
-        let capture_status = self.state.selected_source_id
-            .and_then(|id| self.capture.status(id))
-            .map(|st| st.label());
-        let mut pending_browser_refresh: Option<u64> = None;
-        let mut pending_log: Option<String> = None;
-        egui::Window::new("Properties Source")
+    fn manage_broadcast_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Manage Broadcast", "Atur Siaran"))
             .open(&mut open)
             .collapsible(false)
             .default_width(460.0)
             .show(ctx, |ui| {
-                let Some(sel) = self.state.selected_source_id else {
-                    ui.label(RichText::new("Tidak ada source terpilih. Klik source di daftar Sources atau kanvas.").color(MUTED));
-                    return;
-                };
-                let Some(scene) = self.state.scene_mut(scene_id) else { return };
-                let Some(src) = scene.sources.iter_mut().find(|s| s.id == sel) else {
-                    ui.label(RichText::new("Source terpilih tidak ditemukan di scene ini.").color(MUTED));
-                    return;
-                };
-                ui.label(RichText::new(format!("{} · {}", src.kind.label(), src.kind.badge())).strong().color(TEXT));
-                if src.locked {
-                    ui.label(RichText::new("Source terkunci. Buka kunci untuk mengubah properties.").color(AMBER));
-                    if small_btn(ui, "Buka kunci") {
-                        src.locked = false;
-                        self.dirty = true;
-                    }
-                    return;
-                }
-                row(ui, "Nama", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut src.name).desired_width(280.0)).changed() { self.dirty = true; }
-                });
+                ui.label(
+                    egui::RichText::new(self.tr2(
+                        "Go LIVE with your signed-in account: 1) title/category below, 2) Create LIVE Room (Server URL + key fill in automatically), 3) Go LIVE. No manual stream key needed.",
+                        "LIVE pakai akun yang sudah login: 1) judul/kategori di bawah, 2) Buat Room LIVE (Server URL + key terisi otomatis), 3) Go LIVE. Stream key manual tidak wajib.",
+                    ))
+                    .size(11.5)
+                    .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Title (max 32 characters)").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_title);
+                ui.label(egui::RichText::new("Category").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_category);
+                ui.label(egui::RichText::new("Topic").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_topic);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Promotion/Boost eligibility and payment are decided by the platform; AdiLive shows the real status and never fakes it. Mid-live title update uses room/update_room (unverified until tested on your own LIVE); category/topic have no verified mid-live endpoint.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut src.visible, "Terlihat").changed() { self.dirty = true; }
-                    if ui.checkbox(&mut src.locked, "Terkunci").changed() { self.dirty = true; }
-                });
-                match src.kind {
-                    SourceKind::Text | SourceKind::Chatbox => {
-                        row(ui, "Teks", |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut src.text).desired_width(280.0)).changed() { self.dirty = true; }
-                        });
-                        row(ui, "Ukuran font", |ui| {
-                            if ui.add(egui::Slider::new(&mut src.font_size, 12.0..=72.0)).changed() { self.dirty = true; }
-                        });
-                        if ui.checkbox(&mut src.scrolling_text, "Teks berjalan (scrolling)").changed() { self.dirty = true; }
-                    }
-                    SourceKind::Browser => {
-                        row(ui, "URL", |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut src.url).desired_width(300.0).hint_text("google.com")).changed() { self.dirty = true; }
-                        });
-                        ui.horizontal(|ui| {
-                            if small_btn(ui, "Muat ulang") {
-                                pending_browser_refresh = Some(src.id);
-                            }
-                            if small_btn(ui, "Buka di browser sistem") {
-                                if let Ok(url) = browser::normalize_url(&src.url) {
-                                    if let Err(e) = updater::open_url(&url) {
-                                        pending_log = Some(format!("Gagal membuka browser sistem: {e}"));
+                    if ui.button(self.tr2("Create LIVE Room from My Account (automatic)", "Buat Room LIVE dari Akunku (otomatis)")).clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                match platform::create_broadcast(
+                                    sess,
+                                    &self.profile.broadcast_title,
+                                    &self.profile.broadcast_category,
+                                    &self.profile.broadcast_topic,
+                                ) {
+                                    Ok(info) => {
+                                        self.profile.rtmp_url = info.rtmp_url;
+                                        self.stream_key = info.stream_key;
+                                        self.live.state.lock().unwrap().room_id = info.room_id;
+                                        self.notice = Some(format!(
+                                            "{} - {}",
+                                            info.message,
+                                            self.tr2(
+                                                "Room created from your account, URL + key filled automatically. Press Go LIVE / Start Streaming.",
+                                                "Room dibuat dari akunmu, URL + key terisi otomatis. Tekan Go LIVE / Start Streaming."
+                                            )
+                                        ));
                                     }
+                                    Err(e) => self.notice = Some(e),
                                 }
                             }
-                        });
-                        row(ui, "Auto-refresh (detik, 0=mati)", |ui| {
-                            if ui.add(egui::Slider::new(&mut src.browser_refresh_secs, 0..=300)).changed() { self.dirty = true; }
-                        });
-                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Browser Chromium bawaan AdiLive — halaman asli tampil di kanvas & rekaman.".into())).size(11.0).color(MUTED));
-                    }
-                    SourceKind::PhoneCast => {
-                        ui.label(RichText::new("Phone Cast belum terhubung (tidak ada scrcpy/AirPlay) — source lama ini tidak menampilkan apa pun. Hapus source ini.").size(11.5).color(AMBER));
-                    }
-                    SourceKind::Image => {
-                        row(ui, "Path gambar", |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut src.path).desired_width(300.0)).changed() { self.dirty = true; }
-                        });
-                        ui.label(RichText::new("png/jpg/jpeg/webp/bmp/gif — gambar asli tampil di kanvas & rekaman. Path salah/rusak tampil sebagai error.").size(11.0).color(MUTED));
-                    }
-                    SourceKind::DisplayCapture | SourceKind::GameCapture => {
-                        ui.label(RichText::new("Menangkap layar utama penuh (gdigrab desktop). Untuk satu aplikasi pakai Window Capture.").size(11.5).color(MUTED));
-                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Capture ffmpeg bawaan.".into())).size(11.0).color(MUTED));
-                    }
-                    SourceKind::Camera
-                    | SourceKind::WindowCapture
-                    | SourceKind::CaptureCard => {
-                        row(ui, if src.kind == SourceKind::WindowCapture { "Judul jendela" } else { "Perangkat" }, |ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut src.device).desired_width(280.0)).changed() { self.dirty = true; }
-                        });
-                        let options: Vec<String> = match src.kind {
-                            SourceKind::Camera | SourceKind::CaptureCard => device_lists.video.clone(),
-                            SourceKind::WindowCapture => device_lists.windows.clone(),
-                            _ => Vec::new(),
-                        };
-                        if !options.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for opt in &options {
-                                    if small_btn(ui, &truncate(opt, 42)) {
-                                        src.device = opt.clone();
-                                        self.dirty = true;
-                                    }
-                                }
-                            });
+                            _ => {
+                                self.show_signin = true;
+                                self.notice =
+                                    Some("Sign in with your own account first.".into());
+                            }
                         }
-                        ui.label(RichText::new(capture_status.clone().unwrap_or_else(|| "Capture ffmpeg bawaan: kamera DirectShow, layar/game gdigrab, window menurut judul.".into())).size(11.0).color(MUTED));
                     }
-                    _ => {}
-                }
-                row(ui, "Warna", |ui| {
-                    if ui.color_edit_button_srgb(&mut src.color).changed() { self.dirty = true; }
+                    if ui.button(self.tr2("Update Title (mid-live)", "Update Judul (mid-live)")).clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                if room_id.is_empty() {
+                                    self.notice = Some(
+                                        "Create a LIVE room or Connect Live Feed first.".into(),
+                                    );
+                                } else {
+                                    // First path: room/update_room {title, room_id}.
+                                    // Unverified until tested on your own LIVE;
+                                    // platform refusal is shown honestly.
+                                    match platform::update_room_title_mid_live(
+                                        sess,
+                                        &room_id,
+                                        &self.profile.broadcast_title.clone(),
+                                    ) {
+                                        Ok(msg) => self.notice = Some(msg),
+                                        Err(e) => self.notice = Some(e),
+                                    }
+                                }
+                            }
+                            _ => self.show_signin = true,
+                        }
+                    }
+                    if ui.button(self.tr2("Update Category/Topic (best effort)", "Update Kategori/Topik (best effort)")).clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                if room_id.is_empty() {
+                                    self.notice = Some(
+                                        "Create a LIVE room or Connect Live Feed first.".into(),
+                                    );
+                                } else {
+                                    let metadata = platform::BroadcastMetadata {
+                                        title: self.profile.broadcast_title.clone(),
+                                        category: self.profile.broadcast_category.clone(),
+                                        topic: self.profile.broadcast_topic.clone(),
+                                        introduction: String::new(),
+                                    };
+                                    match metadata.validate().and_then(|()| {
+                                        platform::update_broadcast_metadata(
+                                            sess, &room_id, &metadata,
+                                        )
+                                    }) {
+                                        Ok(msg) => self.notice = Some(msg),
+                                        Err(e) => self.notice = Some(e),
+                                    }
+                                }
+                            }
+                            _ => self.show_signin = true,
+                        }
+                    }
                 });
-                row(ui, "Opacity", |ui| {
-                    if ui.add(egui::Slider::new(&mut src.opacity, 0.0..=1.0)).changed() { self.dirty = true; }
-                });
-                ui.separator();
-                ui.label(RichText::new("Posisi landscape 16:9 (0–1)").size(12.0).color(MUTED));
-                for (label, field) in [
-                    ("X", &mut src.x),
-                    ("Y", &mut src.y),
-                    ("Lebar", &mut src.w),
-                    ("Tinggi", &mut src.h),
-                ] {
-                    row(ui, label, |ui| {
-                        if ui.add(egui::Slider::new(field, 0.0..=1.0)).changed() { self.dirty = true; }
-                    });
-                }
-                ui.label(RichText::new("Posisi portrait 9:16 (lebar 0 = otomatis dari landscape)").size(12.0).color(MUTED));
-                for (label, field) in [
-                    ("X portrait", &mut src.px),
-                    ("Y portrait", &mut src.py),
-                    ("Lebar portrait", &mut src.pw),
-                    ("Tinggi portrait", &mut src.ph),
-                ] {
-                    row(ui, label, |ui| {
-                        if ui.add(egui::Slider::new(field, 0.0..=1.0)).changed() { self.dirty = true; }
-                    });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(self.tr2("Server URL (auto-filled from your account; manual entry = alternative path)", "Server URL (terisi otomatis dari akunmu; isi manual = jalur alternatif)")).size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.rtmp_url);
+                ui.label(
+                    egui::RichText::new(self.tr2("Stream key (auto-filled, session only, never saved or logged)", "Stream key (terisi otomatis, hanya sesi ini, tidak disimpan/dicatat)"))
+                        .size(11.5)
+                        .color(DIM),
+                );
+                ui.add(egui::TextEdit::singleline(&mut self.stream_key).password(true));
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Go LIVE").color(egui::Color32::WHITE),
+                        )
+                        .fill(RED),
+                    )
+                    .clicked()
+                {
+                    self.toggle_stream();
                 }
             });
-        self.properties_open = open;
-        if pending_browser_refresh.is_some() {
-            self.browser_refresh_request = pending_browser_refresh;
-        }
-        if let Some(msg) = pending_log {
-            self.log(msg);
+        if !open {
+            self.show_manage_broadcast = false;
         }
     }
 
-    fn filters_window(&mut self, ctx: &egui::Context) {
-        if !self.filters_open {
-            return;
-        }
-        let mut open = self.filters_open;
-        let scene_id = self.selected_scene_id();
-        egui::Window::new("Filters Source")
+    fn boost_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Boost")
             .open(&mut open)
             .collapsible(false)
             .default_width(420.0)
             .show(ctx, |ui| {
-                let Some(sel) = self.state.selected_source_id else {
-                    ui.label(RichText::new("Tidak ada source terpilih.").color(MUTED));
-                    return;
-                };
-                let Some(scene) = self.state.scene_mut(scene_id) else { return };
-                let Some(src) = scene.sources.iter_mut().find(|s| s.id == sel) else {
-                    ui.label(RichText::new("Source tidak ditemukan.").color(MUTED));
-                    return;
-                };
-                ui.label(RichText::new(format!("Filter untuk \"{}\"", src.name)).strong().color(TEXT));
-                if src.locked {
-                    ui.label(RichText::new("Source terkunci — buka kunci di Properties untuk mengubah filter.").color(AMBER));
-                    return;
+                ui.label(
+                    egui::RichText::new(
+                        "Boost/promotion is a paid, eligibility-gated platform feature. AdiLive shows your real platform status and cannot bypass payment or eligibility.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                if ui.button("Check Boost Status").clicked() {
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            self.boost_status = match platform::boost_status(sess) {
+                                Ok(msg) => msg,
+                                Err(e) => e,
+                            };
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.boost_status = "Sign in first.".into();
+                        }
+                    }
                 }
-                row(ui, "Brightness", |ui| {
-                    if ui.add(egui::Slider::new(&mut src.filter_brightness, -0.5..=0.5)).changed() { self.dirty = true; }
+                if !self.boost_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.boost_status).size(11.5).color(TEXT));
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Boost LIVE plan").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(
+                        "Eligibility: 18+ and at least 1,000 followers for LIVE Boost. AdiLive prepares your plan and hands you to the official Promote page; you confirm and pay there yourself. No session is sent anywhere.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Budget (minor units, e.g. cents)", "Anggaran (satuan minor, mis. sen)"));
+                    ui.add(egui::TextEdit::singleline(&mut self.boost_budget).desired_width(90.0));
                 });
-                ui.label(RichText::new("Brightness langsung terlihat di kanvas.").size(11.0).color(MUTED));
-                if small_btn(ui, "Reset filter") {
-                    src.filter_brightness = 0.0;
-                    self.dirty = true;
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Duration (minutes)", "Durasi (menit)"));
+                    ui.add(egui::DragValue::new(&mut self.boost_duration_min).range(10..=10080));
+                    ui.checkbox(&mut self.boost_use_pack, "Promotion pack");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("Type {} to confirm", platform::BOOST_CONFIRM_PHRASE));
+                    ui.add(egui::TextEdit::singleline(&mut self.boost_confirm).desired_width(90.0));
+                });
+                if ui.button(self.tr2("Prepare Boost (official page)", "Siapkan Boost (halaman resmi)")).clicked() {
+                    let budget_minor: u64 = self.boost_budget.trim().parse().unwrap_or(0);
+                    let plan = platform::BoostPlan {
+                        goal: platform::BoostGoal::BoostLiveViews,
+                        budget_minor,
+                        currency: "USD".into(),
+                        duration_minutes: self.boost_duration_min,
+                        audience: platform::BoostAudience {
+                            location: String::new(),
+                            interests: Vec::new(),
+                            age_min: Some(18),
+                            gender: String::new(),
+                        },
+                        use_promotion_pack: self.boost_use_pack,
+                    };
+                    match platform::BoostPurchaseConfirmation::new(plan, &self.boost_confirm) {
+                        Ok(confirmation) => {
+                            let handoff = platform::boost_purchase_handoff(&confirmation);
+                            self.boost_handoff = format!(
+                                "{}\n{}\n{}",
+                                handoff.summary,
+                                handoff.steps.join("\n"),
+                                handoff.official_url
+                            );
+                            open_url(&handoff.official_url);
+                        }
+                        Err(e) => self.boost_handoff = e,
+                    }
+                }
+                if !self.boost_handoff.is_empty() {
+                    ui.label(egui::RichText::new(&self.boost_handoff).size(11.5).color(TEXT));
+                }
+                if ui.button(self.tr2("Open Promote in Browser", "Buka Promote di Browser")).clicked() {
+                    open_url(platform::BOOST_OFFICIAL_WEB_URL);
                 }
             });
-        self.filters_open = open;
+        if !open {
+            self.show_boost = false;
+        }
     }
 
-    fn add_source_window(&mut self, ctx: &egui::Context) {
-        if !self.add_source_open {
-            return;
-        }
-        let mut open = self.add_source_open;
-        let scene_id = if self.state.studio_mode {
-            self.state.preview_scene_id
-        } else {
-            self.state.program_scene_id
-        };
-        egui::Window::new(self.tr("Tambah Source", "Add Source"))
+    fn account_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("Account", "Akun"))
             .open(&mut open)
             .collapsible(false)
-            .default_width(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(400.0)
             .show(ctx, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.add_source_search)
-                        .hint_text("Cari source…")
-                        .desired_width(480.0),
-                );
-                ui.add_space(6.0);
-                let query = self.add_source_search.to_ascii_lowercase();
-                let mut chosen: Option<SourceKind> = None;
-                egui::Grid::new("add-source-grid")
-                    .num_columns(3)
-                    .spacing(Vec2::new(8.0, 8.0))
-                    .show(ui, |ui| {
-                        let mut col = 0;
-                        for kind in SourceKind::all() {
-                            if kind == SourceKind::PhoneCast {
-                                continue; // belum ada jalur cast nyata
-                            }
-                            if !query.is_empty()
-                                && !kind.label().to_ascii_lowercase().contains(&query)
-                            {
-                                continue;
-                            }
-                            if ui
-                                .add_sized(
-                                    Vec2::new(155.0, 44.0),
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "[{}]\n{}",
-                                            kind.badge(),
-                                            kind.label()
-                                        ))
-                                        .size(12.5)
-                                        .color(TEXT),
-                                    )
-                                    .fill(CARD)
-                                    .stroke(Stroke::new(1.0_f32, BORDER)),
-                                )
-                                .clicked()
-                            {
-                                chosen = Some(kind);
-                            }
-                            col += 1;
-                            if col % 3 == 0 {
-                                ui.end_row();
-                            }
+                match &self.session {
+                    Some(sess) if sess.is_logged_in() => {
+                        ui.label(
+                            egui::RichText::new(format!("@{}", sess.username))
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if !sess.display_name.is_empty() {
+                            ui.label(egui::RichText::new(&sess.display_name).color(DIM));
                         }
-                    });
-                if let Some(kind) = chosen {
-                    self.state.add_source(scene_id, kind);
-                    self.mark_dirty();
-                    self.add_source_open = false;
-                    self.log(format!("Source {} ditambahkan.", kind.label()));
+                        ui.label(
+                            egui::RichText::new(
+                                "Session stored only on this PC (protected). Unofficial client risk applies.",
+                            )
+                            .size(11.5)
+                            .color(AMBER),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr2("Refresh Account", "Segarkan Akun")).clicked() {
+                                if let Some(mut sess) = self.session.clone() {
+                                    match platform::fetch_account(&mut sess) {
+                                        Ok(name) => {
+                                            let _ = platform::save_session(&sess);
+                                            self.session = Some(sess);
+                                            self.account_status = format!("Signed in as {name}");
+                                        }
+                                        Err(e) => self.account_status = e,
+                                    }
+                                }
+                            }
+                            if ui.button(self.tr2("Switch Account", "Ganti Akun")).clicked() {
+                                platform::delete_session();
+                                self.session = None;
+                                self.live.disconnect();
+                                self.show_account = false;
+                                self.show_signin = true;
+                            }
+                            if ui.button(self.tr2("Log Out", "Keluar")).clicked() {
+                                platform::delete_session();
+                                self.session = None;
+                                self.live.disconnect();
+                                self.show_account = false;
+                                self.notice =
+                                    Some("Logged out. Session deleted from this PC.".into());
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.label(self.tr2("Not signed in.", "Belum masuk."));
+                        if ui.button("Sign In").clicked() {
+                            self.show_account = false;
+                            self.show_signin = true;
+                        }
+                    }
                 }
-                ui.label(RichText::new("Kamera/game/window/display/capture card: capture ffmpeg asli. Browser: Chromium bawaan, halaman asli. Image: file gambar asli.").size(11.0).color(MUTED));
+                if !self.account_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.account_status).size(11.5).color(DIM));
+                }
             });
-        self.add_source_open = open && self.add_source_open;
+        if !open {
+            self.show_account = false;
+        }
     }
 
-    fn soundboard_window(&mut self, ctx: &egui::Context) {
-        if !self.soundboard_open {
-            return;
-        }
-        let mut open = self.soundboard_open;
+    fn soundboard_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
         egui::Window::new("Soundboard")
             .open(&mut open)
             .collapsible(false)
-            .default_width(460.0)
+            .default_width(520.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Klik pad = bunyi instan hasil sintesis lokal via ffplay bawaan.").size(12.0).color(MUTED));
-                const PADS: [&str; 6] = ["GG!", "Tepuk Tangan", "Horn", "Wow!", "Boom", "Rimshot"];
-                let colors = [PRIMARY, LIVE_RED, GREEN, AMBER, Color32::from_rgb(0x7C, 0x3A, 0xED), Color32::from_rgb(0x0E, 0xA5, 0xB7)];
-                let mut clicked: Option<usize> = None;
-                egui::Grid::new("soundboard-grid")
-                    .num_columns(3)
-                    .spacing(Vec2::new(8.0, 8.0))
-                    .show(ui, |ui| {
-                        for (i, name) in PADS.iter().enumerate() {
-                            let flash = self.pad_flash[i]
-                                .map(|t| t.elapsed() < Duration::from_millis(350))
-                                .unwrap_or(false);
-                            if ui
-                                .add_sized(
-                                    Vec2::new(135.0, 64.0),
-                                    egui::Button::new(
-                                        RichText::new(*name).strong().color(TEXT),
-                                    )
-                                    .fill(if flash { TEXT } else { colors[i] }),
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(i);
-                            }
-                            if i % 3 == 2 {
-                                ui.end_row();
-                            }
+                ui.label(
+                    egui::RichText::new(
+                        "WAV clips (PCM 16/24-bit or float) mixed into recording and stream output.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.add_space(6.0);
+                while self.profile.soundboard.len() < 12 {
+                    let n = self.profile.soundboard.len() + 1;
+                    self.profile.soundboard.push(model::SoundPad {
+                        name: format!("Pad {n}"),
+                        path: String::new(),
+                        volume: 0.8,
+                    });
+                }
+                let mut play: Option<usize> = None;
+                let play_lbl = self.tr2("Play", "Putar");
+                for (i, pad) in self.profile.soundboard.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [90.0, 22.0],
+                            egui::TextEdit::singleline(&mut pad.name),
+                        );
+                        ui.add_sized(
+                            [220.0, 22.0],
+                            egui::TextEdit::singleline(&mut pad.path)
+                                .hint_text("C:\\sounds\\clip.wav"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pad.volume, 0.0..=1.5)
+                                .show_value(false),
+                        );
+                        if ui.button(play_lbl).clicked() {
+                            play = Some(i);
                         }
                     });
-                if let Some(i) = clicked {
-                    self.play_pad(i);
                 }
+                if let Some(i) = play {
+                    let pad = self.profile.soundboard[i].clone();
+                    match audio::play_soundboard(&self.audio_state, &pad.path, pad.volume) {
+                        Ok(secs) => {
+                            self.notice =
+                                Some(format!("Playing {} ({:.1}s) into the mix.", pad.name, secs))
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Stop").clicked() {
+                        audio::stop_soundboard(&self.audio_state);
+                    }
+                    if ui.button(self.tr2("Close", "Tutup")).clicked() {
+                        self.show_soundboard = false;
+                    }
+                });
             });
-        self.soundboard_open = open;
+        if !open {
+            self.show_soundboard = false;
+        }
     }
 
-    fn remote_window(&mut self, ctx: &egui::Context) {
-        if !self.remote_open {
-            return;
-        }
-        let mut open = self.remote_open;
-        egui::Window::new("Remote Control + QR")
+    fn add_source_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(format!("Add {}", self.add_kind.label()))
             .open(&mut open)
             .collapsible(false)
             .default_width(420.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                if self.remote.is_none() {
-                    ui.label(RichText::new("Kendali AdiLive dari HP di jaringan Wi-Fi yang sama. Server lokal dilindungi token di URL/QR.").color(MUTED));
-                    if fill_btn(ui, "Nyalakan remote", PRIMARY) {
-                        match extras::RemoteServer::start(self.state.settings.remote_port) {
-                            Ok(server) => {
-                                self.log(format!("Remote aktif: {}", server.url));
-                                self.remote = Some(server);
-                            }
-                            Err(e) => self.log(e),
-                        }
-                    }
-                } else {
-                    let url = self.remote.as_ref().unwrap().url.clone();
-                    ui.label(RichText::new("Pindai QR dari HP:").color(TEXT));
-                    if let Some(modules) = extras::qr_modules(&url) {
-                        let size = 220.0;
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, egui::CornerRadius::same(6), Color32::WHITE);
-                        let n = modules.len() as f32;
-                        let cell = size / (n + 2.0);
-                        for (y, row) in modules.iter().enumerate() {
-                            for (x, dark) in row.iter().enumerate() {
-                                if *dark {
-                                    let min = Pos2::new(
-                                        rect.min.x + (x as f32 + 1.0) * cell,
-                                        rect.min.y + (y as f32 + 1.0) * cell,
-                                    );
-                                    painter.rect_filled(
-                                        Rect::from_min_size(min, Vec2::new(cell, cell)),
-                                        egui::CornerRadius::ZERO,
-                                        Color32::BLACK,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ui.label(RichText::new(&url).size(12.0).color(MUTED));
-                    ui.horizontal(|ui| {
-                        if small_btn(ui, "Salin URL") {
-                            ui.ctx().copy_text(url.clone());
-                            self.log("URL remote disalin.");
-                        }
-                        if fill_btn(ui, "Matikan remote", LIVE_MUTED) {
-                            self.remote = None;
-                            self.log("Remote dimatikan.");
-                        }
-                    });
-                    ui.label(RichText::new("Siapa pun di jaringanmu yang punya URL+token bisa menekan tombol remote. Matikan bila tidak dipakai.").size(11.0).color(AMBER));
-                }
-            });
-        self.remote_open = open;
-    }
-
-    fn diagnostics_window(&mut self, ctx: &egui::Context) {
-        if !self.diagnostics_open {
-            return;
-        }
-        let mut open = self.diagnostics_open;
-        egui::Window::new("Diagnostik")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                let enc_fps = self.recorder.as_ref().and_then(|r| {
-                    let e = r.elapsed().as_secs_f32();
-                    if e > 0.5 {
-                        Some(r.frames() as f32 / e)
-                    } else {
-                        None
-                    }
-                });
-                let live_label = match self.live {
-                    LiveState::Offline => "Offline",
-                    LiveState::LiveLocal => "LIVE lokal",
-                    LiveState::Paused => "LIVE dijeda",
-                };
-                let report = extras::diag_report(
-                    self.cpu_percent,
-                    self.fps_ema,
-                    enc_fps,
-                    live_label,
-                    self.recorder.is_some(),
-                );
-                ui.label(RichText::new(&report).size(12.5).color(TEXT));
-                ui.horizontal(|ui| {
-                    if small_btn(ui, "Salin laporan") {
-                        ui.ctx().copy_text(report.clone());
-                        self.log("Laporan diagnostik disalin.");
-                    }
-                    if small_btn(ui, "Tulis adilive_diag.log") {
-                        let path = self.data_dir.join("adilive_diag.log");
-                        let _ = std::fs::create_dir_all(&self.data_dir);
-                        match std::fs::write(&path, &report) {
-                            Ok(()) => self.log(format!("Diagnostik ditulis ke {}", path.display())),
-                            Err(e) => self.log(format!("Gagal menulis diagnostik: {e}")),
-                        }
-                    }
-                });
-                ui.separator();
-                ui.label(RichText::new("Log aplikasi").size(12.0).color(MUTED));
-                egui::ScrollArea::vertical()
-                    .id_salt("diag-log")
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        for line in self.log.iter().rev().take(40) {
-                            ui.label(RichText::new(line).size(11.0).color(MUTED));
-                        }
-                    });
-            });
-        self.diagnostics_open = open;
-    }
-
-    fn tutorial_window(&mut self, ctx: &egui::Context) {
-        if !self.tutorial_open {
-            return;
-        }
-        let mut open = self.tutorial_open;
-        egui::Window::new("Tutorial AdiLive")
-            .open(&mut open)
-            .collapsible(false)
-            .default_size(Vec2::new(780.0, 480.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                let sections: [(&str, &str); 8] = [
-                    ("Mulai Cepat", "Pilih scene di dock Scenes, tambah source dengan tombol +, atur posisi dengan drag di kanvas, lalu Mulai LIVE lokal dari Controls. Ingat: TikTok MediaSDK belum terhubung, jadi LIVE saat ini lokal."),
-                    ("Dual Canvas", "Kanvas kiri 16:9, kanan 9:16. Tab Landscape/Portrait memilih kanvas yang diedit; Copy Layout menyalin posisi landscape ke portrait. Mode Studio menampilkan Preview | Transition | Program."),
-                    ("Atur Audio", "Dock Audio Mixer: perangkat asli via ffmpeg, slider gain dB, mute, balance, monitor, filter per channel. VU meter dari level PCM perangkat. Channel dipilih dari daftar perangkat terdeteksi."),
-                    ("Kamera & Perangkat", "Menu Kamera & Perangkat membuka daftar kamera/audio/jendela asli. Kamera/capture card via DirectShow, display/game layar penuh via gdigrab, Window Capture mengikuti judul jendela nyata dan mencoba lagi otomatis. Browser memakai Chromium bawaan; Image memakai file gambar asli."),
-                    ("Pause LIVE", "Saat LIVE lokal, tombol Pause LIVE menampilkan layar jeda di Program dan memute audio program. Lanjutkan LIVE untuk kembali."),
-                    ("Goody Bag", "Tab Goody di Live Feed: undian lokal memakai saldo poin lokal AdiLive, peserta masuk dari chat lokal/manual, lalu Undi Pemenang. Ini bukan koin/API TikTok dan pemenang tidak menerima koin TikTok."),
-                    ("Rekaman & Klip Segmen", "Mulai rekam menulis MP4/WebM via ffmpeg: canvas + capture/browser/image asli + teks/chat + audio mixer. Klip segmen merekam sejak tombol dinyalakan; Simpan klip memfinalisasi segmen itu lalu mulai segmen baru."),
-                    ("Remote QR", "Menu Remote menyalakan server lokal + QR. Pindai dari HP di Wi-Fi yang sama untuk LIVE/Rekam/Pause/Scene/Transition/Klip. URL berisi token — jangan dibagikan."),
-                ];
-                let mut selected = ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::new("tutorial-topic"))).unwrap_or(0).min(sections.len()-1);
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        for (i, (topic, _)) in sections.iter().enumerate() {
-                            if ui.selectable_label(selected == i, RichText::new(*topic).size(13.0)).clicked() {
-                                selected = i;
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("tutorial-topic"), i));
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(sections[selected].0).strong().size(18.0).color(TEXT));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(sections[selected].1).size(14.0).color(MUTED));
-                    });
-                });
-            });
-        self.tutorial_open = open;
-    }
-
-    fn import_window(&mut self, ctx: &egui::Context) {
-        if !self.import_open {
-            return;
-        }
-        let mut open = self.import_open;
-        egui::Window::new("Impor OBS / Backup Profil")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                section_title(ui, "Impor scene collection OBS (JSON)");
-                ui.label(RichText::new("Scene hasil impor ditambahkan, profil lama tidak ditimpa.").size(11.5).color(MUTED));
-                row(ui, "Path file OBS JSON", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(340.0));
-                });
-                if fill_btn(ui, "Impor dari OBS", PRIMARY) {
-                    let path = self.import_path.trim().to_string();
-                    match std::fs::read_to_string(&path) {
-                        Ok(json) => match extras::import_obs_collection(&json, &mut self.state) {
-                            Ok(report) => {
-                                self.mark_dirty();
-                                self.log(format!(
-                                    "Impor OBS \"{}\" selesai: {} scene, {} source, {} dilewati.",
-                                    report.collection_name, report.scenes, report.sources, report.skipped
-                                ));
-                            }
-                            Err(e) => self.log(format!("Impor OBS gagal: {e}")),
-                        },
-                        Err(e) => self.log(format!("Gagal membaca {path}: {e}")),
-                    }
-                }
-                ui.separator();
-                section_title(ui, "Backup / restore profil AdiLive (JSON)");
-                row(ui, "Path backup", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.export_path).desired_width(340.0));
-                });
-                ui.horizontal(|ui| {
-                    if small_btn(ui, "Ekspor backup") {
-                        let path = if self.export_path.trim().is_empty() {
-                            self.data_dir.join("adilive-backup.json")
-                        } else {
-                            PathBuf::from(self.export_path.trim())
-                        };
-                        match model::save_state(&self.state, &path) {
-                            Ok(()) => self.log(format!("Backup profil ditulis ke {}", path.display())),
-                            Err(e) => self.log(e),
-                        }
-                    }
-                    if small_btn(ui, "Restore backup") {
-                        let path = PathBuf::from(self.export_path.trim());
-                        match model::load_state(&path) {
-                            Ok(Some(state)) => {
-                                self.state = state;
-                                self.mark_dirty();
-                                self.log(format!("Profil direstore dari {}", path.display()));
-                            }
-                            Ok(None) => self.log("File backup tidak ditemukan."),
-                            Err(e) => self.log(e),
-                        }
-                    }
-                });
-            });
-        self.import_open = open;
-    }
-
-    fn devices_window(&mut self, ctx: &egui::Context) {
-        if !self.devices_open {
-            return;
-        }
-        let mut open = self.devices_open;
-        let lists = self.device_lists.clone();
-        let audio_devices = self.audio_engine.devices();
-        egui::Window::new(self.tr("Kamera & Perangkat", "Camera & Devices"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Capture asli via ffmpeg bawaan AdiLive: kamera/capture card DirectShow, layar/game gdigrab desktop, window menurut judul. Klik perangkat untuk menambah source ke scene Preview.").size(12.0).color(MUTED));
-                let scene_id = self.state.preview_scene_id;
-                let mut add: Option<(SourceKind, String, String)> = None;
-                section_title(ui, "Kamera / capture card");
-                if lists.video.is_empty() {
-                    ui.label(RichText::new("Tidak ada kamera terdeteksi. Colok kamera lalu Refresh.").color(AMBER));
-                }
-                for dev in &lists.video {
-                    if ui.add_sized(Vec2::new(ui.available_width(), 28.0),
-                        egui::Button::new(RichText::new(format!("+ Kamera — {dev}")).color(TEXT)).fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))).clicked() {
-                        add = Some((SourceKind::Camera, dev.clone(), dev.clone()));
-                    }
-                }
-                section_title(ui, "Layar / game / window");
+                ui.label(egui::RichText::new("Source type").size(11.5).color(DIM));
                 ui.horizontal_wrapped(|ui| {
-                    if small_btn(ui, "+ Display Capture (layar utama)") {
-                        add = Some((SourceKind::DisplayCapture, "desktop".into(), "Display Capture".into()));
-                    }
-                    if small_btn(ui, "+ Game Capture (layar/game aktif)") {
-                        add = Some((SourceKind::GameCapture, "desktop".into(), "Game Capture".into()));
+                    for kind in SourceKind::all() {
+                        let active = self.add_kind == kind;
+                        let btn = egui::Button::new(kind.label()).fill(if active {
+                            BLUE
+                        } else {
+                            PANEL2
+                        });
+                        if ui.add(btn).clicked() {
+                            self.add_kind = kind;
+                            self.add_name = kind.label().to_string();
+                            self.add_device_id = match kind {
+                                SourceKind::DisplayCapture => capture::list_monitors()
+                                    .first()
+                                    .map(|d| d.id.clone())
+                                    .unwrap_or_default(),
+                                SourceKind::WindowCapture | SourceKind::GameCapture => {
+                                    capture::list_windows()
+                                        .first()
+                                        .map(|d| d.id.clone())
+                                        .unwrap_or_default()
+                                }
+                                SourceKind::Camera => capture::list_cameras()
+                                    .first()
+                                    .map(|d| d.id.clone())
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                        }
                     }
                 });
-                for title in lists.windows.iter().take(12) {
-                    if ui.add_sized(Vec2::new(ui.available_width(), 26.0),
-                        egui::Button::new(RichText::new(format!("+ Window — {}", truncate(title, 64))).color(TEXT)).fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))).clicked() {
-                        add = Some((SourceKind::WindowCapture, title.clone(), title.clone()));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Name").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.add_name);
+                let devices = match self.add_kind {
+                    SourceKind::DisplayCapture => Some(capture::list_monitors()),
+                    SourceKind::WindowCapture | SourceKind::GameCapture => {
+                        Some(capture::list_windows())
+                    }
+                    SourceKind::Camera => Some(capture::list_cameras()),
+                    _ => None,
+                };
+                if matches!(
+                    self.add_kind,
+                    SourceKind::Image
+                        | SourceKind::ImageSlideshow
+                        | SourceKind::Media
+                        | SourceKind::Browser
+                        | SourceKind::MobileCast
+                        | SourceKind::NestedScene
+                ) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(match self.add_kind {
+                            SourceKind::Image => "Image path (PNG/JPEG)",
+                            SourceKind::ImageSlideshow => {
+                                "Slideshow folder (PNG/JPEG, changes every 5s)"
+                            }
+                            SourceKind::Media => "Media file (MP4/MOV/MKV/WebM/AVI/WAV)",
+                            SourceKind::Browser => "URL (rendered by system Edge, see Properties)",
+                            SourceKind::MobileCast => "RTMP ingest port (default 1935)",
+                            _ => "Scene name to nest",
+                        })
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    if self.add_kind == SourceKind::MobileCast && self.add_device_id.is_empty() {
+                        self.add_device_id = "1935".into();
+                    }
+                    ui.text_edit_singleline(&mut self.add_device_id);
+                }
+                if let Some(devices) = devices {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(match self.add_kind {
+                            SourceKind::DisplayCapture => "Display",
+                            SourceKind::WindowCapture => "Window",
+                            SourceKind::GameCapture => "Game window",
+                            _ => "Camera",
+                        })
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    if devices.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No device detected. Connect one and reopen this dialog.",
+                            )
+                            .color(AMBER)
+                            .size(12.0),
+                        );
+                    } else {
+                        let current = devices
+                            .iter()
+                            .find(|d| d.id == self.add_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| devices[0].name.clone());
+                        egui::ComboBox::from_id_salt("add_device")
+                            .selected_text(current)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for d in &devices {
+                                    ui.selectable_value(
+                                        &mut self.add_device_id,
+                                        d.id.clone(),
+                                        &d.name,
+                                    );
+                                }
+                            });
                     }
                 }
-                section_title(ui, "Audio");
-                if audio_devices.is_empty() {
-                    ui.label(RichText::new("Tidak ada perangkat audio terdeteksi.").color(AMBER));
-                }
-                let mut add_channel: Option<String> = None;
-                for dev in &audio_devices {
-                    if ui.add_sized(Vec2::new(ui.available_width(), 26.0),
-                        egui::Button::new(RichText::new(format!("+ Channel mixer — {} ({})", dev.name, dev.backend.as_str())).color(TEXT)).fill(CARD).stroke(Stroke::new(1.0_f32, BORDER))).clicked() {
-                        add_channel = Some(dev.name.clone());
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.add_visible, "Make source visible");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr2("Cancel", "Batal")).clicked() {
+                        self.show_add_source = false;
                     }
-                }
-                if let Some(name) = add_channel {
-                    let id = self.state.alloc_id();
-                    self.state.mixer.push(AudioChannel::new(id, &truncate(&name, 24), &name));
-                    self.mark_dirty();
-                    self.log(format!("Channel mixer ditambahkan: {name}"));
-                }
-                if let Some((kind, device, name)) = add {
-                    if let Some(id) = self.state.add_source(scene_id, kind) {
-                        if let Some(scene) = self.state.scene_mut(scene_id) {
-                            if let Some(src) = scene.sources.iter_mut().find(|x| x.id == id) {
-                                src.device = device;
-                                src.name = truncate(&name, 40);
+                    let can_add = match self.add_kind {
+                        SourceKind::MobileCast
+                        | SourceKind::IphoneUsb
+                        | SourceKind::Guest
+                        | SourceKind::Chatbox
+                        | SourceKind::Counter => true,
+                        _ => !self.add_kind.is_capture() || !self.add_device_id.trim().is_empty(),
+                    };
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(
+                                egui::RichText::new("Add").color(egui::Color32::WHITE),
+                            )
+                            .fill(BLUE),
+                        )
+                        .clicked()
+                    {
+                        let mut src = self.profile.new_source(self.add_kind);
+                        if !self.add_name.trim().is_empty() {
+                            src.name = self.add_name.trim().to_string();
+                        }
+                        match self.add_kind {
+                            SourceKind::Image | SourceKind::ImageSlideshow => {
+                                src.image_path = self.add_device_id.trim().to_string();
+                            }
+                            SourceKind::Media | SourceKind::Browser | SourceKind::PluginOverlay => {
+                                src.media_path = self.add_device_id.trim().to_string();
+                            }
+                            SourceKind::NestedScene => {
+                                src.scene_ref = self.add_device_id.trim().to_string();
+                            }
+                            _ => {
+                                src.device_id = self.add_device_id.clone();
                             }
                         }
-                        self.mark_dirty();
-                        self.log(format!("Source {} ditambahkan, capture ffmpeg bawaan dimulai.", kind.label()));
+                        src.visible = self.add_visible;
+                        let id = src.id;
+                        self.active_scene_mut().sources.push(src);
+                        self.selected_source = Some(id);
+                        self.sync_providers();
+                        self.show_add_source = false;
                     }
-                }
-                ui.separator();
-                if small_btn(ui, "Refresh devices") {
-                    self.refresh_devices();
-                }
-                ui.label(RichText::new(&self.device_status).size(12.0).color(MUTED));
+                });
             });
-        self.devices_open = open;
+        if !open {
+            self.show_add_source = false;
+        }
     }
 
-    fn summary_window(&mut self, ctx: &egui::Context) {
-        if !self.show_summary {
+    fn properties_dialog(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.selected().cloned() else {
+            self.show_properties = false;
             return;
-        }
-        let mut open = self.show_summary;
-        egui::Window::new("Ringkasan Sesi LIVE")
+        };
+        let mut open = true;
+        egui::Window::new(format!("Properties - {}", src.name))
             .open(&mut open)
             .collapsible(false)
-            .default_width(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(420.0)
             .show(ctx, |ui| {
-                if let Some(s) = &self.summary {
-                    egui::Grid::new("summary-grid")
-                        .num_columns(3)
-                        .spacing(Vec2::new(18.0, 10.0))
-                        .show(ui, |ui| {
-                            let cells = [
-                                ("Durasi", fmt_duration(s.duration_secs)),
-                                ("Puncak Penonton", s.peak_viewers.to_string()),
-                                ("Total Like", s.total_likes.to_string()),
-                                ("Total Koin Gift", s.total_coins.to_string()),
-                                ("Pengikut Baru", s.new_followers.to_string()),
-                                ("Share", s.shares.to_string()),
-                            ];
-                            for (i, (label, value)) in cells.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(value).size(20.0).strong().color(TEXT));
-                                    ui.label(RichText::new(*label).size(11.5).color(MUTED));
-                                });
-                                if i % 3 == 2 {
-                                    ui.end_row();
+                let mut name = src.name.clone();
+                ui.label(egui::RichText::new("Name").size(11.5).color(DIM));
+                if ui.text_edit_singleline(&mut name).changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.name = name;
+                    }
+                }
+                match src.kind {
+                    SourceKind::Color => {
+                        let mut color =
+                            egui::Color32::from_rgb(src.color[0], src.color[1], src.color[2]);
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Color", "Warna"));
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.color = [color.r(), color.g(), color.b()];
                                 }
                             }
                         });
-                    if !s.top_gifters.is_empty() {
-                        ui.separator();
-                        ui.label(RichText::new("Top Pemberi Gift").strong().color(TEXT));
-                        for (user, coins) in &s.top_gifters {
-                            ui.label(RichText::new(format!("• {user} — {coins} koin")).color(MUTED));
+                    }
+                    SourceKind::Text => {
+                        let mut text = src.text.clone();
+                        ui.label(egui::RichText::new("Text").size(11.5).color(DIM));
+                        if ui.text_edit_multiline(&mut text).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                s.text = text;
+                            }
                         }
-                    }
-                    ui.label(RichText::new("Angka dari sesi LIVE lokal (simulasi feed), bukan data TikTok.").size(11.0).color(AMBER));
-                    if small_btn(ui, "Salin Ringkasan") {
-                        let text = format!(
-                            "Ringkasan LIVE AdiLive — Durasi {}, Puncak penonton {}, Like {}, Koin gift {}, Pengikut baru {}, Share {}",
-                            fmt_duration(s.duration_secs),
-                            s.peak_viewers,
-                            s.total_likes,
-                            s.total_coins,
-                            s.new_followers,
-                            s.shares
-                        );
-                        ui.ctx().copy_text(text);
-                        self.log("Ringkasan sesi disalin.");
-                    }
-                }
-            });
-        self.show_summary = open;
-    }
-
-    fn update_popup_window(&mut self, ctx: &egui::Context) {
-        let Some(info) = self.update_popup.clone() else {
-            return;
-        };
-        egui::Window::new("Pembaruan AdiLive tersedia")
-            .collapsible(false)
-            .default_width(480.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Versi baru {} tersedia (kamu v{}).",
-                        info.tag,
-                        model::VERSION
-                    ))
-                    .strong()
-                    .color(TEXT),
-                );
-                if !info.name.is_empty() {
-                    ui.label(RichText::new(&info.name).color(MUTED));
-                }
-                if !info.notes.trim().is_empty() {
-                    egui::ScrollArea::vertical()
-                        .id_salt("update-notes")
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(truncate(&info.notes, 2000)).size(12.0).color(MUTED));
+                        let mut size = src.font_size;
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Font size", "Ukuran font"));
+                            if ui.add(egui::Slider::new(&mut size, 12.0..=160.0)).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.font_size = size;
+                                }
+                            }
                         });
-                }
-                ui.horizontal(|ui| {
-                    if fill_btn(ui, "Buka halaman rilis", PRIMARY) {
-                        let url = if info.html_url.is_empty() {
-                            updater::releases_page(&self.state.settings.repo)
-                        } else {
-                            info.html_url.clone()
-                        };
-                        if let Err(e) = updater::open_url(&url) {
-                            self.log(e);
+                        let mut color = egui::Color32::from_rgb(
+                            src.text_color[0],
+                            src.text_color[1],
+                            src.text_color[2],
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Text color", "Warna teks"));
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.text_color = [color.r(), color.g(), color.b()];
+                                }
+                            }
+                        });
+                    }
+                    SourceKind::Image | SourceKind::ImageSlideshow => {
+                        let mut path = src.image_path.clone();
+                        ui.label(
+                            egui::RichText::new(if src.kind == SourceKind::Image {
+                                "Image path (PNG/JPEG)"
+                            } else {
+                                "Slideshow folder (PNG/JPEG, changes every 5s)"
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        if ui.text_edit_singleline(&mut path).changed() {
+                            self.images.invalidate(&src.image_path);
+                            if let Some(s) = self.selected_mut() {
+                                s.image_path = path;
+                            }
                         }
-                        self.update_popup = None;
+                        if !src.image_path.is_empty()
+                            && !std::path::Path::new(&src.image_path).exists()
+                        {
+                            ui.label(
+                                egui::RichText::new("File not found.")
+                                    .color(AMBER)
+                                    .size(11.5),
+                            );
+                        }
                     }
-                    if small_btn(ui, "Lewati versi ini") {
-                        self.state.settings.skipped_update_version = info.tag.clone();
-                        self.mark_dirty();
-                        self.update_popup = None;
+                    SourceKind::DisplayCapture
+                    | SourceKind::WindowCapture
+                    | SourceKind::GameCapture
+                    | SourceKind::Camera => {
+                        let devices = match src.kind {
+                            SourceKind::DisplayCapture => capture::list_monitors(),
+                            SourceKind::WindowCapture | SourceKind::GameCapture => {
+                                capture::list_windows()
+                            }
+                            _ => capture::list_cameras(),
+                        };
+                        ui.label(
+                            egui::RichText::new(match src.kind {
+                                SourceKind::GameCapture => "Window game target",
+                                SourceKind::WindowCapture => "Window target",
+                                SourceKind::DisplayCapture => "Display target",
+                                _ => "Camera device",
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        if devices.is_empty() {
+                            ui.label(egui::RichText::new("No device detected.").color(AMBER));
+                        } else {
+                            let mut device_id = src.device_id.clone();
+                            let current = devices
+                                .iter()
+                                .find(|d| d.id == device_id)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| "(not found)".into());
+                            egui::ComboBox::from_id_salt("prop_device")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for d in &devices {
+                                        ui.selectable_value(&mut device_id, d.id.clone(), &d.name);
+                                    }
+                                });
+                            if device_id != src.device_id {
+                                if let Some(s) = self.selected_mut() {
+                                    s.device_id = device_id;
+                                }
+                                self.sync_providers();
+                            }
+                        }
+                        if let Some(state) = self.providers.state(src.id) {
+                            // Always name the active method (and why
+                            // it fell back), even while a status
+                            // warning is showing.
+                            {
+                                let st = state.lock().unwrap();
+                                if !st.method.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Metode: {} - {}x{} - {:.0} FPS - {} frame diterima",
+                                            st.method,
+                                            st.width,
+                                            st.height,
+                                            st.fps,
+                                            st.frames_received
+                                        ))
+                                        .color(DIM)
+                                        .size(11.5),
+                                    );
+                                }
+                            }
+                            let (text, color) = {
+                                let st = state.lock().unwrap();
+                                let black = st
+                                    .frame
+                                    .as_ref()
+                                    .map(|f| capture::frame_is_black(f))
+                                    .unwrap_or(false);
+                                match capture::capture_status(
+                                    src.kind,
+                                    &src.device_id,
+                                    st.error.as_deref(),
+                                    st.status.as_deref(),
+                                    st.frames_received,
+                                    st.last_frame
+                                        .map(|t| t.elapsed().as_secs_f32()),
+                                    black,
+                                ) {
+                                    Some(t) => (t, AMBER),
+                                    None => (
+                                        format!(
+                                            "Live - {} - {}x{} - {:.0} FPS - {} frame diterima",
+                                            if st.method.is_empty() {
+                                                "capture"
+                                            } else {
+                                                &st.method
+                                            },
+                                            st.width,
+                                            st.height,
+                                            st.fps,
+                                            st.frames_received
+                                        ),
+                                        GREEN,
+                                    ),
+                                }
+                            };
+                            ui.label(egui::RichText::new(text).color(color).size(11.5));
+                        }
                     }
-                    if small_btn(ui, "Nanti") {
-                        self.update_popup = None;
+
+                    SourceKind::Media => {
+                        let mut path = src.media_path.clone();
+                        ui.label(egui::RichText::new("Media file (MP4/MOV/MKV/WebM/AVI/WAV)").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut path).changed() {
+                            if let Some(s) = self.selected_mut() { s.media_path = path; }
+                            self.sync_providers();
+                        }
+                        ui.horizontal(|ui| {
+                            let label = if src.media_playing { "Pause" } else { "Play" };
+                            if ui.button(label).clicked() {
+                                if let Some(s) = self.selected_mut() { s.media_playing = !s.media_playing; }
+                                self.sync_providers();
+                            }
+                            let mut loop_ = src.media_loop;
+                            if ui.checkbox(&mut loop_, "Loop").changed() {
+                                if let Some(s) = self.selected_mut() { s.media_loop = loop_; }
+                                self.sync_providers();
+                            }
+                        });
+                        let mut volume = src.media_volume;
+                        ui.horizontal(|ui| {
+                            ui.label("Volume");
+                            if ui.add(egui::Slider::new(&mut volume, 0.0..=1.5)).changed() {
+                                if let Some(s) = self.selected_mut() { s.media_volume = volume; }
+                                self.sync_providers();
+                            }
+                        });
+                        if let Some(state) = self.providers.state(src.id) {
+                            let (pos, dur, err, running) = {
+                                let st = state.lock().unwrap();
+                                (st.position, st.duration, st.error.clone(), st.running)
+                            };
+                            if let Some(err) = err {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if running {
+                                ui.label(egui::RichText::new(format!("{:.1}s / {:.1}s", pos, dur)).color(GREEN).size(11.5));
+                            }
+                            if dur > 0.0 {
+                                let mut seek = pos;
+                                if ui.add(egui::Slider::new(&mut seek, 0.0..=dur).text("Seek")).changed() {
+                                    if let Some(ctl) = self.providers.media_control(src.id) {
+                                        ctl.lock().unwrap().seek_to = Some(seek);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SourceKind::MobileCast => {
+                        let mut port = src.device_id.clone();
+                        if port.is_empty() { port = "1935".into(); }
+                        ui.label(egui::RichText::new("RTMP ingest port (phone publishes to this PC)").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut port).changed() {
+                            if let Some(s) = self.selected_mut() { s.device_id = port; }
+                            self.sync_providers();
+                        }
+                        ui.label(egui::RichText::new(format!(
+                            "In a phone RTMP app (e.g. Larix Broadcaster) set URL rtmp://<this-pc-ip>:{}/live/cast - same Wi-Fi/LAN. Standard RTMP, not a private protocol.",
+                            if src.device_id.is_empty() { "1935" } else { &src.device_id }
+                        )).size(11.5).color(DIM));
+                        let mut volume = src.media_volume;
+                        ui.horizontal(|ui| {
+                            ui.label("Volume");
+                            if ui.add(egui::Slider::new(&mut volume, 0.0..=1.5)).changed() {
+                                if let Some(s) = self.selected_mut() { s.media_volume = volume; }
+                                self.sync_providers();
+                            }
+                        });
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if st.running {
+                                ui.label(egui::RichText::new(format!("Phone connected - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::IphoneUsb => {
+                        ui.label(egui::RichText::new(self.tr2(
+                            "CoreDevice display stream (iOS 17.4+, Developer Mode, Trust, Apple Devices/iTunes installed by you).",
+                            "CoreDevice display stream (iOS 17.4+, Developer Mode, Trust, Apple Devices/iTunes kamu pasang sendiri).",
+                        )).size(11.5).color(DIM));
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if st.running {
+                                ui.label(egui::RichText::new(format!("Live - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            } else if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::Browser => {
+                        let mut url = src.media_path.clone();
+                        ui.label(egui::RichText::new("Browser Source URL").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut url).changed() {
+                            if let Some(s) = self.selected_mut() { s.media_path = url; }
+                            self.sync_providers();
+                        }
+                        ui.label(egui::RichText::new(
+                            "Tradeoff: modern JS widgets need a browser engine, so this isolated source renders with system Microsoft Edge (Chromium). AdiLive UI/core stays native Rust, no Electron/WebView. Realtime CDP screencast with transparency for alert/stat widgets. Page audio is not captured."
+                        ).size(11.5).color(AMBER));
+                        if ui.button(self.tr2("Reload Browser Source", "Muat Ulang Browser Source")).clicked() {
+                            if let Some(ctl) = self.providers.browser_control(src.id) {
+                                ctl.lock().unwrap().reload = true;
+                            }
+                        }
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if st.running {
+                                ui.label(egui::RichText::new(format!("Rendering realtime - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::Group => {
+                        ui.label(egui::RichText::new(format!("{} source(s) in group", src.children.len())).size(11.5).color(DIM));
+                        for (i, child) in src.children.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {} ({})", i + 1, child.name, child.kind.label()));
+                                if ui.small_button("Remove").clicked() {
+                                    if let Some(s) = self.selected_mut() {
+                                        if i < s.children.len() { s.children.remove(i); }
+                                    }
+                                    self.sync_providers();
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("group_child_kind")
+                                .selected_text(self.group_child_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for kind in SourceKind::all() {
+                                        if kind != SourceKind::Group {
+                                            ui.selectable_value(&mut self.group_child_kind, kind, kind.label());
+                                        }
+                                    }
+                                });
+                            if ui.button("Add to Group").clicked() {
+                                let kind = self.group_child_kind;
+                                if let Some(s) = self.selected_mut() {
+                                    let mut child = Source::new((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)) ^ (s.children.len() as u64 + 1), kind, s.children.len() + 1);
+                                    child.x = 0.05; child.y = 0.05; child.w = 0.9; child.h = 0.9;
+                                    s.children.push(child);
+                                }
+                                self.sync_providers();
+                            }
+                        });
+                        ui.label(egui::RichText::new("Group opacity/filters/chroma apply to all children. Child position is relative to the group.").size(11.5).color(DIM));
+                    }
+                    SourceKind::NestedScene => {
+                        ui.label(egui::RichText::new("Scene").size(11.5).color(DIM));
+                        let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+                        let mut scene_ref = src.scene_ref.clone();
+                        egui::ComboBox::from_id_salt("nested_scene")
+                            .selected_text(if scene_ref.is_empty() { "(choose scene)".into() } else { scene_ref.clone() })
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for name in &names {
+                                    ui.selectable_value(&mut scene_ref, name.clone(), name);
+                                }
+                            });
+                        if scene_ref != src.scene_ref {
+                            if let Some(s) = self.selected_mut() { s.scene_ref = scene_ref; }
+                        }
+                    }
+                    SourceKind::Chatbox => {
+                        ui.label(egui::RichText::new("Shows latest LIVE chat with pinned comment. CSS preset in Filters.").size(11.5).color(DIM));
+                    }
+                    SourceKind::Counter => {
+                        ui.label(egui::RichText::new("WINSTRIKE counter + timer. Control in Tools > Extras.").size(11.5).color(DIM));
+                    }
+                    SourceKind::Guest => {
+                        ui.label(egui::RichText::new(format!("Guest publishes RTMP to {}", extras::guest_invite_text(&extras::local_ip()))).size(11.5).color(DIM));
+                    }
+                    SourceKind::PluginOverlay => {
+                        ui.label(egui::RichText::new(format!("Plugin entry: {}", src.media_path)).size(11.5).color(DIM));
+                    }
+                }
+                ui.add_space(6.0);
+                let mut opacity = src.opacity;
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Opacity", "Opasitas"));
+                    if ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0)).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.opacity = opacity;
+                        }
                     }
                 });
-                ui.label(RichText::new("AdiLive tidak mengunduh/memasang update diam-diam.").size(11.0).color(MUTED));
-            });
-    }
-}
-
-// ================================================================== app
-
-impl AdiLiveApp {
-    fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        // Ctrl+0 selalu: skala UI 100%.
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num0)) {
-            self.state.settings.ui_scale = 1.0;
-            ctx.set_zoom_factor(1.0);
-            self.mark_dirty();
-            self.log("Skala UI kembali 100%.");
-            return;
-        }
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-            self.save_now();
-            self.log("Profil disimpan (Ctrl+S).");
-            return;
-        }
-        // Ctrl+1..9 pilih scene Preview.
-        for n in 1..=9usize {
-            let key = [
-                egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4,
-                egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8,
-                egui::Key::Num9,
-            ][n - 1];
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(key)) {
-                if let Some(scene) = self.state.scenes.get(n - 1) {
-                    self.state.preview_scene_id = scene.id;
-                    if !self.state.studio_mode {
-                        self.state.program_scene_id = scene.id;
-                    }
-                    self.mark_dirty();
-                }
-                return;
-            }
-        }
-        let s = &self.state.settings;
-        let hk_live = extras::parse_hotkey(&s.hotkey_live);
-        let hk_record = extras::parse_hotkey(&s.hotkey_record);
-        let hk_pause = extras::parse_hotkey(&s.hotkey_pause);
-        let hk_transition = extras::parse_hotkey(&s.hotkey_transition);
-        if hk_live.map(|h| h.pressed(ctx)).unwrap_or(false) {
-            if self.live == LiveState::Offline {
-                self.broadcast_open = true;
-            } else {
-                self.end_live();
-            }
-        } else if hk_record.map(|h| h.pressed(ctx)).unwrap_or(false) {
-            self.toggle_record();
-        } else if hk_pause.map(|h| h.pressed(ctx)).unwrap_or(false) {
-            self.toggle_pause();
-        } else if hk_transition.map(|h| h.pressed(ctx)).unwrap_or(false) {
-            self.do_transition();
-        }
-    }
-
-    fn handle_remote_actions(&mut self) {
-        let mut actions = Vec::new();
-        if let Some(remote) = &self.remote {
-            while let Ok(a) = remote.actions.try_recv() {
-                actions.push(a);
-            }
-        }
-        for action in actions {
-            self.log(format!("Remote: perintah \"{action}\" diterima."));
-            match action.as_str() {
-                "live" => {
-                    if self.live == LiveState::Offline {
-                        self.start_live_local();
-                    } else {
-                        self.end_live();
-                    }
-                }
-                "record" => self.toggle_record(),
-                "pause" => self.toggle_pause(),
-                "scene-next" => {
-                    if !self.state.scenes.is_empty() {
-                        let idx = self
-                            .state
-                            .scenes
-                            .iter()
-                            .position(|s| s.id == self.state.preview_scene_id)
-                            .unwrap_or(0);
-                        let next = self.state.scenes[(idx + 1) % self.state.scenes.len()].id;
-                        self.state.preview_scene_id = next;
-                        if !self.state.studio_mode {
-                            self.state.program_scene_id = next;
+                ui.label(
+                    egui::RichText::new("Crop (fraction of each edge)")
+                        .size(11.5)
+                        .color(DIM),
+                );
+                for (label, value) in [
+                    ("Left", src.crop_l),
+                    ("Top", src.crop_t),
+                    ("Right", src.crop_r),
+                    ("Bottom", src.crop_b),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, 0.0..=0.45)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                match label {
+                                    "Left" => s.crop_l = v,
+                                    "Top" => s.crop_t = v,
+                                    "Right" => s.crop_r = v,
+                                    _ => s.crop_b = v,
+                                }
+                            }
                         }
-                        self.mark_dirty();
+                    });
+                }
+                if ui.button("Auto-Trim black borders").clicked() {
+                    let frame = self.providers.frames().get(&src.id).cloned();
+                    match frame.as_deref().and_then(compose::auto_trim_crop) {
+                        Some((l, t, r, b)) => {
+                            if let Some(s2) = self.selected_mut() {
+                                s2.crop_l = l; s2.crop_t = t; s2.crop_r = r; s2.crop_b = b;
+                            }
+                            self.notice = Some("Auto-Trim applied.".into());
+                        }
+                        None => self.notice = Some("Auto-Trim: no black border detected on the current frame.".into()),
                     }
                 }
-                "transition" => self.do_transition(),
-                "replay" => self.save_replay_clip(),
-                _ => {}
-            }
-        }
-    }
-}
-
-impl eframe::App for AdiLiveApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.frame_count += 1;
-        let dt = self.last_frame.elapsed().as_secs_f32();
-        self.last_frame = Instant::now();
-        if dt > 0.0 && dt < 1.0 {
-            let fps = 1.0 / dt;
-            self.fps_ema = if self.fps_ema == 0.0 {
-                fps
-            } else {
-                self.fps_ema * 0.9 + fps * 0.1
-            };
-        }
-        if self.last_cpu_check.elapsed() >= Duration::from_secs(1) {
-            self.last_cpu_check = Instant::now();
-            let cur = extras::read_cpu_times();
-            if let (Some(prev), Some(cur)) = (self.cpu_prev, cur) {
-                self.cpu_percent = extras::cpu_percent(prev, cur);
-            }
-            if cur.is_some() {
-                self.cpu_prev = cur;
-            }
-        }
-        self.sync_capture_audio(ctx);
-        self.poll_update();
-        self.sim_tick();
-        self.handle_remote_actions();
-        self.handle_hotkeys(ctx);
-        // Goody Bag kedaluwarsa -> undi otomatis.
-        if self.goody.active {
-            let elapsed = self.goody_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            if elapsed >= self.goody.duration_secs as u64 {
-                self.draw_goody();
-            }
-        }
-        // Clip 10 detik selesai sendiri.
-        if let Some(until) = self.clip_until {
-            if Instant::now() >= until && self.recorder.is_some() {
-                self.stop_recording();
-            }
-        }
-        if self.dirty
-            && self.state.settings.auto_save
-            && self.last_save.elapsed() >= Duration::from_secs(2)
-        {
-            self.save_now();
-        }
-        // Mode screenshot CLI: tunggu beberapa frame agar UI stabil.
-        if let Some(path) = self.screenshot_cli.clone() {
-            if self.frame_count >= 8
-                && self.started.elapsed() >= self.screenshot_wait
-                && !self.screenshot_done
-                && self.pending_screenshot.is_none()
-            {
-                self.request_screenshot(ctx, path);
-            }
-        }
-        self.handle_screenshot_event(ctx);
-
-        egui::TopBottomPanel::top("adilive-menubar")
-            .frame(egui::Frame::default().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 4)))
-            .show(ctx, |ui| self.menu_bar(ui));
-        egui::TopBottomPanel::bottom("adilive-statusbar")
-            .frame(egui::Frame::default().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 3)))
-            .show(ctx, |ui| self.status_bar(ui));
-        egui::TopBottomPanel::bottom("adilive-dock")
-            .exact_height(252.0)
-            .frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(4)))
-            .show(ctx, |ui| self.dock(ui));
-        egui::SidePanel::right("adilive-livefeed")
-            .exact_width(332.0)
-            .resizable(false)
-            .frame(panel_frame())
-            .show(ctx, |ui| self.live_feed_panel(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(6)))
-            .show(ctx, |ui| {
-                self.dual_canvas_bar(ui);
-                ui.add_space(4.0);
-                self.canvas_area(ui);
+                if let Some(hint) = capture::capture_card_audio_hint(&src.name) {
+                    ui.label(egui::RichText::new(hint).size(11.0).color(DIM));
+                }
+                if ui.button(self.tr("close")).clicked() {
+                    self.show_properties = false;
+                }
             });
-        self.windows(ctx);
+        if !open {
+            self.show_properties = false;
+        }
+    }
 
-        let repaint_ms = if self.state.settings.eco_mode && self.live != LiveState::Offline {
-            500
-        } else if self.state.settings.game_perf_mode {
-            100
-        } else if self.live != LiveState::Offline || self.recorder.is_some() {
-            33
-        } else {
-            120
+    fn filters_dialog(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.selected().cloned() else {
+            self.show_filters = false;
+            return;
         };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        let mut open = true;
+        egui::Window::new(format!("Filters - {}", src.name))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                for (label, value, range) in [
+                    ("Brightness", src.brightness, -0.5f32..=0.5f32),
+                    ("Contrast", src.contrast, 0.5..=1.5),
+                    ("Saturation", src.saturation, 0.0..=2.0),
+                    ("Opacity", src.opacity, 0.0..=1.0),
+                    ("Sharpen", src.sharpen, 0.0..=2.0),
+                    ("Rounded Corners", src.rounded_corners, 0.0..=0.5),
+                    ("Border Width", src.border_width, 0.0..=24.0),
+                    ("Beauty Smooth", src.beauty_smooth, 0.0..=1.0),
+                    ("Beauty Brighten", src.beauty_brighten, 0.0..=1.0),
+                    ("Beauty Warmth", src.beauty_warmth, 0.0..=1.0),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, range)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                match label {
+                                    "Brightness" => s.brightness = v,
+                                    "Contrast" => s.contrast = v,
+                                    "Saturation" => s.saturation = v,
+                                    "Sharpen" => s.sharpen = v,
+                                    "Rounded Corners" => s.rounded_corners = v,
+                                    "Border Width" => s.border_width = v,
+                                    "Beauty Smooth" => s.beauty_smooth = v,
+                                    "Beauty Brighten" => s.beauty_brighten = v,
+                                    "Beauty Warmth" => s.beauty_warmth = v,
+                                    _ => s.opacity = v,
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Chroma Key").strong().color(TEXT));
+                let mut chroma = src.chroma_enabled;
+                if ui.checkbox(&mut chroma, "Enable Chroma Key").changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.chroma_enabled = chroma;
+                    }
+                }
+                let mut key_color =
+                    egui::Color32::from_rgb(src.chroma_color[0], src.chroma_color[1], src.chroma_color[2]);
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Key color", "Warna kunci"));
+                    if ui.color_edit_button_srgba(&mut key_color).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.chroma_color = [key_color.r(), key_color.g(), key_color.b()];
+                        }
+                    }
+                });
+                for (label, value, range) in [
+                    ("Similarity", src.chroma_similarity, 0.0f32..=1.0f32),
+                    ("Smoothness", src.chroma_smoothness, 0.01..=0.5),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, range)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                if label == "Similarity" {
+                                    s.chroma_similarity = v;
+                                } else {
+                                    s.chroma_smoothness = v;
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("LUT (.cube)").strong().color(TEXT));
+                let mut lut_path = src.lut_path.clone();
+                ui.label(egui::RichText::new("LUT file path").size(11.5).color(DIM));
+                if ui.text_edit_singleline(&mut lut_path).changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.lut_path = lut_path;
+                    }
+                }
+                if !src.lut_path.is_empty() {
+                    if compose::lut_for(&src.lut_path).is_some() {
+                        ui.label(egui::RichText::new("LUT loaded.").color(GREEN).size(11.5));
+                    } else {
+                        ui.label(
+                            egui::RichText::new("LUT could not be loaded (check .cube file).")
+                                .color(AMBER)
+                                .size(11.5),
+                        );
+                    }
+                }
+                let mut strength = src.lut_strength;
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Strength", "Kekuatan"));
+                    if ui.add(egui::Slider::new(&mut strength, 0.0..=1.0)).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.lut_strength = strength;
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("Face AR (camera/media)").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    for style in extras::FaceArStyle::all() {
+                        if ui.radio(src.face_ar == style, style.label()).clicked() {
+                            if let Some(s) = self.selected_mut() {
+                                s.face_ar = style;
+                            }
+                        }
+                    }
+                });
+                ui.label(egui::RichText::new("Built-in face detection, no model download. Works best front-facing with good light.").size(11.0).color(DIM));
+                ui.separator();
+                ui.label(egui::RichText::new("Chatbox CSS Preset").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    for preset in extras::CssPreset::all() {
+                        if ui.radio(src.css_preset == preset, preset.label()).clicked() {
+                            if let Some(s) = self.selected_mut() {
+                                s.css_preset = preset;
+                            }
+                        }
+                    }
+                });
+                let mut counter_label = src.counter_label.clone();
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Counter label", "Label counter"));
+                    if ui.text_edit_singleline(&mut counter_label).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.counter_label = counter_label;
+                        }
+                    }
+                });
+                if ui.button(self.tr2("Reset Filters", "Reset Filter")).clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.brightness = 0.0;
+                        s.contrast = 1.0;
+                        s.saturation = 1.0;
+                        s.opacity = 1.0;
+                        s.chroma_enabled = false;
+                        s.lut_path = String::new();
+                        s.lut_strength = 1.0;
+                    }
+                }
+                if ui.button(self.tr2("Close", "Tutup")).clicked() {
+                    self.show_filters = false;
+                }
+            });
+        if !open {
+            self.show_filters = false;
+        }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.recorder.is_some() {
-            self.stop_recording();
-        }
-        self.remote = None;
-        if self.dirty {
-            self.save_now();
+    fn settings_dialog(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
+        let mut open = true;
+        egui::Window::new(self.tr("settings"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(640.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, key) in [
+                        (SettingsTab::General, "general"),
+                        (SettingsTab::Stream, "stream"),
+                        (SettingsTab::Output, "output"),
+                        (SettingsTab::Audio, "audio"),
+                        (SettingsTab::Video, "video"),
+                        (SettingsTab::Adaptive, "adaptive"),
+                        (SettingsTab::Hotkeys, "hotkeys"),
+                        (SettingsTab::Updates, "updates"),
+                        (SettingsTab::About, "about"),
+                    ] {
+                        let label = self.tr(key);
+                        let btn = egui::Button::new(label).fill(if self.settings_tab == tab {
+                            BLUE
+                        } else {
+                            PANEL2
+                        });
+                        if ui.add(btn).clicked() {
+                            self.settings_tab = tab;
+                            if tab == SettingsTab::About && self.probe.is_none() {
+                                self.probe = Some(probe::run());
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                match self.settings_tab {
+                    SettingsTab::General => {
+                        ui.label(egui::RichText::new(self.tr2("Profile", "Profil")).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                self.tr2("Profile file", "File profil"),
+                                profile_path().display()
+                            ))
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr2("Save Profile Now", "Simpan Profil Sekarang")).clicked() {
+                                save_profile(&self.profile);
+                                self.notice = Some(self.tr2("Profile saved.", "Profil tersimpan.").into());
+                            }
+                            if ui.button(self.tr("refresh_devices")).clicked() {
+                                self.refresh_devices();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Canvas orientation", "Orientasi canvas")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for (orient, label) in [
+                                (Orientation::Landscape, "Landscape 16:9"),
+                                (Orientation::Portrait, self.tr2("Portrait 9:16", "Potret 9:16")),
+                            ] {
+                                if ui
+                                    .radio(self.profile.orientation == orient, label)
+                                    .clicked()
+                                {
+                                    self.profile.orientation = orient;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr("language")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            if ui.radio(!self.language_id, "English").clicked() {
+                                self.language_id = false; self.profile.language_id = false;
+                            }
+                            if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
+                                self.language_id = true; self.profile.language_id = true;
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.tr("ui_scale")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for pct in [100u32, 110, 125, 150] {
+                                if ui.radio(self.profile.ui_scale_percent == pct, format!("{pct}%")).clicked() {
+                                    self.profile.ui_scale_percent = pct;
+                                    self.ui_scale = pct as f32 / 100.0;
+                                    ctx.set_pixels_per_point(self.ui_scale);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr("memory_guard")).strong().color(TEXT));
+                        let lbl = self.tr2("Lower preview detail under RAM pressure (output unaffected)", "Turunkan detail pratinjau saat RAM tertekan (output tidak terpengaruh)");
+                        ui.checkbox(&mut self.profile.memory_guard_enabled, lbl);
+                        ui.label(egui::RichText::new(memguard::describe(&self.mem_snapshot)).size(11.5).color(DIM));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Interface font", "Font antarmuka")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.profile.ui_font_family);
+                            if ui.button(self.tr2("Default", "Bawaan")).clicked() {
+                                self.profile.ui_font_family.clear();
+                                apply_theme(ctx);
+                            }
+                            if ui.button(self.tr2("Apply font", "Terapkan font")).clicked() {
+                                apply_named_font(ctx, &self.profile.ui_font_family);
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.tr2("Type a system font family installed on this PC (e.g. Segoe UI). Empty = AdiLive default.", "Ketik nama font sistem yang terpasang di PC ini (mis. Segoe UI). Kosong = bawaan AdiLive.")).size(11.5).color(DIM));
+                    }
+                    SettingsTab::Stream => {
+                        ui.label(egui::RichText::new(self.tr2("Manual RTMP (alternative path - not required)", "RTMP manual (jalur alternatif - tidak wajib diisi)")).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                self.tr2("Signed in? You do not need this form: Manage Broadcast creates the LIVE room from your account and fills URL + key automatically. Only fill this in for a manual RTMP/RTMPS encoder path with a Server URL and stream key from your platform's official LIVE/encoder settings. AdiLive never asks for your platform password.", "Sudah login? Form ini tidak wajib: Manage Broadcast membuat room LIVE dari akunmu dan mengisi URL + key otomatis. Isi form ini hanya untuk jalur encoder RTMP/RTMPS manual dengan Server URL dan stream key dari pengaturan LIVE/encoder resmi platform kamu. AdiLive tidak pernah meminta kata sandi platform kamu."),
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Server URL", "URL Server")).size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.rtmp_url);
+                        ui.label(egui::RichText::new(self.tr2("Stream key (session only, never saved or logged)", "Stream key (hanya sesi ini, tidak pernah disimpan atau dicatat)")).size(11.5).color(DIM));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.stream_key).password(true),
+                        );
+                        ui.add_space(6.0);
+                        if stats.streaming {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "LIVE {} - {} kbps",
+                                    fmt_duration(stats.stream_secs),
+                                    stats.stream_bitrate_kbps
+                                ))
+                                .color(GREEN),
+                            );
+                        }
+                        let label = if stats.streaming { self.tr2("Stop Streaming", "Hentikan Streaming") } else { self.tr2("Go LIVE", "Mulai LIVE") };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label).color(egui::Color32::WHITE),
+                                )
+                                .fill(RED),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_stream();
+                        }
+                        if let Some(err) = &stats.last_error {
+                            ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("YouTube Double Stream", "Streaming Ganda YouTube")).strong().color(TEXT));
+                        let lbl = self.tr2("Also stream to YouTube (second RTMP output)", "Streaming juga ke YouTube (output RTMP kedua)");
+                        ui.checkbox(&mut self.profile.youtube_enabled, lbl);
+                        ui.label(egui::RichText::new(self.tr2("YouTube stream key (session only)", "Stream key YouTube (hanya sesi ini)")).size(11.5).color(DIM));
+                        ui.add(egui::TextEdit::singleline(&mut self.youtube_key).password(true));
+                        ui.label(egui::RichText::new(self.tr2("Uses rtmp://a.rtmp.youtube.com/live2 with your own key from YouTube Studio.", "Menggunakan rtmp://a.rtmp.youtube.com/live2 dengan key kamu sendiri dari YouTube Studio.")).size(11.0).color(DIM));
+                    }
+                    SettingsTab::Output => {
+                        ui.label(egui::RichText::new(self.tr2("Recording", "Rekaman")).strong().color(TEXT));
+                        ui.label(egui::RichText::new("Folder").size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.record_dir);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr2("Open Folder", "Buka Folder")).clicked() {
+                                open_folder(&self.profile.record_dir);
+                            }
+                            let label = if stats.recording {
+                                self.tr2("Stop Recording", "Hentikan Rekaman")
+                            } else {
+                                self.tr2("Start Recording", "Mulai Rekaman")
+                            };
+                            if ui.button(label).clicked() {
+                                self.toggle_record();
+                            }
+                        });
+                        if stats.recording {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {} -> {}",
+                                    self.tr2("Recording", "Merekam"),
+                                    fmt_duration(stats.record_secs),
+                                    stats.record_path
+                                ))
+                                .size(11.5)
+                                .color(GREEN),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Bitrate").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.label("Video kbps");
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.video_bitrate_kbps)
+                                    .range(500..=12000)
+                                    .speed(100),
+                            );
+                            ui.label("Audio kbps");
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.audio_bitrate_kbps)
+                                    .range(64..=320)
+                                    .speed(8),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(self.tr2("Bitrate changes apply the next time recording/streaming starts.", "Perubahan bitrate berlaku saat rekaman/streaming berikutnya dimulai."))
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Format / Tracks / Replay / Encoder", "Format / Track / Replay / Encoder")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Record format", "Format rekaman"));
+                            for fmt in ["mp4", "mkv", "flv"] {
+                                if ui.radio(self.profile.record_format == fmt, fmt.to_uppercase()).clicked() {
+                                    self.profile.record_format = fmt.into();
+                                }
+                            }
+                        });
+                        let lbl = self.tr2("Multi-track recording (mix + mic + desktop + extras; MKV/MP4)", "Rekaman multi-track (mix + mikrofon + desktop + tambahan; MKV/MP4)");
+                        ui.checkbox(&mut self.profile.multitrack, lbl);
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Replay buffer seconds (0=off)", "Replay buffer detik (0=mati)"));
+                            ui.add(egui::DragValue::new(&mut self.profile.replay_secs).range(0..=300).speed(5));
+                            if ui.button(self.tr("save_replay")).clicked() {
+                                self.save_replay();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Encoder");
+                            for (v, label) in [("auto", self.tr2("Auto (hardware first)", "Auto (hardware dulu)")), ("hardware", "Hardware MF"), ("software", "Software OpenH264")] {
+                                if ui.radio(self.profile.encoder_pref == v, label).clicked() {
+                                    self.profile.encoder_pref = v.into();
+                                }
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.tr2("Hardware = Windows Media Foundation NVENC/QSV/AMF when present, OpenH264 fallback. Applies next output start.", "Hardware = Windows Media Foundation NVENC/QSV/AMF bila tersedia, cadangan OpenH264. Berlaku saat output berikutnya dimulai.")).size(11.0).color(DIM));
+                        {
+                            let hw = mfenc::probe_hardware_encoders();
+                            let chosen = mfenc::choose_encoder(
+                                self.profile.encoder_pref != "software",
+                                &hw,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {} {}; {}: {chosen}",
+                                    self.tr2("GPU encoder probe", "Cek encoder GPU"),
+                                    hw.len(),
+                                    self.tr2("hardware encoder(s) found", "encoder hardware ditemukan"),
+                                    self.tr2("selected", "terpilih")
+                                ))
+                                .size(11.0)
+                                .color(DIM),
+                            );
+                            for info in &hw {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "  - {} ({})",
+                                        info.name, info.vendor
+                                    ))
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Dual Output (landscape + portrait)", "Output Ganda (landscape + potret)")).strong().color(TEXT));
+                        let lbl = self.tr2("Encode both orientations simultaneously", "Encode kedua orientasi sekaligus");
+                        ui.checkbox(&mut self.profile.dual_output, lbl);
+                        ui.label(
+                            egui::RichText::new(
+                                self.tr2("Recording writes -landscape.mp4 and -portrait.mp4 at the same time. For dual streaming, enter the second orientation Server URL below (same stream key is used unless the URL already contains it).", "Rekaman menulis -landscape.mp4 dan -portrait.mp4 pada saat yang sama. Untuk streaming ganda, masukkan URL Server orientasi kedua di bawah (stream key yang sama dipakai kecuali URL sudah memuatnya)."),
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.label(egui::RichText::new(self.tr2("Second orientation Server URL", "URL Server orientasi kedua")).size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.dual_rtmp_url);
+                        if stats.dual_recording {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {} + {}",
+                                    self.tr2("Dual recording", "Rekaman ganda"),
+                                    stats.record_path, stats.dual_record_path
+                                ))
+                                .size(11.5)
+                                .color(GREEN),
+                            );
+                        }
+                    }
+                    SettingsTab::Audio => {
+                        ui.label(egui::RichText::new(self.tr2("Microphone", "Mikrofon")).strong().color(TEXT));
+                        let inputs = audio::list_input_devices();
+                        if inputs.is_empty() {
+                            ui.label(egui::RichText::new(self.tr2("No microphone detected.", "Mikrofon tidak terdeteksi.")).color(AMBER));
+                        } else {
+                            let mut device = self.profile.mic_device.clone();
+                            let current = if device.is_empty() {
+                                format!(
+                                    "{} ({})",
+                                    self.tr2("Default", "Bawaan"),
+                                    audio::default_input_name().unwrap_or_default()
+                                )
+                            } else {
+                                device.clone()
+                            };
+                            egui::ComboBox::from_id_salt("mic_device")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut device, String::new(), self.tr2("Default", "Bawaan"));
+                                    for name in &inputs {
+                                        ui.selectable_value(&mut device, name.clone(), name);
+                                    }
+                                });
+                            if device != self.profile.mic_device {
+                                self.profile.mic_device = device;
+                                self.restart_audio();
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Desktop audio", "Audio desktop")).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(if cfg!(windows) {
+                                self.tr2("Captured with WASAPI loopback from the default output device.", "Ditangkap dengan loopback WASAPI dari perangkat output bawaan.")
+                            } else {
+                                self.tr2("Captured from a monitor input device when present.", "Ditangkap dari perangkat input monitor bila tersedia.")
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Per-app audio capture", "Capture audio per-app")).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                self.tr2("Capture only one application's audio (WASAPI process loopback, Windows 11) instead of the whole desktop.", "Tangkap audio satu aplikasi saja (loopback proses WASAPI, Windows 11), bukan seluruh desktop."),
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        {
+                            let processes = capture::list_processes();
+                            let mut pid = self.profile.desktop_app_pid;
+                            let current = if pid == 0 {
+                                self.tr2("All desktop audio", "Semua audio desktop").to_owned()
+                            } else if self.profile.desktop_app_name.is_empty() {
+                                format!("pid {pid}")
+                            } else {
+                                self.profile.desktop_app_name.clone()
+                            };
+                            egui::ComboBox::from_id_salt("per_app_audio")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut pid, 0, self.tr2("All desktop audio", "Semua audio desktop"));
+                                    for proc_ in &processes {
+                                        if let Ok(p) = proc_.id.parse::<u32>() {
+                                            ui.selectable_value(&mut pid, p, &proc_.name);
+                                        }
+                                    }
+                                });
+                            if pid != self.profile.desktop_app_pid {
+                                self.profile.desktop_app_pid = pid;
+                                self.profile.desktop_app_name = processes
+                                    .iter()
+                                    .find(|p| p.id == pid.to_string())
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_default();
+                                self.restart_audio();
+                            }
+                            if processes.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        self.tr2("Process list is available on Windows; whole-desktop loopback is used here.", "Daftar proses tersedia di Windows; di sini loopback seluruh desktop yang dipakai."),
+                                    )
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Pro Audio Expert + Ducking").strong().color(TEXT));
+                        let lbl = self.tr2("Enable mic chain (gain/gate/EQ/compressor/limiter)", "Aktifkan rantai mikrofon (gain/gate/EQ/compressor/limiter)");
+                        ui.checkbox(&mut self.profile.pro_audio.enabled, lbl);
+                        {
+                            let lbl_ratio = self.tr2("Ratio", "Rasio");
+                            let lbl_thresh = self.tr2("Threshold dB", "Ambang dB");
+                            let lbl_ducking = self.tr2("Sidechain ducking (desktop dips while you talk)", "Ducking sidechain (audio desktop turun saat kamu bicara)");
+                            let lbl_duck_amount = self.tr2("Duck amount dB", "Jumlah duck dB");
+                            let lbl_auto_makeup = self.tr2("Broadcast loudness auto makeup gain", "Makeup gain otomatis untuk loudness siaran");
+                            let pa = &mut self.profile.pro_audio;
+                            ui.horizontal(|ui| {
+                                ui.label("Gain dB");
+                                ui.add(egui::DragValue::new(&mut pa.gain_db).range(-30.0..=30.0).speed(0.5));
+                                ui.label("Gate dB");
+                                ui.add(egui::DragValue::new(&mut pa.gate_threshold_db).range(-80.0..=0.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Comp dB");
+                                ui.add(egui::DragValue::new(&mut pa.comp_threshold_db).range(-60.0..=0.0).speed(0.5));
+                                ui.label(lbl_ratio);
+                                ui.add(egui::DragValue::new(&mut pa.comp_ratio).range(1.0..=20.0).speed(0.1));
+                                ui.label("Makeup dB");
+                                ui.add(egui::DragValue::new(&mut pa.comp_makeup_db).range(0.0..=24.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Limiter dB");
+                                ui.add(egui::DragValue::new(&mut pa.limiter_ceiling_db).range(-12.0..=0.0).speed(0.1));
+                                ui.label("EQ L/M/H dB");
+                                ui.add(egui::DragValue::new(&mut pa.eq_low_db).range(-15.0..=15.0).speed(0.5));
+                                ui.add(egui::DragValue::new(&mut pa.eq_mid_db).range(-15.0..=15.0).speed(0.5));
+                                ui.add(egui::DragValue::new(&mut pa.eq_high_db).range(-15.0..=15.0).speed(0.5));
+                            });
+                            ui.checkbox(&mut pa.ducking_enabled, lbl_ducking);
+                            ui.horizontal(|ui| {
+                                ui.label(lbl_duck_amount);
+                                ui.add(egui::DragValue::new(&mut pa.ducking_amount_db).range(-30.0..=0.0).speed(0.5));
+                                ui.label(lbl_thresh);
+                                ui.add(egui::DragValue::new(&mut pa.ducking_threshold_db).range(-60.0..=0.0).speed(0.5));
+                            });
+                            ui.checkbox(&mut pa.auto_makeup_enabled, lbl_auto_makeup);
+                            ui.horizontal(|ui| {
+                                ui.label("Target RMS dB");
+                                ui.add(egui::DragValue::new(&mut pa.target_rms_db).range(-30.0..=-6.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("ReaStream DAW Receiver").strong().color(TEXT));
+                        let lbl = self.tr2("Receive DAW audio over UDP 58710 into mixer (native ReaStream)", "Terima audio DAW lewat UDP 58710 ke mixer (ReaStream native)");
+                        ui.checkbox(&mut self.profile.reastream_enabled, lbl);
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr2("Identifier", "Pengenal"));
+                            ui.add(egui::TextEdit::singleline(&mut self.profile.reastream_identifier).desired_width(180.0).hint_text("default"));
+                        });
+                        ui.label(egui::RichText::new(self.tr2("Set the same identifier in your DAW's ReaStream (Send) - default is 'default', max 31 chars. First two channels enter the stereo mix, resampled to 48 kHz. Allow AdiLive through Windows Firewall for UDP 58710. MIDI packets are counted, not synthesized.", "Atur pengenal yang sama di ReaStream (Send) DAW kamu - bawaannya 'default', maks 31 karakter. Dua channel pertama masuk ke mix stereo, di-resample ke 48 kHz. Izinkan AdiLive lewat Windows Firewall untuk UDP 58710. Paket MIDI dihitung, tidak disintesis.")).size(11.0).color(DIM));
+                        if let Some(rx) = &self.reastream_rx {
+                            ui.label(egui::RichText::new(rx.status_line()).size(11.0).color(GREEN));
+                        }
+                        ui.label(egui::RichText::new(self.tr2("Official ReaStream VST (your ReaPlugs install)", "VST ReaStream resmi (instalasi ReaPlugs kamu)")).strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Path to reastream-standalone.dll from your own ReaPlugs installation. AdiLive hosts it in an isolated helper; set Identifier + Receive + Enabled in the plug-in window. AdiLive does not bundle Cockos binaries.", "Path ke reastream-standalone.dll dari instalasi ReaPlugs kamu sendiri. AdiLive menjalankannya di helper terisolasi; atur Identifier + Receive + Enabled di jendela plug-in. AdiLive tidak menyertakan binary Cockos.")).size(11.0).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.reastream_vst_path);
+                        ui.horizontal(|ui| {
+                            if self.vst_host.is_none() {
+                                if ui.button(self.tr2("Start VST Host", "Mulai VST Host")).clicked() {
+                                    match extras::VstHostProcess::start(
+                                        &self.profile.reastream_vst_path.clone(),
+                                        self.audio_state.clone(),
+                                    ) {
+                                        Ok(host) => {
+                                            self.vst_status = self.tr2("VST host running", "VST host berjalan").into();
+                                            self.vst_host = Some(host);
+                                        }
+                                        Err(e) => self.vst_status = e,
+                                    }
+                                }
+                            } else if ui.button(self.tr2("Stop VST Host", "Hentikan VST Host")).clicked() {
+                                if let Some(host) = self.vst_host.take() {
+                                    host.stop();
+                                }
+                                self.vst_status = self.tr2("VST host stopped", "VST host berhenti").into();
+                            }
+                            if let Some(host) = &self.vst_host {
+                                let line = host.status.lock().unwrap().clone();
+                                ui.label(egui::RichText::new(line).size(11.0).color(DIM));
+                            } else if !self.vst_status.is_empty() {
+                                ui.label(egui::RichText::new(&self.vst_status).size(11.0).color(DIM));
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
+                        let lbl = self.tr2("Read chat/gift/follow aloud (Windows SAPI voice, into mix)", "Bacakan chat/gift/follow dengan suara (suara Windows SAPI, ke mix)");
+                        ui.checkbox(&mut self.profile.tts_enabled, lbl);
+                        if ui.button(self.tr2("Test TTS", "Tes TTS")).clicked() {
+                            if self.tts.is_none() {
+                                self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                            }
+                            if let Some(tts) = &self.tts {
+                                tts.speak("AdiLive text to speech test");
+                            }
+                        }
+                        let (mic_err, desk_err) = {
+                            let st = self.audio_state.lock().unwrap();
+                            (st.mic.error.clone(), st.desktop.error.clone())
+                        };
+                        if let Some(e) = mic_err {
+                            ui.label(egui::RichText::new(format!("{}: {e}", self.tr2("Mic", "Mikrofon"))).color(AMBER).size(11.5));
+                        }
+                        if let Some(e) = desk_err {
+                            ui.label(
+                                egui::RichText::new(format!("Desktop: {e}")).color(AMBER).size(11.5),
+                            );
+                        }
+                    }
+                    SettingsTab::Video => {
+                        ui.label(egui::RichText::new("Canvas").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for orient in [Orientation::Landscape, Orientation::Portrait] {
+                                let label = format!(
+                                    "{} {}",
+                                    orient.label(),
+                                    self.profile
+                                        .output_preset()
+                                        .canvas_size(orient)
+                                        .0
+                                );
+                                let (w, h) = self.profile.output_preset().canvas_size(orient);
+                                let label = format!("{} {}x{}", orient.label(), w, h);
+                                let _ = label;
+                                if ui
+                                    .radio(
+                                        self.profile.orientation == orient,
+                                        format!(
+                                            "{} {}x{}",
+                                            match orient {
+                                                Orientation::Landscape => "Landscape",
+                                                Orientation::Portrait => {
+                                                    self.tr2("Portrait", "Potret")
+                                                }
+                                            },
+                                            w,
+                                            h
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    self.profile.orientation = orient;
+                                }
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.tr2("Output resolution / FPS", "Resolusi output / FPS")).strong().color(TEXT));
+                        for preset in OutputPreset::all() {
+                            let label = preset.label(self.profile.orientation);
+                            if ui
+                                .radio(self.profile.output_preset() == preset, label)
+                                .clicked()
+                            {
+                                self.profile.set_output_preset(preset);
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {}: {} kbps. {}",
+                                self.tr2("Recommended video bitrate for", "Bitrate video yang disarankan untuk"),
+                                self.profile.output_preset().short_label(),
+                                self.profile
+                                    .output_preset()
+                                    .recommended_video_bitrate_kbps(),
+                                self.tr2("720p30 is recommended for low-spec laptops.", "720p30 disarankan untuk laptop spek rendah.")
+                            ))
+                            .size(11.0)
+                            .color(DIM),
+                        );
+                        if let Some(warning) = self.profile.output_load_warning() {
+                            ui.label(egui::RichText::new(warning).size(11.0).color(AMBER));
+                        }
+                    }
+                    SettingsTab::Adaptive => {
+                        ui.label(egui::RichText::new(self.tr2("Adaptive output", "Output adaptif")).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                self.tr2("When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.", "Saat encoder tidak sanggup mengikuti, frame yang terbuang dihitung di status bar. Tangga yang disarankan: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pilih preset di tab Video; 720p30 adalah bawaan aman untuk laptop spek rendah."),
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.label(format!(
+                            "{}: {} - {} {} - {} {:.0}%",
+                            self.tr2("Current", "Saat ini"),
+                            self.profile.output_readout(),
+                            self.tr2("dropped frames", "frame terbuang"),
+                            stats.dropped_frames,
+                            self.tr2("encoder load", "beban encoder"),
+                            stats.encoder_load_pct
+                        ));
+                        let lbl = self.tr2("Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)", "Auto-adapt: turunkan preset saat frame terbuang (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
+                        ui.checkbox(&mut self.profile.auto_adapt_enabled, lbl);
+                        if ui.button(self.tr2("Use 720p30 (recommended)", "Pakai 720p30 (disarankan)")).clicked() {
+                            self.profile.set_output_preset(OutputPreset::P720_30);
+                        }
+                    }
+                    SettingsTab::Updates => {
+                        ui.label(egui::RichText::new(self.tr("updates")).strong().color(TEXT));
+                        ui.label(format!("AdiLive {}. GitHub: 0xAstrophile/AdiLive", update::CURRENT_VERSION));
+                        let lbl = self.tr2("Check automatically", "Cek otomatis");
+                        ui.checkbox(&mut self.profile.auto_check_updates, lbl);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr("check_updates")).clicked() {
+                                match update::check_latest() {
+                                    Ok(info) => {
+                                        if update::is_newer(&info.version, update::CURRENT_VERSION) {
+                                            if info.version == self.profile.skipped_update_version {
+                                                self.update_status = format!("{} {} ({})", info.tag, self.tr("skip_version"), self.tr2("skipped", "dilewati"));
+                                            } else {
+                                                self.update_status = format!("{}: {}", self.tr2("Update available", "Pembaruan tersedia"), info.tag);
+                                            }
+                                        } else {
+                                            self.update_status = self.tr2("AdiLive is up to date.", "AdiLive sudah versi terbaru.").into();
+                                        }
+                                        self.update_info = Some(info);
+                                    }
+                                    Err(e) => self.update_status = e,
+                                }
+                            }
+                            if let Some(info) = self.update_info.clone() {
+                                if update::is_newer(&info.version, update::CURRENT_VERSION) {
+                                    if ui.button(self.tr("download_install_update")).clicked() {
+                                        // Verified download only: SHA256 must match
+                                        // the release SHA256SUMS.txt or nothing runs.
+                                        match update::download_verified_setup(&info) {
+                                            Ok(path) => {
+                                                self.update_status = format!("{} {}. {}...", self.tr2("Verified", "Terverifikasi"), path.display(), self.tr2("Launching installer", "Menjalankan installer"));
+                                                match std::process::Command::new(&path).spawn() {
+                                                    Ok(_) => {
+                                                        // Close ourselves so the
+                                                        // installer can replace
+                                                        // AdiLive.exe and the
+                                                        // bundled scrcpy/adb files
+                                                        // without "Error opening
+                                                        // file for writing". The
+                                                        // installer also closes
+                                                        // any helper still running
+                                                        // from the install folder.
+                                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                                    }
+                                                    Err(e) => {
+                                                        self.update_status = format!("{}: {e}", self.tr2("Could not launch installer", "Gagal menjalankan installer"));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => self.update_status = e,
+                                        }
+                                    }
+                                    if ui.button(self.tr("skip_version")).clicked() {
+                                        self.profile.skipped_update_version = info.version.clone();
+                                        self.update_status = format!("{} {}", self.tr2("Skipped", "Dilewati"), info.tag);
+                                    }
+                                }
+                            }
+                        });
+                        if !self.update_status.is_empty() {
+                            ui.label(egui::RichText::new(&self.update_status).size(11.5).color(DIM));
+                        }
+                        ui.label(egui::RichText::new(self.tr2("The installer is only launched after its SHA256 matches the release SHA256SUMS.txt. Profile and session are preserved.", "Installer hanya dijalankan setelah SHA256-nya cocok dengan SHA256SUMS.txt rilis. Profil dan sesi tetap terjaga.")).size(11.5).color(DIM));
+                    }
+                    SettingsTab::Hotkeys => {
+                        ui.label(egui::RichText::new(self.tr2("Click Bind, then press the key combination. Esc cancels.", "Klik Atur tombol, lalu tekan kombinasi tombolnya. Esc membatalkan.")).size(11.5).color(DIM));
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (action, _default) in extras::HOTKEY_ACTIONS {
+                                let action_label = match *action {
+                                    "toggle_stream" => self.tr2("Toggle stream", "Mulai/akhiri streaming"),
+                                    "toggle_record" => self.tr2("Toggle recording", "Mulai/akhiri rekaman"),
+                                    "toggle_replay_buffer" => self.tr2("Toggle replay buffer", "Aktif/nonaktif replay buffer"),
+                                    "save_replay_clip" => self.tr2("Save replay clip", "Simpan klip replay"),
+                                    "toggle_studio_mode" => self.tr2("Toggle studio mode", "Aktif/nonaktif mode studio"),
+                                    "studio_transition" => self.tr2("Studio transition", "Transisi studio"),
+                                    "toggle_eco_mode" => self.tr2("Toggle eco mode", "Aktif/nonaktif mode eco"),
+                                    "toggle_preview" => self.tr2("Toggle preview", "Tampilkan/sembunyikan pratinjau"),
+                                    "toggle_mute_mic" => self.tr2("Toggle mic mute", "Bisukan/aktifkan mikrofon"),
+                                    "toggle_mute_desktop" => self.tr2("Toggle desktop mute", "Bisukan/aktifkan audio desktop"),
+                                    "fill_source" => self.tr2("Fill source", "Sumber memenuhi layar"),
+                                    "toggle_source_visible" => self.tr2("Toggle source visibility", "Tampilkan/sembunyikan sumber"),
+                                    "toggle_source_lock" => self.tr2("Toggle source lock", "Kunci/buka kunci sumber"),
+                                    "duplicate_source" => self.tr2("Duplicate source", "Duplikat sumber"),
+                                    "remove_source" => self.tr2("Remove source", "Hapus sumber"),
+                                    "rename_scene" => self.tr2("Rename scene", "Ganti nama scene"),
+                                    "undo" => self.tr2("Undo", "Urungkan"),
+                                    "redo" => self.tr2("Redo", "Ulangi"),
+                                    "toggle_live_feed_popout_lock" => self.tr2("Toggle Live Feed pop-out lock", "Kunci/buka kunci pop-out Live Feed"),
+                                    "counter_increment" => self.tr2("Counter +1", "Penghitung +1"),
+                                    "counter_decrement" => self.tr2("Counter -1", "Penghitung -1"),
+                                    "counter_reset" => self.tr2("Counter reset", "Reset penghitung"),
+                                    "timer_toggle" => self.tr2("Timer start/stop", "Mulai/hentikan timer"),
+                                    "soundboard_stop_all" => self.tr2("Soundboard stop all", "Hentikan semua soundboard"),
+                                    other => other,
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(action_label).size(12.0).color(TEXT));
+                                    let current = self.profile.hotkeys.get(*action).cloned().unwrap_or_default();
+                                    ui.label(egui::RichText::new(if current.is_empty() { self.tr2("(unbound)", "(belum diatur)").into() } else { current }).size(12.0).color(DIM));
+                                    if ui.button(self.tr2("Bind", "Atur tombol")).clicked() {
+                                        self.binding_action = Some(action.to_string());
+                                    }
+                                    if ui.button(self.tr2("Clear", "Bersihkan")).clicked() {
+                                        self.profile.hotkeys.insert(action.to_string(), String::new());
+                                    }
+                                });
+                            }
+                        });
+                        if ui.button(self.tr2("Reset hotkeys", "Reset pintasan")).clicked() {
+                            self.profile.hotkeys = extras::default_hotkey_map();
+                        }
+                        ui.label(egui::RichText::new(self.tr2("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.", "Ctrl+1-9 ganti scene, Ctrl+0 reset skala UI.")).size(11.5).color(DIM));
+                    }
+                    SettingsTab::About => {
+                        ui.heading("AdiLive 1.0.11");
+                        ui.label(self.tr2("Native Rust live studio. Not affiliated with TikTok or ByteDance.", "Studio LIVE Rust native. Tidak berafiliasi dengan TikTok atau ByteDance."));
+                        ui.add_space(6.0);
+                        if ui.button(self.tr2("Run Hardware Probe", "Jalankan Cek Hardware")).clicked() {
+                            self.probe = Some(probe::run());
+                        }
+                        if let Some(probe) = &self.probe {
+                            ui.add_space(6.0);
+                            for (k, v) in &probe.lines {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(k).size(12.0).color(DIM).strong(),
+                                    );
+                                    ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                                });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button(self.tr2("Close", "Tutup")).clicked() {
+                    self.show_settings = false;
+                }
+            });
+        if !open {
+            self.show_settings = false;
         }
     }
 }
 
-fn print_help() {
-    println!(
-        "AdiLive v{} — studio LIVE desktop (Rust egui)\n\n\
-         Pemakaian:\n  AdiLive [--data-dir <folder>] [--screenshot <file.png>]\n  AdiLive --version\n  AdiLive --help\n\n\
-         --screenshot <file.png>  render UI, simpan PNG, lalu keluar\n\
-         --data-dir <folder>      folder profil JSON + rekaman bawaan\n\
-         Env: ADILIVE_DATA_DIR, ADILIVE_SCREENSHOT, ADILIVE_SCREENSHOT_WAIT_SECS\n\n\
-         Catatan: TikTok MediaSDK belum terhubung dan tidak dibundel;\n\
-         LIVE berjalan lokal. Rekaman memakai ffmpeg bila tersedia.",
-        model::VERSION
+/// Load a system font by family name from the OS font folder and use
+/// it as the proportional UI font. Returns false (keeping the default
+/// theme) when no matching font file exists; never fakes success.
+fn apply_named_font(ctx: &egui::Context, family: &str) -> bool {
+    let family = family.trim();
+    if family.is_empty() {
+        apply_theme(ctx);
+        return true;
+    }
+    let dirs: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
+                .join("Fonts"),
+        ]
+    } else {
+        vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ]
+    };
+    let needle = family.to_lowercase().replace(' ', "");
+    for dir in dirs {
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .map(|n| {
+                        n.to_string_lossy()
+                            .to_lowercase()
+                            .replace([' ', '-', '_'], "")
+                    })
+                    .unwrap_or_default();
+                let ext_ok = path
+                    .extension()
+                    .map(|x| ["ttf", "otf"].contains(&x.to_string_lossy().to_lowercase().as_str()))
+                    .unwrap_or(false);
+                if ext_ok && name.starts_with(&needle) {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let mut fonts = egui::FontDefinitions::default();
+                        fonts
+                            .font_data
+                            .insert("user-ui".into(), egui::FontData::from_owned(bytes).into());
+                        fonts
+                            .families
+                            .get_mut(&egui::FontFamily::Proportional)
+                            .unwrap()
+                            .insert(0, "user-ui".into());
+                        ctx.set_fonts(fonts);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ease-out cubic for short UI transitions (notice slide/fade).
+/// t in 0..1 -> 0..1, fast start, gentle settle; no overshoot.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    // DejaVu Sans as fallback so symbols/accents in user-entered names
+    // never render as tofu boxes with the default egui font.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "dejavu".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")).into(),
     );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("dejavu".to_owned());
+    }
+    ctx.set_fonts(fonts);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(10, 13, 20);
+    style.visuals.widgets.noninteractive.bg_fill = PANEL;
+    style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.inactive.bg_fill = PANEL2;
+    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 47, 66);
+    style.visuals.widgets.active.bg_fill = BLUE;
+    style.visuals.selection.bg_fill = BLUE;
+    style.visuals.slider_trailing_fill = true;
+    // Compact density (reference-like): tight but readable on low-spec
+    // 1366x768 laptops; control height stays >= 20px for click targets.
+    style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+    style.spacing.button_padding = egui::vec2(6.0, 2.0);
+    style.spacing.window_margin = egui::Margin::same(5);
+    style.spacing.menu_margin = egui::Margin::same(4);
+    style.spacing.indent = 16.0;
+    style.spacing.icon_spacing = 3.0;
+    // Subtle modern motion: egui hover/press/selection transitions.
+    // Short and purposeful; no continuous repaint (adaptive repaint
+    // in update() stays in charge on low-spec laptops).
+    style.animation_time = 0.12;
+    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_theme(egui::Theme::Dark);
 }
 
-fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut data_dir: Option<PathBuf> = None;
-    let mut screenshot: Option<PathBuf> = std::env::var("ADILIVE_SCREENSHOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                print_help();
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("AdiLive v{}", model::VERSION);
-                return Ok(());
-            }
-            "--data-dir" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    data_dir = Some(PathBuf::from(v));
-                } else {
-                    eprintln!("--data-dir butuh nilai folder");
-                    std::process::exit(2);
+/// Headless integration modes used by the audit tests (same engine as UI).
+fn cli_modes(args: &[String]) -> Option<i32> {
+    if args.iter().any(|a| a == "--bench-encode") {
+        // Honest encode measurement: software OpenH264 path timing +
+        // process RSS. Hardware MF timing is laptop-only (probe lists it).
+        for preset in [
+            OutputPreset::P720_30,
+            OutputPreset::P720_60,
+            OutputPreset::P1080_30,
+            OutputPreset::P1080_60,
+        ] {
+            let (w, h) = preset.canvas_size(Orientation::Landscape);
+            let mut enc = match encode::Encoders::new(
+                w,
+                h,
+                preset.fps,
+                preset.recommended_video_bitrate_kbps(),
+                128,
+            ) {
+                Ok(e) => e,
+                Err(e) => {
+                    println!("bench {}: FAIL {e}", preset.short_label());
+                    continue;
+                }
+            };
+            let mut frame = compose::Frame::solid(w, h, [30, 60, 90, 255]);
+            let frames = preset.fps * 2;
+            let t0 = Instant::now();
+            let mut bytes = 0usize;
+            for i in 0..frames {
+                // moving block so inter-frame coding does real work
+                let x = ((i * 17) % (w - 80)) as usize;
+                for y in 40..120usize {
+                    for xx in x..x + 80 {
+                        let idx = (y * w as usize + xx) * 4;
+                        frame.rgba[idx] = 220;
+                        frame.rgba[idx + 1] = 80;
+                        frame.rgba[idx + 2] = 40;
+                    }
+                }
+                match enc.encode_video(&frame, (i as u64) * 1000 / preset.fps as u64, i == 0) {
+                    Ok(out) => bytes += out.iter().map(|o| o.avcc.len()).sum::<usize>(),
+                    Err(e) => {
+                        println!("bench {}: FAIL {e}", preset.short_label());
+                        break;
+                    }
                 }
             }
-            "--screenshot" => {
-                match args.get(i + 1) {
-                    Some(v) if !v.starts_with("--") => {
-                        screenshot = Some(PathBuf::from(v));
-                        i += 1;
+            let secs = t0.elapsed().as_secs_f64();
+            let snap = memguard::snapshot();
+            println!(
+                "bench {} {}x{}@{}: {} frames in {:.2}s = {:.1} fps encode, {} bytes, RSS {:.0} MB, realtime={}",
+                preset.short_label(), w, h, preset.fps, frames, secs,
+                frames as f64 / secs.max(0.001), bytes,
+                snap.process_rss_bytes as f64 / 1048576.0,
+                if frames as f64 / secs.max(0.001) >= preset.fps as f64 { "yes" } else { "no" }
+            );
+        }
+        println!("{}", memguard::describe(&memguard::snapshot()));
+        return Some(0);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--probe") {
+        let _ = pos;
+        let probe = probe::run();
+        for (k, v) in probe.lines {
+            println!("{k}: {v}");
+        }
+        return Some(0);
+    }
+    if args.iter().any(|a| a == "--self-test") {
+        let profile = load_profile();
+        let facts = diagnostics::AppFacts {
+            signed_in: platform::load_session().is_some(),
+            ..Default::default()
+        };
+        let checks = diagnostics::run_hardware(facts, &profile.record_dir);
+        print!("{}", diagnostics::report_text(&checks, &[]));
+        let fails = checks
+            .iter()
+            .filter(|c| c.status == diagnostics::Status::Fail)
+            .count();
+        return Some(if fails == 0 { 0 } else { 1 });
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--browser-audio-test") {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            7,
+            capture::ProviderConfig {
+                kind: SourceKind::Browser,
+                media_path: url,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_secs(8));
+        let packets = browser::BROWSER_AUDIO_PACKETS.load(std::sync::atomic::Ordering::SeqCst);
+        let peak = audio_state.lock().unwrap().browser.peak;
+        let err = providers
+            .state(7)
+            .and_then(|st| st.lock().unwrap().error.clone());
+        println!("browser-audio packets={packets} peak={peak:.3} error={err:?}");
+        providers.stop_all();
+        return Some(if packets > 0 && peak > 0.01 { 0 } else { 1 });
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--capture-test") {
+        let out = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "capture.png".into());
+        let mut providers = Providers::new();
+        providers.sync(&[(1, SourceKind::DisplayCapture, "0".into())]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(frame) = providers.frames().get(&1) {
+                let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone());
+                match img {
+                    Some(img) => {
+                        let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                        match img.save(&out) {
+                            Ok(_) => {
+                                println!(
+                                    "capture ok {}x{} nonblank={} -> {}",
+                                    frame.width, frame.height, nonblank, out
+                                );
+                                providers.stop_all();
+                                return Some(if nonblank { 0 } else { 2 });
+                            }
+                            Err(e) => {
+                                eprintln!("save failed: {e}");
+                                return Some(1);
+                            }
+                        }
                     }
-                    _ => {
-                        screenshot = Some(PathBuf::from("adilive-screenshot.png"));
-                    }
+                    None => return Some(1),
                 }
             }
-            other => {
-                eprintln!("Argumen tidak dikenal: {other} (lihat --help)");
-                std::process::exit(2);
+            if Instant::now() > deadline {
+                let err = providers
+                    .state(1)
+                    .and_then(|s| s.lock().unwrap().error.clone());
+                eprintln!("capture timeout: {:?}", err);
+                providers.stop_all();
+                return Some(1);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--media-test") {
+        // --media-test <file.mp4> <out.png>: play media source, capture frame+audio
+        let file = args.get(pos + 1).cloned().unwrap_or_default();
+        let out = args
+            .get(pos + 2)
+            .cloned()
+            .unwrap_or_else(|| "media.png".into());
+        if let Ok(f) = media::Mp4File::open(&file) {
+            eprintln!(
+                "media tracks video={:?} audio_samples={:?} asc={:?}",
+                f.video.as_ref().map(|t| t.samples.len()),
+                f.audio.as_ref().map(|t| t.samples.len()),
+                f.audio.as_ref().map(|t| t.asc.clone())
+            );
+        }
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            7,
+            capture::ProviderConfig {
+                kind: SourceKind::Media,
+                media_path: file,
+                media_playing: true,
+                media_loop: true,
+                media_volume: 1.0,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_millis(2500));
+        let frame = providers.frames().get(&7).cloned();
+        let (pos_s, dur_s, err) = providers
+            .state(7)
+            .map(|st| {
+                let st = st.lock().unwrap();
+                (st.position, st.duration, st.error.clone())
+            })
+            .unwrap_or((0.0, 0.0, None));
+        let audio_peak = audio_state.lock().unwrap().media.peak;
+        let audio_ring = audio_state.lock().unwrap().media.ring.len();
+        // seek test
+        if let Some(ctl) = providers.media_control(7) {
+            ctl.lock().unwrap().seek_to = Some(0.5);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let pos_after_seek = providers
+            .state(7)
+            .map(|st| st.lock().unwrap().position)
+            .unwrap_or(0.0);
+        providers.stop_all();
+        match frame {
+            Some(frame) => {
+                let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                if let Some(img) =
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+                {
+                    let _ = img.save(&out);
+                }
+                println!(
+                    "media ok {}x{} nonblank={} position={:.2} duration={:.2} audio_peak={:.3} audio_ring={} seek_position={:.2} error={:?} -> {}",
+                    frame.width, frame.height, nonblank, pos_s, dur_s, audio_peak, audio_ring,
+                    pos_after_seek, err, out
+                );
+                return Some(if nonblank && dur_s > 0.0 { 0 } else { 2 });
+            }
+            None => {
+                eprintln!("media timeout error={err:?}");
+                return Some(1);
             }
         }
-        i += 1;
     }
-    let data_dir = data_dir.unwrap_or_else(model::default_data_dir);
-    let _ = std::fs::create_dir_all(&data_dir);
+    if let Some(pos) = args.iter().position(|a| a == "--ingest-test") {
+        // --ingest-test <port>: publish RTMP into Mobile Cast ingest, verify frame+audio
+        let port: u16 = args
+            .get(pos + 1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(11935);
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            9,
+            capture::ProviderConfig {
+                kind: SourceKind::MobileCast,
+                device_id: port.to_string(),
+                media_volume: 1.0,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_millis(500));
+        let url = format!("rtmp://127.0.0.1:{port}/live");
+        let parsed = match rtmp::parse_url(&url, "cast") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ingest url failed: {e}");
+                return Some(1);
+            }
+        };
+        let mut client = match rtmp::RtmpClient::connect(&parsed) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ingest publish connect failed: {e}");
+                providers.stop_all();
+                return Some(1);
+            }
+        };
+        let mut enc = match encode::Encoders::new(640, 360, 30, 1200, 128) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("encoder failed: {e}");
+                return Some(1);
+            }
+        };
+        let mut headers_sent = false;
+        for i in 0..90u64 {
+            let mut frame = compose::Frame::solid(640, 360, [30, 120, 220, 255]);
+            // moving white box so frames differ
+            let bx = ((i * 6) % 560) as usize;
+            for y in 150..210usize {
+                for x in bx..bx + 60 {
+                    let idx = (y * 640 + x) * 4;
+                    frame.rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            if let Ok(list) = enc.encode_video(&frame, i * 33, i % 60 == 0) {
+                for ev in list {
+                    if !headers_sent {
+                        let _ = client.send_avc_header(&ev.sps, &ev.pps);
+                        let _ = client.send_aac_header(enc.asc());
+                        headers_sent = true;
+                    }
+                    let _ = client.send_video(&ev.avcc, ev.pts_ms as u32, ev.keyframe);
+                }
+            }
+            let pcm: Vec<f32> = (0..1600)
+                .flat_map(|n| {
+                    let v = ((n as f32 + i as f32 * 1600.0) * 0.05).sin() * 0.4;
+                    [v, v]
+                })
+                .collect();
+            if let Ok(aus) = enc.encode_audio(&pcm) {
+                for au in aus {
+                    let _ = client.send_audio(&au, (i * 33) as u32);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let frame = providers.frames().get(&9).cloned();
+        let audio_peak = audio_state.lock().unwrap().media.peak;
+        let err = providers
+            .state(9)
+            .and_then(|st| st.lock().unwrap().error.clone());
+        drop(client);
+        providers.stop_all();
+        match frame {
+            Some(frame) => {
+                let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                println!(
+                    "ingest ok {}x{} nonblank={} audio_peak={:.3} error={:?}",
+                    frame.width, frame.height, nonblank, audio_peak, err
+                );
+                return Some(if nonblank { 0 } else { 2 });
+            }
+            None => {
+                eprintln!("ingest timeout error={err:?}");
+                return Some(1);
+            }
+        }
+    }
+    let record = args.iter().position(|a| a == "--record-test");
+    let stream = args.iter().position(|a| a == "--stream-test");
+    if record.is_none() && stream.is_none() {
+        return None;
+    }
+    let secs: u64 = args
+        .iter()
+        .position(|a| a == "--seconds")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let mut profile = demo_profile();
+    if args.iter().any(|a| a == "--dual") {
+        profile.dual_output = true;
+    }
+    if args.iter().any(|a| a == "--multitrack") {
+        profile.multitrack = true;
+    }
+    if args.iter().any(|a| a == "--replay") {
+        profile.replay_secs = 30;
+    }
+    if let Some(preset) = args
+        .iter()
+        .position(|a| a == "--preset")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|v| OutputPreset::parse(v))
+    {
+        profile.set_output_preset(preset);
+        println!("preset {}", preset.short_label());
+    }
+    // animated text so frames change
+    let providers = Providers::new();
+    let audio_state = audio::new_shared();
+    let audio_capture = audio::AudioCapture::start(
+        audio_state.clone(),
+        &profile.mic_device,
+        &profile.desktop_device,
+    );
+    let engine = Engine::start(profile.clone(), audio_state.clone(), providers.registry());
+    if let Some(pos) = record {
+        let path = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "test.mp4".into());
+        engine.send(EngineCmd::StartRecord(PathBuf::from(path)));
+    }
+    if let Some(pos) = stream {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let key = args.get(pos + 2).cloned().unwrap_or_default();
+        let youtube = args
+            .iter()
+            .position(|a| a == "--youtube")
+            .and_then(|p| Some((args.get(p + 1)?.clone(), args.get(p + 2)?.clone())));
+        engine.send(EngineCmd::StartStream { url, key, youtube });
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        // update clock text each 250ms
+        for scene in profile.scenes.iter_mut() {
+            for src in scene.sources.iter_mut() {
+                if src.kind == SourceKind::Text {
+                    src.text = format!("AdiLive test {:.1}s", start.elapsed().as_secs_f32());
+                }
+            }
+        }
+        {
+            let mut cfg = engine.config.lock().unwrap();
+            cfg.profile = profile.clone();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let stats = engine.stats.lock().unwrap().clone();
+    println!(
+        "encoded={} dropped={} streaming={} recording={} bitrate={} error={:?}",
+        stats.encoded_frames,
+        stats.dropped_frames,
+        stats.streaming,
+        stats.recording,
+        stats.stream_bitrate_kbps,
+        stats.last_error
+    );
+    for ev in &stats.events {
+        println!("event: {ev}");
+    }
+    if args.iter().any(|a| a == "--replay") {
+        if let Some(pos) = args.iter().position(|a| a == "--replay-path") {
+            if let Some(path) = args.get(pos + 1) {
+                engine.send(EngineCmd::SaveReplay {
+                    secs: 3,
+                    path: PathBuf::from(path),
+                });
+                std::thread::sleep(Duration::from_millis(600));
+                let stats = engine.stats.lock().unwrap().clone();
+                println!(
+                    "replay_buffered={:.1}s error={:?}",
+                    stats.replay_buffered_secs, stats.last_error
+                );
+                for ev in &stats.events {
+                    println!("event: {ev}");
+                }
+            }
+        }
+    }
+    engine.shutdown();
+    audio_capture.stop();
+    Some(if stats.encoded_frames > 0 { 0 } else { 1 })
+}
 
-    let window_icon = image::load_from_memory(include_bytes!("../assets/icons/icon-256.png"))
-        .ok()
-        .map(|img| {
-            let img = img.to_rgba8();
-            let (w, h) = img.dimensions();
-            egui::IconData { rgba: img.into_raw(), width: w, height: h }
-        });
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("AdiLive v{}", model::VERSION));
-    if let Some(icon) = window_icon {
-        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli_modes(&args) {
+        std::process::exit(code);
     }
+    let demo = args.iter().any(|a| a.starts_with("--demo"));
+    let demo_signin = args.iter().any(|a| a == "--demo-signin");
+    let demo_hub = args.iter().any(|a| a == "--demo-hub");
+    let demo_camera = args.iter().any(|a| a == "--demo-camera");
+    let demo_phone = args.iter().any(|a| a == "--demo-phone");
+    let demo_iphone = args.iter().any(|a| a == "--demo-iphone");
+    let demo_livefeed = args.iter().any(|a| a == "--demo-livefeed");
+    let demo_detached = args.iter().any(|a| a == "--demo-detached");
     let options = eframe::NativeOptions {
-        viewport: viewport
+        viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1100.0, 700.0]),
+            .with_min_inner_size([1100.0, 700.0])
+            .with_title("AdiLive"),
         ..Default::default()
     };
     eframe::run_native(
         "AdiLive",
         options,
         Box::new(move |cc| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = PANEL;
-            visuals.window_fill = CARD;
-            visuals.extreme_bg_color = BG;
-            visuals.faint_bg_color = PANEL;
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-            visuals.widgets.inactive.bg_fill = CARD;
-            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-            visuals.widgets.hovered.bg_fill = SELECTED;
-            visuals.widgets.active.bg_fill = PRIMARY;
-            visuals.selection.bg_fill = SELECTED;
-            visuals.hyperlink_color = PRIMARY;
-            cc.egui_ctx.set_visuals(visuals);
-            let app = AdiLiveApp::new(data_dir, screenshot);
-            if (app.state.settings.ui_scale - 1.0).abs() > f32::EPSILON {
-                cc.egui_ctx.set_zoom_factor(app.state.settings.ui_scale);
+            apply_theme(&cc.egui_ctx);
+            let mut app = AdiLive::new(demo);
+            app.show_signin = demo_signin;
+            app.show_extension_hub = demo_hub;
+            app.show_camera_devices = demo_camera;
+            if demo_phone {
+                app.phone_popup = Some(extras::CastKind::IphoneAirPlay);
             }
+            if demo_iphone {
+                app.phone_popup = Some(extras::CastKind::IphoneUsb);
+            }
+            app.show_live_feed_settings = demo_livefeed;
+            app.detached_preview = demo_detached;
+            if demo_detached { app.notice = Some("Profile saved.".into()); }
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::ease_out;
+
+    #[test]
+    fn ease_out_bounds_and_monotonic() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(-1.0), 0.0);
+        assert_eq!(ease_out(2.0), 1.0);
+        let mut prev = 0.0;
+        for i in 0..=10 {
+            let v = ease_out(i as f32 / 10.0);
+            assert!(v >= prev && v <= 1.0);
+            prev = v;
+        }
+        // Fast start: halfway through time is most of the way there.
+        assert!(ease_out(0.5) > 0.8);
+    }
 }
