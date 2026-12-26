@@ -9,6 +9,7 @@ function emit(ok, message, usedModel = model) {
 if (!key) { emit(false, 'Gemini belum aktif: API key kosong. Isi key gratis dari Google AI Studio.'); process.exit(1); }
 try {
   const r = await geminiChat({ key, model, timeoutMs: 30000, maxTokens: 60,
+    onStatus: (st) => { if (st.state !== 'active') emit(true, st.message, st.model); },
     messages: [{ role: 'user', content: 'Balas satu kalimat pendek Bahasa Indonesia: sapa penonton LIVE.' }] });
   emit(true, `Gemini AKTIF (${r.model}): "${r.texto.trim().slice(0, 140)}"`, r.model);
 } catch (e) {

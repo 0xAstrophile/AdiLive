@@ -2,8 +2,14 @@
 // gemini-3.8-flash; gemini-2.0-flash was shut down and returns 404.
 // If the preferred model is unavailable for a key, ask the key which
 // models it can use (GET /v1beta/models) and fall back in order.
+// Transient capacity errors (notably HTTP 503 "high demand") also fall
+// through to the next model immediately, then the whole candidate list
+// is retried with exponential backoff + jitter. The caller's serial
+// queue keeps the request alive across those retries, so a busy model
+// does not drop the queued comment/gift.
 export const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
 export const GEMINI_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+export const GEMINI_TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 export function geminiCandidates(preferred) {
@@ -36,11 +42,20 @@ async function listModels(key, fetchImpl, timeoutMs) {
   } catch { return null; }
 }
 
+const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
 /**
  * One stateless Interactions API call. messages: [{role, content}].
- * Returns { texto, cortado, pensou, model } or throws with exact error.
+ * Returns { texto, cortado, pensou, model, attempts } or throws with
+ * the exact last error. onStatus({state, model, status, attempt,
+ * message}) reports fallback/retry/active so the UI can show which
+ * model is actually answering.
  */
-export async function geminiChat({ key, model, messages, temperature, maxTokens, formato, timeoutMs = 20000, fetchImpl = fetch }) {
+export async function geminiChat({
+  key, model, messages, temperature, maxTokens, formato,
+  timeoutMs = 20000, fetchImpl = fetch, onStatus,
+  rounds = 2, sleepImpl = defaultSleep, randomImpl = Math.random,
+}) {
   const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
   const input = messages.filter(m => m.role !== 'system')
     .map(m => `${m.role === 'assistant' ? 'Adi AI' : 'Pengguna'}: ${m.content}`).join('\n');
@@ -50,34 +65,78 @@ export async function geminiChat({ key, model, messages, temperature, maxTokens,
     const filtered = candidates.filter(c => available.has(c));
     if (filtered.length) candidates = filtered;
   }
+  const totalRounds = Math.max(1, rounds);
   let lastError;
-  for (const candidate of candidates) {
-    const body = {
-      model: candidate,
-      input,
-      store: false,
-      generation_config: { max_output_tokens: Math.max(512, maxTokens || 60) },
-    };
-    if (system) body.system_instruction = system;
-    if (formato) body.response_format = { type: 'text', mime_type: 'application/json', schema: formato };
-    const res = await fetchImpl(`${BASE}/interactions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'Api-Revision': '2026-05-20' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      const texto = extractGeminiText(data);
-      if (texto.trim()) return { texto, cortado: false, pensou: false, model: candidate };
-      lastError = new Error(`Gemini ${candidate} merespons kosong`);
-      continue;
+  let attempt = 0;
+  for (let round = 0; round < totalRounds; round++) {
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      attempt++;
+      const body = {
+        model: candidate,
+        input,
+        store: false,
+        generation_config: { max_output_tokens: Math.max(512, maxTokens || 60) },
+      };
+      if (system) body.system_instruction = system;
+      if (formato) body.response_format = { type: 'text', mime_type: 'application/json', schema: formato };
+      let res;
+      let data;
+      try {
+        res = await fetchImpl(`${BASE}/interactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'Api-Revision': '2026-05-20' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (e) {
+        // Network failure / timeout: another model (or the next round)
+        // may well answer; never drop the queued request on this.
+        lastError = new Error(`Gemini jaringan/timeout (${candidate}): ${e.message}`);
+        const more = i + 1 < candidates.length || round + 1 < totalRounds;
+        if (!more) throw lastError;
+        const next = candidates[i + 1] || candidates[0];
+        onStatus?.({ state: 'fallback', model: next, status: 0, attempt, message: `${candidate} gagal jaringan/timeout, mencoba ${next}...` });
+        await sleepImpl(Math.min(3000, 250 * 2 ** attempt) + Math.floor(randomImpl() * 250));
+        continue;
+      }
+      if (res.ok) {
+        const texto = extractGeminiText(data);
+        if (texto.trim()) {
+          onStatus?.({ state: 'active', model: candidate, status: res.status, attempt, message: `Gemini AKTIF (${candidate})` });
+          return { texto, cortado: false, pensou: false, model: candidate, attempts: attempt };
+        }
+        lastError = new Error(`Gemini ${candidate} merespons kosong`);
+        const more = i + 1 < candidates.length || round + 1 < totalRounds;
+        if (!more) throw lastError;
+        const next = candidates[i + 1] || candidates[0];
+        onStatus?.({ state: 'fallback', model: next, status: res.status, attempt, message: `${candidate} merespons kosong, mencoba ${next}...` });
+        await sleepImpl(Math.min(3000, 250 * 2 ** attempt) + Math.floor(randomImpl() * 250));
+        continue;
+      }
+      const message = data.error?.message || `HTTP ${res.status}`;
+      lastError = new Error(`Gemini HTTP ${res.status} (${candidate}): ${message}`);
+      const modelUnavailable = [400, 404].includes(res.status)
+        && /model|not found|no longer available|not supported/i.test(message);
+      const transient = GEMINI_TRANSIENT_STATUSES.has(res.status);
+      // A bad key / permission error fails identically on every model:
+      // report it exactly instead of burning the queue on retries.
+      if (!modelUnavailable && !transient) throw lastError;
+      const more = i + 1 < candidates.length || round + 1 < totalRounds;
+      if (!more) throw lastError;
+      const next = candidates[i + 1] || candidates[0];
+      const reason = res.status === 503 ? 'penuh (503 high demand)' : `HTTP ${res.status}`;
+      onStatus?.({
+        state: i + 1 < candidates.length ? 'fallback' : 'retry',
+        model: next, status: res.status, attempt,
+        message: `Gemini ${candidate} ${reason}, mencoba ${next}...`,
+      });
+      // Short hop to the next model; longer exponential backoff before
+      // a fresh round over the whole list. Jitter avoids retry storms.
+      const base = i + 1 < candidates.length ? 200 : Math.min(4000, 800 * 2 ** round);
+      await sleepImpl(base + Math.floor(randomImpl() * 250));
     }
-    const message = data.error?.message || `HTTP ${res.status}`;
-    lastError = new Error(`Gemini HTTP ${res.status} (${candidate}): ${message}`);
-    // Only model-availability errors fall through to the next model;
-    // a bad key / quota error would fail identically on every model.
-    if (![400, 404].includes(res.status) || !/model|not found|no longer available|not supported/i.test(message)) throw lastError;
   }
   throw lastError || new Error('Gemini tidak merespons');
 }

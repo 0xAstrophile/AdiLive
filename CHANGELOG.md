@@ -4,6 +4,43 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.9]
+
+Gemini high-demand fallback.
+
+- HTTP 503 ("gemini-3.8-flash is currently experiencing high
+  demand") no longer fails the request: Adi AI immediately falls
+  back to the next model the key can use
+  (`gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite`), and if
+  every model is busy it retries the whole list once more with
+  exponential backoff and jitter. The same transient handling
+  covers 408/429/500/502/504, network failures, timeouts, and
+  empty responses. A bad key or permission error is still reported
+  exactly without retrying every model.
+- The serial request queue is preserved across retries: queued
+  comments and gifts wait out the failure pause instead of being
+  dropped, so the host still answers them when a model frees up.
+- Lip-sync now follows the real Ardi audio: the queue sends the
+  measured MP3 duration (and any jingle delay before it) to the
+  overlay, the Indonesian viseme timeline is scaled to that
+  duration, and the mouth starts when the voice starts instead of
+  1.7 s later when the narration box appeared. Jaw movement is
+  stronger with faster attack, and the idle smile no longer masks
+  the mouth while speaking. Caption word highlighting uses the
+  same audio duration.
+- The streaming overlay is fully Indonesian (software UI is
+  unchanged): "Target hadiah", "SEDANG BICARA", gift menu
+  "MERAH MUDA NEON & DENYUT / BIRU FUTURISTIK + KACAMATA &
+  HEADSET / LEDAKAN MATAHARI + JOGET / PLASMA ANGKASA + PETIR /
+  MAHKOTA 3D + SEMUA!", and HADIAH / MENGIKUTI / MEMBAGIKAN tags.
+- Status shows the model that actually answered: Manage Broadcast
+  and "Tes Gemini" report the fallback hop (for example
+  "Gemini gemini-3.8-flash penuh (503 high demand), mencoba
+  gemini-3.5-flash-lite...") and then "Gemini AKTIF (<model>)"
+  for the active model. Gemini stays the top priority, local AI
+  stays off by default, and the local answer store keeps learning
+  from Gemini answers.
+
 ## [1.4.8]
 
 Gemini model fix and dependency refresh (checked 2026-12-26).

@@ -185,8 +185,8 @@ test('overlay: kepala besar tengah, kotak komentar->narasi, menu efek gift', () 
   assert.ok(!aiHost.includes('holoBob'), 'animasi bob/geser harus hilang');
   // Kotak bawah: komentar muncul dulu, lalu berubah narasi bot.
   assert.ok(aiHost.includes('id="box"') && aiHost.includes('commentText'));
-  assert.ok(aiHost.includes("showBox('ADI AI','MENJAWAB','')"));
-  assert.ok(aiHost.includes('narrate(phrase)'));
+  assert.ok(aiHost.includes("showBox('ADI AI','MENJAWAB',phrase)"));
+  assert.ok(aiHost.includes('narrate(phrase,a.speechDurationMs,a.speechDelayMs'));
   assert.ok(aiHost.includes('giftFx(a)') && aiHost.includes('id="menu"'));
   const index = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
   assert.match(index, /#head\{position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
@@ -211,7 +211,19 @@ test('edgeProxyAgent honours HTTPS_PROXY, kosong = direct', () => {
 
 test('overlay AI Host gaya Micin: goal, menu efek, kotak komentar->narasi', () => {
   const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
-  for (const needle of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'MAHKOTA 3D', 'ADI AI', 'SPEAKING', 'id="box"', 'KOMENTAR', 'MENJAWAB']) {
+  for (const needle of ['Target hadiah', 'MERAH MUDA NEON', 'BIRU FUTURISTIK', 'LEDAKAN MATAHARI', 'PLASMA ANGKASA', 'MAHKOTA 3D', 'ADI AI', 'SEDANG BICARA', 'id="box"', 'KOMENTAR', 'MENJAWAB', 'speechDurationMs', 'speechDelayMs']) {
     assert.ok(html.includes(needle), needle);
   }
+});
+
+test('overlay streaming hanya Bahasa Indonesia, lip-sync dari durasi audio', () => {
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host.html'), 'utf8');
+  const idx = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'index.html'), 'utf8');
+  for (const bad of ['Gift goal', 'NEON PINK', 'CYBER BLUE', 'SOLAR FLARE', 'VOID PLASMA', 'SPEAKING', 'ANSWER ME FIRST', 'HYPE ME UP']) {
+    assert.ok(!html.includes(bad) && !idx.includes(bad), bad);
+  }
+  const queue = fs.readFileSync(path.join(ROOT_DIR, 'src', 'queue.js'), 'utf8');
+  assert.ok(queue.includes('announcement.speechDurationMs'));
+  const head = fs.readFileSync(path.join(ROOT_DIR, 'overlay', 'ai-host', 'head.src.js'), 'utf8');
+  assert.ok(head.includes('durationMs / totalUnits'));
 });

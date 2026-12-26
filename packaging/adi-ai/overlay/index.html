@@ -16,7 +16,7 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh}
 </style></head><body><div id="stage">
 <canvas id="head" width="720" height="820"></canvas>
 <div id="caption"></div>
-<div id="gifts"><div><div class="gifticon">🌹</div>ANSWER ME FIRST</div><div><div class="gifticon">🍩</div>HYPE ME UP</div></div>
+<div id="gifts"><div><div class="gifticon">🌹</div>JAWAB AKU DULU</div><div><div class="gifticon">🍩</div>SEMANGATI AKU</div></div>
 <div id="burst">🎁</div></div>
 <script>
 const cv=document.getElementById('head'),ctx=cv.getContext('2d');
@@ -41,10 +41,10 @@ function drawHead(t){
  requestAnimationFrame(drawHead)}
 requestAnimationFrame(drawHead);
 const $=id=>document.getElementById(id);let capTimer=null;
-function caption(text){const words=String(text||'').split(/\s+/).filter(Boolean);if(!words.length)return;
- talkingUntil=Date.now()+Math.max(1800,words.length*420);let i=0;clearInterval(capTimer);
+function caption(text,durationMs,delayMs){const words=String(text||'').split(/\s+/).filter(Boolean);if(!words.length)return;
+ const dur=Math.max(600,Number(durationMs)||words.length*420);talkingUntil=Date.now()+(Number(delayMs)||0)+dur;let i=0;clearInterval(capTimer);
  const step=()=>{$('caption').textContent=words.slice(Math.max(0,i-2),i+1).join(' ');i++;if(i>words.length){clearInterval(capTimer);setTimeout(()=>$('caption').textContent='',900)}};
- step();capTimer=setInterval(step,420)}
+ setTimeout(()=>{step();capTimer=setInterval(step,Math.max(120,dur/Math.max(1,words.length)))},Number(delayMs)||0)}
 function burst(){const b=$('burst');b.classList.remove('pop');void b.offsetWidth;b.classList.add('pop');
  for(let i=0;i<22;i++){const s=document.createElement('div');s.className='spark';s.textContent=['✨','🌹','⭐','💛'][i%4];
  s.style.left=(55+Math.random()*40)+'%';s.style.top=(45+Math.random()*25)+'%';document.body.appendChild(s);setTimeout(()=>s.remove(),2500)}}
@@ -53,7 +53,7 @@ function show(a){
  // Visual komentar/chat penonton dihilangkan (lihat ai-host.html):
  // host tetap balas bersuara, tampil hanya caption host + gift.
  if(a.type==='gift')burst();
- if(a.phrase)caption(a.phrase);
+ if(a.phrase)caption(a.phrase,a.speechDurationMs,a.speechDelayMs);
  if(a.type==='gift')hue=hue===24?205:24;
 }
 const token=new URLSearchParams(location.search).get('token');
@@ -61,7 +61,7 @@ function connect(){const ws=new WebSocket('ws://'+location.host+'/'+(token?'?tok
  ws.onmessage=e=>{try{show(JSON.parse(e.data))}catch(_){}};ws.onclose=()=>setTimeout(connect,2000);ws.onerror=()=>ws.close()}
 if(location.host)connect();
 if(new URLSearchParams(location.search).has('demo')){
- setTimeout(()=>show({type:'comment',nome:'Elle',commentText:'Who is the best streamer?',phrase:'Yang terbaik itu kamu, Elle, jelas dong!'}),600);
+ setTimeout(()=>show({type:'comment',nome:'Elle',commentText:'Siapa penyiar terbaik?',phrase:'Yang terbaik itu kamu, Elle, jelas dong!'}),600);
  setTimeout(()=>show({type:'gift',nome:'Nova',giftName:'Rose',phrase:'Makasih banyak Nova, mawar kamu bikin aku semangat!'}),5200);
 }
 </script></body></html>

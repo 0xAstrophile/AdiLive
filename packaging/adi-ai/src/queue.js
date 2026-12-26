@@ -388,6 +388,11 @@ export class ThankQueue {
       }
       duracoes.push(dur || 0);
     }
+    // Lip-sync timing for the overlay: the spoken phrase is the last
+    // audio file; anything before it (jingle/chant) is the delay, and
+    // its measured MP3 duration scales the viseme timeline to Ardi.
+    announcement.speechDelayMs = Math.round(duracoes.slice(0, -1).reduce((a, d) => a + d, 0) * 1000);
+    announcement.speechDurationMs = duracoes.length ? Math.round(duracoes[duracoes.length - 1] * 1000) : 0;
     const total = duracoes.reduce((soma, d) => soma + d, 0);
     if (total > 0) {
       const camposDuracao = [
@@ -424,6 +429,8 @@ export class ThankQueue {
     }
     const duracoes = [];
     for (const f of audioFiles) duracoes.push((await audioDurationSeconds(f)) || 0);
+    announcement.speechDelayMs = Math.round(duracoes.slice(0, -1).reduce((a, d) => a + d, 0) * 1000);
+    announcement.speechDurationMs = duracoes.length ? Math.round(duracoes[duracoes.length - 1] * 1000) : 0;
     return { announcement, audioFiles, duracoes };
   }
 

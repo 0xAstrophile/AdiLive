@@ -53,20 +53,20 @@ const holoTarget = holoColor.clone();
 // ---------------------------------------------------------------- hologram
 // Indonesian viseme -> Face Cap (ARKit) blendshape weights.
 const VISEMES = {
-  aa: { jawOpen: 0.62, mouthLowerDown_L: 0.3, mouthLowerDown_R: 0.3 },
-  E: { jawOpen: 0.34, mouthStretch_L: 0.45, mouthStretch_R: 0.45 },
-  I: { jawOpen: 0.16, mouthStretch_L: 0.6, mouthStretch_R: 0.6, mouthSmile_L: 0.25, mouthSmile_R: 0.25 },
-  O: { jawOpen: 0.5, mouthFunnel: 0.72 },
-  U: { jawOpen: 0.3, mouthPucker: 0.82, mouthFunnel: 0.35 },
+  aa: { jawOpen: 0.85, mouthLowerDown_L: 0.3, mouthLowerDown_R: 0.3 },
+  E: { jawOpen: 0.48, mouthStretch_L: 0.45, mouthStretch_R: 0.45 },
+  I: { jawOpen: 0.24, mouthStretch_L: 0.6, mouthStretch_R: 0.6, mouthSmile_L: 0.25, mouthSmile_R: 0.25 },
+  O: { jawOpen: 0.68, mouthFunnel: 0.72 },
+  U: { jawOpen: 0.42, mouthPucker: 0.82, mouthFunnel: 0.35 },
   PP: { mouthPress_L: 0.85, mouthPress_R: 0.85, mouthClose: 0.5 },
   FF: { jawOpen: 0.08, mouthRollLower: 0.65 },
   TH: { jawOpen: 0.22, tongueOut: 0.4 },
-  DD: { jawOpen: 0.24 },
-  kk: { jawOpen: 0.32 },
-  CH: { jawOpen: 0.26, mouthFunnel: 0.45 },
+  DD: { jawOpen: 0.36 },
+  kk: { jawOpen: 0.45 },
+  CH: { jawOpen: 0.38, mouthFunnel: 0.45 },
   SS: { jawOpen: 0.09, mouthStretch_L: 0.35, mouthStretch_R: 0.35 },
-  nn: { jawOpen: 0.2 },
-  RR: { jawOpen: 0.3, mouthFunnel: 0.3 },
+  nn: { jawOpen: 0.3 },
+  RR: { jawOpen: 0.42, mouthFunnel: 0.3 },
   sil: { mouthSmile_L: 0.16, mouthSmile_R: 0.16 },
 };
 const UNIT_MS = 68; // lipsync-id durations are relative units, ~68 ms each
@@ -283,7 +283,7 @@ async function initHologram() {
     // Current viseme target (speech timeline, generic flap, or idle smile)
     let target = VISEMES.sil;
     if (speech) {
-      const el = (now - speech.start) / UNIT_MS;
+      const el = (now - speech.start) / (speech.unitMs || UNIT_MS);
       let i = speech.visemes.length - 1;
       while (i > 0 && speech.times[i] > el) i--;
       if (el > speech.times[i] + speech.durations[i] + 2) speech = null;
@@ -296,7 +296,7 @@ async function initHologram() {
     }
     // Idle smile + brow lift while speaking (improved standalone), merged as
     // a floor so visemes/expressions can still exceed it.
-    const idleSmile = 0.12 + Math.max(0, Math.sin(t * 0.37)) * 0.3;
+    const idleSmile = speech ? 0.04 : 0.12 + Math.max(0, Math.sin(t * 0.37)) * 0.3;
     const jaw = target.jawOpen || 0;
     target = {
       ...target,
@@ -328,7 +328,7 @@ async function initHologram() {
       for (const name in dict) {
         const goal = want[name] || 0;
         const cur = morphNow[name] || 0;
-        const next = cur + (goal - cur) * (1 - Math.exp(-dt * (goal > cur ? 26 : 15)));
+        const next = cur + (goal - cur) * (1 - Math.exp(-dt * (goal > cur ? 42 : 24)));
         morphNow[name] = next; inf[dict[name]] = next;
       }
     }
@@ -410,7 +410,7 @@ async function initAvatar() {
 
 // Called by overlay with the spoken phrase: animate Indonesian visemes.
 // Audio is AdiLive server TTS only (Ardi +10%); no browser voice here.
-window.__speak = text => {
+window.__speak = (text, durationMs, delayMs) => {
   if (!ready || !text) return;
   if (mode === 'avatar') {
     try { head.speakText(String(text), { avatarMute: true, lipsyncLang: 'id' }); } catch (e) { console.error(e); }
@@ -418,7 +418,12 @@ window.__speak = text => {
   }
   try {
     const o = lipsync.wordsToVisemes(lipsync.preProcessText(String(text)));
-    speech = { ...o, start: performance.now() };
+    // Scale the viseme timeline to the real Ardi MP3 duration so the
+    // mouth starts and ends with the voice, not a fixed 68 ms guess.
+    const totalUnits = o.times.length ? o.times[o.times.length - 1] + o.durations[o.durations.length - 1] : 0;
+    const unitMs = durationMs > 0 && totalUnits > 0
+      ? Math.min(115, Math.max(32, durationMs / totalUnits)) : UNIT_MS;
+    speech = { ...o, unitMs, start: performance.now() + Math.max(0, Number(delayMs) || 0) };
     window.__speech = speech; // diagnostics
   } catch (e) { console.error(e); }
 };

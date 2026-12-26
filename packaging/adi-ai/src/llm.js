@@ -123,7 +123,15 @@ function corpoDoPedido(mensagens, { temperature, maxTokens, formato }) {
 
 async function pedir(mensagens, opcoes, prazoMs) {
   if (config.llm.geminiKey) {
-    const r = await geminiChat({ key: config.llm.geminiKey, model: config.llm.geminiModel, messages: mensagens, temperature: opcoes.temperature, maxTokens: opcoes.maxTokens, formato: opcoes.formato, timeoutMs: prazoMs });
+    const r = await geminiChat({
+      key: config.llm.geminiKey, model: config.llm.geminiModel, messages: mensagens,
+      temperature: opcoes.temperature, maxTokens: opcoes.maxTokens, formato: opcoes.formato, timeoutMs: prazoMs,
+      onStatus: (st) => {
+        if (st.state === 'active') return; // iaRespondeu reports the active model
+        log('llm', st.message);
+        if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: true, model: st.model, message: st.message + ' Antrean tetap jalan.' }));
+      },
+    });
     config.llm.geminiModel = r.model; // remember the model that actually answered
     return r;
   }
@@ -150,7 +158,6 @@ async function pedir(mensagens, opcoes, prazoMs) {
 
 function iaRespondeu() {
   iaPausadaAte = 0; // respondeu: a pausa de uma falha anterior não vale mais
-  if (llmOk === true) return;
   llmOk = true;
   log('llm', config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel})` : `AI lokal aktif (${config.llm.model})`);
   if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: !!config.llm.geminiKey, model: config.llm.geminiKey ? config.llm.geminiModel : config.llm.model, message: config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel}) - prioritas utama, tampungan lokal ${tampunganCount()} jawaban.` : `AI lokal aktif (${config.llm.model}) - dinyalakan manual.` }));
@@ -181,6 +188,12 @@ function respostaInutil(tipo, motivo) {
  */
 async function conversar(mensagens, opcoes) {
   if (controleIA.silenciada) return null;
+  // Antrean tidak hilang: tunggu jeda kegagalan/aquecimento selesai
+  // (maks 35 dtk) daripada membuang komentar/gift yang sudah antre.
+  const tungguSampai = Date.now() + 35000;
+  while ((aquecendo || Date.now() < iaPausadaAte) && Date.now() < tungguSampai) {
+    await new Promise(r => setTimeout(r, Math.min(500, Math.max(50, iaPausadaAte - Date.now()))));
+  }
   if (aquecendo || Date.now() < iaPausadaAte) return null;
   const tipo = opcoes.formato ? 'moderacao' : 'fala';
   try {

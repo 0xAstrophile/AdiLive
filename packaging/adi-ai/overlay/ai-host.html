@@ -3,7 +3,7 @@
 *{margin:0;box-sizing:border-box;font-family:Inter,system-ui,'Segoe UI',sans-serif}
 body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
 #stage{position:relative;width:min(100vw,56.25vh);height:min(100vh,177.78vw);flex:none;overflow:hidden;background:radial-gradient(ellipse 78% 44% at 50% 42%,var(--glow,rgba(255,106,0,.22)),rgba(24,12,4,.5) 48%,#000 74%),radial-gradient(ellipse at 50% 112%,rgba(59,130,246,.12),transparent 55%),#000;transition:background .6s}
-/* Gift goal (atas, di bawah top bar TikTok) */
+/* Target hadiah (atas, di bawah bilah atas TikTok) */
 #goal{position:absolute;left:16%;right:16%;top:8.5%;text-align:center;z-index:5}
 #goal .lbl{font-size:21px;font-weight:700;color:#cfe8ff;text-shadow:0 2px 8px #000}
 #goal .bar{margin-top:6px;height:26px;background:rgba(255,255,255,.92);clip-path:polygon(3% 0,100% 0,97% 100%,0 100%);position:relative;overflow:hidden}
@@ -17,11 +17,12 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #orbit{position:absolute;left:50%;top:24%;width:96%;aspect-ratio:2.6;transform:translateX(-50%);border:3px solid rgba(56,189,248,.0);border-top-color:rgba(56,189,248,.75);border-radius:50%;z-index:1;filter:drop-shadow(0 0 12px rgba(56,189,248,.8))}
 #orbit2{position:absolute;left:50%;top:21.5%;width:104%;aspect-ratio:2.9;transform:translateX(-50%);border:2px solid transparent;border-top-color:rgba(56,189,248,.45);border-radius:50%;z-index:1}
 .tick{position:absolute;width:3px;height:16px;background:#f97316;z-index:1;box-shadow:0 0 8px #f97316}
+#mouth{position:absolute;left:50%;top:54.2%;transform:translate(-50%,-50%);width:92px;height:7px;border-radius:50%;background:rgba(5,2,0,.94);border:2px solid rgba(255,170,90,.85);z-index:3;box-shadow:0 0 14px rgba(255,106,0,.35);transition:none}
 #collar{position:absolute;left:50%;top:66.8%;transform:translateX(-50%);width:74%;height:9%;z-index:3;background:linear-gradient(180deg,#123a5c,#0a1e33);clip-path:polygon(6% 0,94% 0,100% 78%,88% 100%,12% 100%,0 78%);border-top:3px solid #f97316;display:flex;align-items:center;justify-content:center;gap:14px}
 #collar i{width:22px;height:22px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffd9a0,#f97316 70%);box-shadow:0 0 18px #f97316}
 #crown{position:absolute;left:50%;top:13.5%;transform:translateX(-50%) scale(0);width:110px;height:110px;z-index:6;filter:drop-shadow(0 0 24px gold);transition:transform .45s cubic-bezier(.34,1.56,.64,1)}
 #crown.on{transform:translateX(-50%) scale(1)}
-/* Menu efek gift kanan */
+/* Menu efek hadiah kanan */
 #menu{position:absolute;right:3%;top:30%;width:27%;z-index:5;display:flex;flex-direction:column;gap:27px;text-align:left}
 #menu .item{display:flex;align-items:center;justify-content:flex-start;gap:10px;font-size:17px;font-weight:800;font-style:italic;letter-spacing:.02em;color:#e5e7eb;text-shadow:0 2px 10px #000;padding:8px 10px;border-radius:14px;border:1px solid transparent;transition:all .35s}
 #menu .item .ic{width:38px;height:38px;flex:none;filter:drop-shadow(0 4px 10px rgba(0,0,0,.7))}#menu .item .ic svg{width:100%;height:100%;display:block}
@@ -31,7 +32,7 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #menu .item[data-fx="flare"].on{box-shadow:0 0 26px rgba(249,115,22,.9)}
 #menu .item[data-fx="void"].on{box-shadow:0 0 26px rgba(168,85,247,.9)}
 #menu .item[data-fx="crown"].on{box-shadow:0 0 30px rgba(250,204,21,.95)}
-/* Nama host + speaking + waveform */
+/* Nama host + sedang bicara + gelombang suara */
 #brand{position:absolute;left:0;right:0;top:75.5%;text-align:center;z-index:5}
 #brand .name{font-size:48px;font-weight:900;letter-spacing:.04em;text-shadow:0 4px 24px #000}
 #brand .speaking{margin-top:4px;font-size:21px;font-weight:800;letter-spacing:.55em;color:#fb923c;opacity:.35;transition:opacity .3s}
@@ -58,17 +59,17 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 .pulse{animation:pulse 1s ease-in-out 3}
 @keyframes pulse{50%{filter:drop-shadow(0 0 46px rgba(236,72,153,.95))}}
 </style></head><body><div id="stage">
-<div id="goal"><div class="lbl" id="goallbl">Gift goal 0/1000</div><div class="bar"><div class="fill" id="goalfill"></div><div class="pct" id="goalpct">0%</div></div></div>
+<div id="goal"><div class="lbl" id="goallbl">Target hadiah 0/1000</div><div class="bar"><div class="fill" id="goalfill"></div><div class="pct" id="goalpct">0%</div></div></div>
 <div id="orbit"></div><div id="orbit2"></div><div id="crown"><svg viewBox="0 0 48 48"><path d="M6 36 4 16l13 9L24 8l7 17 13-9-2 20z" fill="#facc15" stroke="#f59e0b" stroke-width="2"/><rect x="6" y="36" width="36" height="5" rx="2" fill="#f59e0b"/><circle cx="24" cy="28" r="3.4" fill="#ec4899"/><circle cx="13" cy="31" r="2.4" fill="#38bdf8"/><circle cx="35" cy="31" r="2.4" fill="#a855f7"/></svg></div>
-<div id="headwrap"></div><div id="collar"><i></i><i></i><i></i></div>
+<div id="headwrap"></div><div id="mouth"></div><div id="collar"><i></i><i></i><i></i></div>
 <div id="menu">
- <div class="item" data-fx="pink"><span class="ic"><svg viewBox="0 0 48 48"><path d="M24 42c-2-8-2-14 0-20" stroke="#22c55e" stroke-width="3" fill="none"/><path d="M24 30c-6 0-10-3-11-8 6 0 10 3 11 8zM24 34c6 0 10-3 11-8-6 0-10 3-11 8z" fill="#22c55e"/><circle cx="24" cy="15" r="9" fill="#ec4899"/><path d="M18 15a6 6 0 0 1 12 0 6 6 0 0 1-12 0M21 15a3 3 0 0 1 6 0" fill="none" stroke="#fbcfe8" stroke-width="2.4"/></svg></span><span>NEON PINK &amp; PULSE</span></div>
- <div class="item" data-fx="blue"><span class="ic"><svg viewBox="0 0 48 48"><path d="M14 40V22a10 10 0 0 1 20 0v18" fill="none" stroke="#38bdf8" stroke-width="4"/><rect x="8" y="24" width="10" height="16" rx="5" fill="#0284c7"/><rect x="30" y="24" width="10" height="16" rx="5" fill="#0284c7"/><path d="M24 38c-7-5-10-8-10-12a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 4-3 7-10 12z" fill="#f472b6"/></svg></span><span>CYBER BLUE + KACAMATA &amp; HEADSET</span></div>
- <div class="item" data-fx="flare"><span class="ic"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17" fill="#f59e0b"/><path d="M10 22a14 14 0 0 1 28-2c-4 3-7-1-11 2s-8 5-12 2-5-2-5-2z" fill="#ec4899"/><circle cx="24" cy="24" r="6" fill="#111827"/><g stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M15 17l4 2M30 14l3 3M33 30l-4 1M16 32l4-2"/></g></svg></span><span>SOLAR FLARE + JOGET</span></div>
- <div class="item" data-fx="void"><span class="ic"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="16" fill="#312e81"/><circle cx="17" cy="18" r="2" fill="#fff"/><circle cx="31" cy="15" r="1.6" fill="#fde68a"/><circle cx="34" cy="30" r="2" fill="#fff"/><path d="M27 8 16 27h7l-3 13L33 20h-8z" fill="#facc15" stroke="#a855f7" stroke-width="1.6"/></svg></span><span>VOID PLASMA + PETIR</span></div>
+ <div class="item" data-fx="pink"><span class="ic"><svg viewBox="0 0 48 48"><path d="M24 42c-2-8-2-14 0-20" stroke="#22c55e" stroke-width="3" fill="none"/><path d="M24 30c-6 0-10-3-11-8 6 0 10 3 11 8zM24 34c6 0 10-3 11-8-6 0-10 3-11 8z" fill="#22c55e"/><circle cx="24" cy="15" r="9" fill="#ec4899"/><path d="M18 15a6 6 0 0 1 12 0 6 6 0 0 1-12 0M21 15a3 3 0 0 1 6 0" fill="none" stroke="#fbcfe8" stroke-width="2.4"/></svg></span><span>MERAH MUDA NEON &amp; DENYUT</span></div>
+ <div class="item" data-fx="blue"><span class="ic"><svg viewBox="0 0 48 48"><path d="M14 40V22a10 10 0 0 1 20 0v18" fill="none" stroke="#38bdf8" stroke-width="4"/><rect x="8" y="24" width="10" height="16" rx="5" fill="#0284c7"/><rect x="30" y="24" width="10" height="16" rx="5" fill="#0284c7"/><path d="M24 38c-7-5-10-8-10-12a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 4-3 7-10 12z" fill="#f472b6"/></svg></span><span>BIRU FUTURISTIK + KACAMATA &amp; HEADSET</span></div>
+ <div class="item" data-fx="flare"><span class="ic"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17" fill="#f59e0b"/><path d="M10 22a14 14 0 0 1 28-2c-4 3-7-1-11 2s-8 5-12 2-5-2-5-2z" fill="#ec4899"/><circle cx="24" cy="24" r="6" fill="#111827"/><g stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M15 17l4 2M30 14l3 3M33 30l-4 1M16 32l4-2"/></g></svg></span><span>LEDAKAN MATAHARI + JOGET</span></div>
+ <div class="item" data-fx="void"><span class="ic"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="16" fill="#312e81"/><circle cx="17" cy="18" r="2" fill="#fff"/><circle cx="31" cy="15" r="1.6" fill="#fde68a"/><circle cx="34" cy="30" r="2" fill="#fff"/><path d="M27 8 16 27h7l-3 13L33 20h-8z" fill="#facc15" stroke="#a855f7" stroke-width="1.6"/></svg></span><span>PLASMA ANGKASA + PETIR</span></div>
  <div class="item" data-fx="crown"><span class="ic"><svg viewBox="0 0 48 48"><path d="M6 36 4 16l13 9L24 8l7 17 13-9-2 20z" fill="#facc15" stroke="#f59e0b" stroke-width="2"/><rect x="6" y="36" width="36" height="5" rx="2" fill="#f59e0b"/><circle cx="24" cy="28" r="3.4" fill="#ec4899"/><circle cx="13" cy="31" r="2.4" fill="#38bdf8"/><circle cx="35" cy="31" r="2.4" fill="#a855f7"/></svg></span><span>MAHKOTA 3D + SEMUA!</span></div>
 </div>
-<div id="brand"><div class="name">ADI AI</div><div class="speaking" id="speaking">— SPEAKING —</div><div id="wave"></div></div>
+<div id="brand"><div class="name">ADI AI</div><div class="speaking" id="speaking">— SEDANG BICARA —</div><div id="wave"></div></div>
 <div id="box"><img id="boxava" alt=""><div class="boxmain"><div class="who" id="boxwho"></div><div class="txt" id="boxtxt"></div></div></div>
 <div id="burst"><svg viewBox="0 0 48 48"><rect x="7" y="18" width="34" height="10" rx="2" fill="#ec4899"/><rect x="10" y="28" width="28" height="15" fill="#db2777"/><rect x="21" y="18" width="6" height="25" fill="#fde68a"/><path d="M24 18c-8 0-11-3-10-7 1-5 9-3 10 7zm0 0c8 0 11-3 10-7-1-5-9-3-10 7z" fill="none" stroke="#facc15" stroke-width="3"/></svg></div><div id="flash"></div></div>
 <script>
@@ -81,15 +82,20 @@ function showBox(who,tag,text,avatar){const av=$('boxava');if(avatar){av.src=ava
  if(tag){const t=document.createElement('span');t.className='tag';t.textContent=tag;$('boxwho').appendChild(t)}
  $('boxtxt').textContent=text;$('box').classList.add('on');
  clearTimeout(boxTimer);boxTimer=setTimeout(()=>{$('box').classList.remove('on');setSpeaking(false)},9000)}
-function narrate(phrase){
- // Kotak berubah isi narasi bot; kata menyala mengikuti ucapan.
- window.__speak&&window.__speak(phrase);setSpeaking(true);
+function narrate(phrase,durationMs,delayMs,captionDelayMs){
+ // Mulut + kata menyala sinkron audio Ardi: mulai tepat saat audio
+ // mulai (delayMs = jingle sebelumnya), tempo diskalakan durasi MP3.
+ const dur=Math.max(600,Number(durationMs)||0),delay=Math.max(0,Number(delayMs)||0);
+ window.__speak&&window.__speak(phrase,dur,delay);
+ setTimeout(()=>setSpeaking(true),delay);
+ setTimeout(()=>setSpeaking(false),delay+dur+250);
  const words=String(phrase||'').split(/\s+/).filter(Boolean);let i=0;clearInterval(capTimer);
  const render=()=>{$('boxtxt').innerHTML='';words.forEach((w,j)=>{const s=document.createElement('span');
    if(j>i)s.className='dim';s.textContent=w+' ';$('boxtxt').appendChild(s)})};
- render();
- capTimer=setInterval(()=>{i++;render();if(i>=words.length){clearInterval(capTimer);
-   setTimeout(()=>setSpeaking(false),600)}},380);
+ if(!(Number(captionDelayMs)>0))render();else setTimeout(render,Number(captionDelayMs));
+ const mulaiKata=()=>{capTimer=setInterval(()=>{i++;render();if(i>=words.length)clearInterval(capTimer)},
+   Math.max(120,dur/Math.max(1,words.length)))};
+ setTimeout(mulaiKata,Math.max(delay,Number(captionDelayMs)||0));
 }
 function burst(icon){const b=$('burst');b.classList.remove('pop');void b.offsetWidth;b.classList.add('pop');
  for(let i=0;i<14;i++){const s=document.createElement('div');s.className='spark';s.style.background=['#facc15','#ec4899','#38bdf8','#f97316'][i%4];
@@ -117,7 +123,7 @@ function giftFx(a){
  return fx;
 }
 function goal(a){const cur=Number(a.current||0),tgt=Number(a.target||1000);
- $('goallbl').textContent=(a.label||'Gift goal')+' '+cur+'/'+tgt;
+ $('goallbl').textContent=(a.label||'Target hadiah')+' '+cur+'/'+tgt;
  const pct=tgt>0?Math.min(100,Math.round(cur/tgt*100)):0;
  $('goalfill').style.width=pct+'%';$('goalpct').textContent=pct+'%'}
 function show(a){
@@ -128,25 +134,35 @@ function show(a){
  // 2) Bot membacakannya, lalu kotak berubah jadi narasi bot.
  let first=null;
  if(a.type==='comment'&&a.commentText)first={who:nome,tag:'KOMENTAR',text:a.commentText};
- else if(a.type==='gift')first={who:nome,tag:'GIFT',text:'Kirim '+(a.giftName||'gift')+(a.coins?' ('+a.coins+' koin)':'')+'!'};
- else if(a.type==='follow')first={who:nome,tag:'FOLLOW',text:'Baru follow, selamat datang!'};
+ else if(a.type==='gift')first={who:nome,tag:'HADIAH',text:'Kirim '+(a.giftName||'hadiah')+(a.coins?' ('+a.coins+' koin)':'')+'!'};
+ else if(a.type==='follow')first={who:nome,tag:'MENGIKUTI',text:'Baru mengikuti, selamat datang!'};
  else if(a.type==='join')first={who:nome,tag:'BARU DATANG',text:'Baru masuk LIVE!'};
- else if(a.type==='share')first={who:nome,tag:'SHARE',text:'Membagikan LIVE ini!'};
+ else if(a.type==='share')first={who:nome,tag:'MEMBAGIKAN',text:'Membagikan LIVE ini!'};
  if(a.type==='gift'){burst();giftFx(a)}
  const phrase=a.phrase||'';
  if(first){showBox(first.who,first.tag,first.text,a.avatar||a.avatarUrl||'');
-   if(phrase)setTimeout(()=>{showBox('ADI AI','MENJAWAB','');narrate(phrase)},1700);
- }else if(phrase){showBox('ADI AI','NGOBROL','');narrate(phrase)}
+   if(phrase){narrate(phrase,a.speechDurationMs,a.speechDelayMs,900);
+     setTimeout(()=>showBox('ADI AI','MENJAWAB',phrase),900)}
+ }else if(phrase){showBox('ADI AI','NGOBROL','');narrate(phrase,a.speechDurationMs,a.speechDelayMs)}
 }
+// Rongga mulut mengikuti jawOpen viseme tiap frame: mulut kelihatan
+// membuka/menutup seperti ngomong, sinkron timeline audio Ardi.
+(function mulut(){requestAnimationFrame(mulut);const m=window.__morph||{};
+ const jaw=Math.max(0,Math.min(1,m.jawOpen||0));
+ const funnel=Math.max(m.mouthFunnel||0,m.mouthPucker||0);
+ const stretch=Math.max(m.mouthStretch_L||0,m.mouthStretch_R||0);
+ const el=$('mouth');el.style.height=(6+Math.sqrt(jaw)*42)+'px';
+ el.style.width=(86-funnel*34+stretch*26)+'px';
+ el.style.opacity=jaw>0.03?'1':'0.8'})();
 const token=new URLSearchParams(location.search).get('token');
 function connect(){const ws=new WebSocket('ws://'+location.host+'/'+(token?'?token='+encodeURIComponent(token):''));
  ws.onmessage=e=>{try{show(JSON.parse(e.data))}catch(_){}};ws.onclose=()=>setTimeout(connect,2000);ws.onerror=()=>ws.close()}
 if(location.host)connect();
 setTimeout(()=>window.__hue&&window.__hue(205),800);
 if(new URLSearchParams(location.search).has('demo')){
- goal({current:175,target:1000,label:'Gift goal'});
- setTimeout(()=>show({type:'comment',nome:'favyourhero',avatar:'data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" fill="#0ea5e9"/><circle cx="48" cy="36" r="18" fill="#fde68a"/><path d="M14 96c4-22 18-32 34-32s30 10 34 32z" fill="#1e3a8a"/></svg>'),commentText:'Bang, host-nya bisa joget nggak?',phrase:'Bisa dong, favyourhero! Kirim donat, aku langsung joget buat kamu!'}),700);
- setTimeout(()=>show({type:'gift',nome:'favyourhero',giftName:'Doughnut',coins:30,phrase:'Makasih banyak favyourhero! Donatnya bikin aku joget, kamu memang juara!'}),6500);
- setTimeout(()=>show({type:'gift',nome:'Nova',giftName:'Rose',coins:1,phrase:'Makasih Nova, mawar kamu bikin ruangan ini neon pink!'}),12500);
+ goal({current:175,target:1000,label:'Target hadiah'});
+ setTimeout(()=>show({type:'comment',nome:'favyourhero',avatar:'data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" fill="#0ea5e9"/><circle cx="48" cy="36" r="18" fill="#fde68a"/><path d="M14 96c4-22 18-32 34-32s30 10 34 32z" fill="#1e3a8a"/></svg>'),commentText:'Bang, host-nya bisa joget nggak?',phrase:'Bisa dong, favyourhero! Kirim donat, aku langsung joget buat kamu!',speechDurationMs:4200,speechDelayMs:0}),700);
+ setTimeout(()=>show({type:'gift',nome:'favyourhero',giftName:'Doughnut',coins:30,phrase:'Makasih banyak favyourhero! Donatnya bikin aku joget, kamu memang juara!',speechDurationMs:4200,speechDelayMs:0}),6500);
+ setTimeout(()=>show({type:'gift',nome:'Nova',giftName:'Rose',coins:1,phrase:'Makasih Nova, mawar kamu bikin ruangan ini neon pink!',speechDurationMs:3600,speechDelayMs:0}),12500);
 }
 </script><script src="ai-host/head.bundle.js"></script></body></html>
