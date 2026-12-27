@@ -4,6 +4,47 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.16]
+
+Adi AI overlay timing survives bursts; spoken text always matches
+the voice; Gemini proof counts real answers.
+
+- Overlay timers are generation-safe: when comments/gifts arrive
+  in a burst, a previous event's timers can no longer hide the
+  narration box, switch SPEAKING back to LISTENING early, or
+  shift the word-by-word caption of the current event. The
+  narration box now stays until the spoken line actually ends
+  (+1.2 s) instead of being cut by a fixed 9-second timer.
+- Overlay WebSocket reconnect uses backoff with jitter (0.5 s to
+  15 s) instead of hammering every 2 seconds while the engine
+  restarts.
+- If Edge TTS fails and the cached Ardi reserve line is spoken,
+  the overlay text, caption, and lip-sync now show that reserve
+  line - exactly what viewers hear - instead of the original
+  phrase that never got synthesized.
+- Viewers with an empty/blocked nickname are called "teman"
+  (Indonesian), not the old Portuguese template word "amigo".
+- Gemini status now counts answers that really came from Gemini
+  ("N jawaban dari Gemini") as proof the key is used; when the
+  local answer store answers instead, the status says so plainly
+  ("bukan jawaban Gemini baru") instead of only logging it.
+- Ryzen 3 iGPU profile (Adi's Acer Aspire 3, 16 GB RAM - GPU is
+  the bottleneck, not RAM): hologram render scale adapts
+  1 / 0.85 / 0.7 / 0.55 from measured FPS (starts 0.85, steps
+  down under 24 FPS, particles/shards fade out at the lowest
+  tiers, steps back up only after 3 stable seconds at 29+ FPS;
+  window.__perf exposes scale/FPS). Overlay drops backdrop-blur
+  and trims wave bars/sparks.
+- TikTok reconnect now honours SignatureRateLimitError
+  retryAfter instead of reconnecting into the rate limit; the
+  per-viewer like accumulator is capped so a busy LIVE cannot
+  grow it without bound.
+- Dependency audit 2026-12-27: gemini-3.8-flash still stable
+  (fallbacks gemini-3.5-flash-lite, gemini-3.1-flash-lite),
+  tiktok-live-connector 2.6.0, msedge-tts 2.1.1, three.js
+  0.188.0 - all already latest, no change needed. Voice stays
+  locked to id-ID-ArdiNeural at +10% with no fallback voice.
+
 ## [1.4.15]
 
 Adi AI overlay no longer sits on a black canvas.

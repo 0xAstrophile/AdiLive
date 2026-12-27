@@ -102,12 +102,25 @@ async function initHologram() {
   const cam = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
   cam.position.set(0, 0, 5.5); // centred on the head, no vertical offset
   const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: 'low-power' });
-  renderer.setPixelRatio(1); // overlay capture is 720x1280; keep it light
+  // Kualitas adaptif buat iGPU kelas Ryzen 3 (laptop Adi): mulai
+  // skala render 0.85, turun bertahap kalau FPS < 24, naik lagi
+  // pelan-pelan kalau stabil 30. RAM bukan bottleneck, GPU iya.
+  const SKALA = [1, 0.85, 0.7, 0.55];
+  let tingkat = 1, fpsBagus = 0;
+  window.__perf = { skala: SKALA[tingkat], fps: 0, tingkat };
+  renderer.setPixelRatio(SKALA[tingkat]);
   node.appendChild(renderer.domElement);
   const resize = () => {
     const w = node.clientWidth || 466, h = node.clientHeight || 557;
     cam.aspect = w / h; cam.updateProjectionMatrix();
     renderer.setSize(w, h);
+  };
+  const aturSkala = (baru) => {
+    tingkat = Math.max(0, Math.min(SKALA.length - 1, baru));
+    renderer.setPixelRatio(SKALA[tingkat]);
+    resize();
+    window.__perf.skala = SKALA[tingkat];
+    window.__perf.tingkat = tingkat;
   };
   new ResizeObserver(resize).observe(node); resize();
 
@@ -373,8 +386,8 @@ async function initHologram() {
     window.__headMotion = { yaw: kepala.rotation.y, pitch: kepala.rotation.x, roll: kepala.rotation.z };
     kepala.scale.setScalar(zoom);
     garis.opacity = 0.28 * terang;
-    debuMat.opacity = Math.min(0.9, 0.6 * terang);
-    serpihMat.opacity = Math.min(0.8, 0.3 * terang);
+    if (tingkat < 3) debuMat.opacity = Math.min(0.9, 0.6 * terang);
+    if (tingkat < 2) serpihMat.opacity = Math.min(0.8, 0.3 * terang);
     // Dust falls and wraps; shards orbit and tumble.
     for (let i = 1; i < debu.length; i += 3) { debu[i] -= dt * 0.09; if (debu[i] < -1.95) debu[i] = 1.95; }
     debuGeo.attributes.position.needsUpdate = true;
@@ -388,7 +401,18 @@ async function initHologram() {
     U.suara.value = clamp((morphNow.jawOpen || 0) / 0.62, 0, 1);
     renderer.render(scene, cam);
     frames++;
-    if (now - at >= 1000) { window.__fps = Math.round(frames * 1000 / (now - at)); frames = 0; at = now; }
+    if (now - at >= 1000) {
+      window.__fps = Math.round(frames * 1000 / (now - at)); frames = 0; at = now;
+      window.__perf.fps = window.__fps;
+      // Adaptif: 2 detik di bawah 24 FPS -> turun skala + matikan
+      // partikel/serpih di tingkat terendah. Stabil >=29 FPS
+      // 3 detik -> naik satu tingkat (maks skala 1).
+      if (window.__fps < 24 && tingkat < SKALA.length - 1) { aturSkala(tingkat + 1); fpsBagus = 0; }
+      else if (window.__fps >= 29 && tingkat > 0) { if (++fpsBagus >= 3) { aturSkala(tingkat - 1); fpsBagus = 0; } }
+      else fpsBagus = 0;
+      debuMat.opacity = tingkat >= 3 ? 0 : Math.min(0.9, 0.6 * terang);
+      serpihMat.opacity = tingkat >= 2 ? 0.12 : Math.min(0.8, 0.3 * terang);
+    }
   };
   requestAnimationFrame(loop);
 }

@@ -228,6 +228,12 @@ export class TikTokSource extends EventEmitter {
       this.emit('likes', { user, id, count: total });
     } else {
       this.likeAccumulator.set(key, { total, ultimo: agora });
+      // Batas memori: penonton like sekali-sekali tidak menumpuk
+      // tanpa batas di LIVE ramai (buang yang paling lama).
+      if (this.likeAccumulator.size > 2000) {
+        const urut = [...this.likeAccumulator.entries()].sort((x, y) => x[1].ultimo - y[1].ultimo);
+        for (const [k] of urut.slice(0, this.likeAccumulator.size - 1500)) this.likeAccumulator.delete(k);
+      }
     }
     // Faxina de quem parou de curtir (o Map crescia a noite toda numa live longa)
     if (++this.likeEventos % 200 === 0) {
@@ -343,7 +349,11 @@ export class TikTokSource extends EventEmitter {
   // o OBS seguia transmitindo.
   #agendarReconexao() {
     if (this.stopped || this.reconnectTimer) return;
-    const espera = Math.min(RECONEXAO_INICIAL_MS * 2 ** this.reconnectAttempt, RECONEXAO_MAX_MS);
+    // Hormati retryAfter dari SignatureRateLimitError TikTok:
+    // reconnect lebih cepat dari itu cuma memperpanjang rate-limit.
+    const backoff = Math.min(RECONEXAO_INICIAL_MS * 2 ** this.reconnectAttempt, RECONEXAO_MAX_MS);
+    const espera = Math.max(backoff, Math.min(this.retryAfterMs || 0, 10 * 60 * 1000));
+    this.retryAfterMs = 0;
     this.reconnectAttempt++;
     log('tiktok', `tentando reconectar em ${espera / 1000}s (tentativa ${this.reconnectAttempt})`);
     this.reconnectTimer = setTimeout(async () => {
@@ -352,6 +362,8 @@ export class TikTokSource extends EventEmitter {
       try {
         await this.#connectLive({ reconexao: true });
       } catch (e) {
+        const ra = Number(e?.retryAfter ?? e?.info?.retryAfter ?? 0);
+        if (ra > 0) this.retryAfterMs = ra;
         log('tiktok', `reconexão falhou: ${e.message}`);
         this.#agendarReconexao();
       }

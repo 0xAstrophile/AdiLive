@@ -99,13 +99,13 @@ export const FRASES_RESERVA = {
 
 /**
  * Deixa o apelido pronto para a voz e o overlay: sem emoji, link e símbolo; mantém letras
- * (com acento) e números. Vazio, só números ou barrado pela moderação vira "amigo".
+ * (com acento) e números. Vazio, só números ou barrado pela moderação vira "teman" (Bahasa Indonesia).
  */
 export function sanitizeName(raw) {
-  if (!raw) return 'amigo';
+  if (!raw) return 'teman';
   // Modera o apelido ORIGINAL antes de limpar: a limpeza tira pontuação e símbolos, e o
   // filtro usa justamente eles para pegar disfarces como "p.o.r.r.a" e links.
-  if (apelidoBloqueado(String(raw))) return 'amigo';
+  if (apelidoBloqueado(String(raw))) return 'teman';
   const clean = String(raw)
     .normalize('NFKC') // letras "estilizadas" (𝓛𝓾𝓷𝓪) viram letras comuns, que o TTS lê
     // Invisível some em vez de virar espaço: "Lu<zero width>na" era lido "Lu na", e o "nome em
@@ -119,7 +119,7 @@ export function sanitizeName(raw) {
     .trim();
   // Corta por caractere, não por unidade UTF-16 (slice podia partir uma letra ao meio)
   const curto = Array.from(clean).slice(0, 40).join('').trim();
-  if (!curto || /^user$/i.test(curto) || apelidoBloqueado(curto)) return 'amigo';
+  if (!curto || /^user$/i.test(curto) || apelidoBloqueado(curto)) return 'teman';
   return curto;
 }
 
@@ -312,8 +312,11 @@ export async function audioDeReserva(tipo) {
   for (const frase of [...frases].sort(() => Math.random() - 0.5)) {
     // Hanya cache Ardi +10% (kunci cacheFileFor); WAV SAPI lama
     // tidak pernah dipakai lagi sebagai suara cadangan.
+    // Kembalikan juga teksnya: overlay/kaption/lip-sync WAJIB sama
+    // persis dengan yang benar-benar diucapkan suara cadangan,
+    // bukan frase asli yang gagal disintesis.
     const file = cacheFileFor(frase);
-    if (await cacheHit(file)) return file;
+    if (await cacheHit(file)) return { file, frase };
   }
   return null;
 }

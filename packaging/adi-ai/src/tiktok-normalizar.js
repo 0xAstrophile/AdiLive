@@ -29,7 +29,7 @@ export function avatarDe(user) {
 }
 
 export function nomeDe(user) {
-  return user?.nickname || user?.displayId || user?.uniqueId || 'amigo';
+  return user?.nickname || user?.displayId || user?.uniqueId || 'teman';
 }
 
 /**

@@ -381,8 +381,9 @@ export class ThankQueue {
       // funcionam, e uma fala genérica de reserva (já no cache) entra no lugar da frase.
       const reserva = await audioDeReserva(announcement.type);
       if (reserva) {
-        audioFiles.push(reserva);
-        log('fila', `TTS falhou (${e.message}); usando fala de reserva`);
+        audioFiles.push(reserva.file);
+        announcement.phrase = reserva.frase; // overlay = yang diucapkan
+        log('fila', `TTS falhou (${e.message}); suara cadangan Ardi: "${reserva.frase}"`);
       } else {
         log('fila', `TTS falhou (${e.message}); anunciando sem a fala`);
       }
@@ -448,7 +449,7 @@ export class ThankQueue {
       audioFiles.push(await synthesize(announcement.phrase));
     } catch {
       const reserva = await audioDeReserva(announcement.type);
-      if (reserva) audioFiles.push(reserva);
+      if (reserva) { audioFiles.push(reserva.file); announcement.phrase = reserva.frase; }
     }
     const duracoes = [];
     for (const f of audioFiles) duracoes.push((await audioDurationSeconds(f)) || 0);

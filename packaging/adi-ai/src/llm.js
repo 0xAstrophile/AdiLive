@@ -114,6 +114,10 @@ export function konteksFresh(){
     (lama.length ? ` DILARANG mengulang/mirip kalimat ini: ${lama.map(x=>JSON.stringify(x)).join(' | ')}` : '');
 }
 let llmOk = null; // cache do "está vivo?" para não logar a cada chamada
+// Bukti key Gemini benar-benar terpakai: hitungan jawaban yang
+// datang dari Gemini (bukan tampungan lokal/frase tetap), tampil
+// di status Manage Broadcast setiap jawaban baru.
+export let geminiJawaban = 0;
 
 /**
  * Controle do operador em tempo de execução (painel), sem mexer na configuração:
@@ -172,6 +176,7 @@ export function reiniciarIA() {
   ultimoDaFila = Promise.resolve();
   papoRecente.length = 0;
   ucapanRecente.length = 0;
+  geminiJawaban = 0;
 }
 
 // O corpo do pedido é o MESMO no aquecimento e na live: o Ollama recarrega o modelo quando o
@@ -231,8 +236,9 @@ async function pedir(mensagens, opcoes, prazoMs) {
 function iaRespondeu() {
   iaPausadaAte = 0; // respondeu: a pausa de uma falha anterior não vale mais
   llmOk = true;
-  log('llm', config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel})` : `AI lokal aktif (${config.llm.model})`);
-  if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: !!config.llm.geminiKey, model: config.llm.geminiKey ? config.llm.geminiModel : config.llm.model, message: config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel}) - prioritas utama, tampungan lokal ${tampunganCount()} jawaban.` : `AI lokal aktif (${config.llm.model}) - dinyalakan manual.` }));
+  if (config.llm.geminiKey) geminiJawaban++;
+  log('llm', config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel}) jawaban ke-${geminiJawaban}` : `AI lokal aktif (${config.llm.model})`);
+  if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: !!config.llm.geminiKey, model: config.llm.geminiKey ? config.llm.geminiModel : config.llm.model, message: config.llm.geminiKey ? `Gemini AKTIF (${config.llm.geminiModel}) - prioritas utama, ${geminiJawaban} jawaban dari Gemini, tampungan lokal ${tampunganCount()} jawaban.` : `AI lokal aktif (${config.llm.model}) - dinyalakan manual.` }));
 }
 
 function iaFalhou(motivo) {
@@ -286,7 +292,10 @@ async function conversar(mensagens, opcoes) {
     const lastUser = [...mensagens].reverse().find(m => m.role === 'user')?.content || '';
     const cached = tampunganFind(lastUser);
     if (cached) {
-      log('llm', `pakai tampungan lokal (${tampunganCount()} jawaban tersimpan)`);
+      // Jujur di status: ini tampungan lokal (koleksi jawaban
+      // Gemini lama), BUKAN jawaban Gemini baru.
+      log('llm', `Gemini gagal (${e.message}); pakai tampungan lokal (${tampunganCount()} jawaban tersimpan)`);
+      if (process.env.ADILIVE_FEED === '1') console.log('ADILIVE_FEED ' + JSON.stringify({ kind: 'gemini_status', ok: false, model: config.llm.geminiModel, message: `Gemini gagal, pakai tampungan lokal (${tampunganCount()} jawaban tersimpan) - bukan jawaban Gemini baru.` }));
       return { texto: cached, cortado: false, pensou: false };
     }
     return null;
