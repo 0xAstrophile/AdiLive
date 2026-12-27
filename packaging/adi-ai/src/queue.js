@@ -158,6 +158,7 @@ export class ThankQueue {
       const quem = event.id || event.user;
       const i = this.items.findIndex((it) => it.event.type === 'comment' && (it.event.id || it.event.user) === quem);
       if (i >= 0) {
+        this.#descartarAdiantado(this.items[i].seq); // batalkan prefetch lama: jangan bakar Gemini/TTS
         this.items.splice(i, 1);
         log('fila', `comentário anterior de ${event.user} substituído pelo novo`);
       }
@@ -218,9 +219,9 @@ export class ThankQueue {
 
   // Joga fora um preparo adiantado; se era fala pessoal, apaga o áudio temporário
   #descartarAdiantado(seq) {
-    const promessa = this.adiantados.get(seq);
+    const entri = this.adiantados.get(seq);
     this.adiantados.delete(seq);
-    promessa?.then((pronto) => this.#apagarAudios(pronto));
+    if (entri) { entri.batal.cancelado = true; entri.promessa.then((pronto) => this.#apagarAudios(pronto)); }
   }
 
   // Apaga os áudios de fala pessoal de um anúncio pronto (os do cache e a vinheta ficam)
@@ -269,7 +270,8 @@ export class ThankQueue {
       if (this.adiantados.size >= 3) break;
       if (this.adiantados.has(proximo.seq)) continue;
       const t0 = Date.now();
-      const promessa = this.#preparar(proximo.event)
+      const batal = { cancelado: false };
+      const promessa = this.#preparar(proximo.event, batal)
         .then((pronto) => {
           log('fila', `prefetch ${proximo.event.type} siap ${Date.now() - t0}ms`);
           return pronto;
@@ -278,7 +280,7 @@ export class ThankQueue {
           log('fila', `erro ao preparar ${proximo.event.type} adiantado: ${e.message}`);
           return null;
         });
-      this.adiantados.set(proximo.seq, promessa);
+      this.adiantados.set(proximo.seq, { promessa, batal });
     }
   }
 
@@ -295,7 +297,7 @@ export class ThankQueue {
       const { event } = item;
       const vez = (this.daVez = { item, pronto: null, cancelado: false });
       try {
-        const adiantado = this.adiantados.get(item.seq);
+        const adiantado = this.adiantados.get(item.seq)?.promessa;
         this.adiantados.delete(item.seq);
         this.#adiantarProximo(); // prefetch item berikutnya paralel
         this.preparando = true;
@@ -323,11 +325,12 @@ export class ThankQueue {
 
   // Monta o anúncio completo de um evento: frase (IA ou fixa), áudios e durações. Não
   // mostra nem toca nada — por isso pode rodar adiantado. null = não há o que anunciar.
-  async #preparar(event) {
+  async #preparar(event, batal = null) {
     if (this._preparar) return this._preparar(event);
     const announcement = buildAnnouncement(event);
     if (!announcement) return null; // tipo desconhecido: já foi logado
 
+    if (batal?.cancelado) return null;
     announcement.fraseFixa = announcement.phrase; // para voltar a ela se a IA for silenciada
     if (announcement.privado) {
       // Fala pessoal (memória de espectadores): frase fixa, sem IA
@@ -360,6 +363,7 @@ export class ThankQueue {
 
     log('fila', announcement.privado ? `preparado: ${announcement.type} (fala pessoal; texto fora do log)` : `preparado: "${announcement.phrase}"`);
 
+    if (batal?.cancelado) return null; // sudah diganti/vencido: hemat TTS
     // Gera os áudios ANTES de anunciar, para overlay/cena ficarem sincronizados com a voz.
     const audioFiles = [];
     if (announcement.type === 'gift' && announcement.big) {

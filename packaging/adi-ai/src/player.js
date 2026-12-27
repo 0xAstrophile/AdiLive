@@ -61,6 +61,33 @@ export function wavDurationSeconds(buf) {
   return dataBytes / byteRate;
 }
 
+
+const MP3_BITRATE = {1:[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320],2:[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160],25:[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160]};
+const MP3_RATE = {1:[44100,48000,32000],2:[22050,24000,16000],25:[11025,12000,8000]};
+/** Durasi MP3 dari frame MPEG sendiri, tanpa ffprobe (tidak dibundel:
+ * di PC Adi durasi Ardi sebelumnya 0, lip-sync menebak). null bila
+ * bukan MP3 yang bisa dibaca. */
+export function mp3DurationSeconds(buf) {
+  if (!buf || buf.length < 10) return null;
+  let off = 0;
+  if (buf.toString('ascii',0,3)==='ID3') off = 10 + (((buf[6]&127)<<21)|((buf[7]&127)<<14)|((buf[8]&127)<<7)|(buf[9]&127));
+  let frames = 0, seconds = 0;
+  while (off + 4 <= buf.length) {
+    if (buf[off] !== 0xff || (buf[off+1] & 0xe0) !== 0xe0) { off++; continue; }
+    const verBits = (buf[off+1] >> 3) & 3, layer = (buf[off+1] >> 1) & 3;
+    if (verBits === 1 || layer !== 1) { off++; continue; }
+    const ver = verBits === 3 ? 1 : verBits === 2 ? 2 : 25;
+    const brIdx = (buf[off+2] >> 4) & 15, srIdx = (buf[off+2] >> 2) & 3, pad = (buf[off+2] >> 1) & 1;
+    if (brIdx === 0 || brIdx === 15 || srIdx === 3) { off++; continue; }
+    const kbps = MP3_BITRATE[ver][brIdx], rate = MP3_RATE[ver][srIdx];
+    const frameLen = Math.floor((ver === 1 ? 144 : 72) * kbps * 1000 / rate) + pad;
+    if (frameLen < 4 || off + frameLen > buf.length + frameLen) break;
+    seconds += (ver === 1 ? 1152 : 576) / rate; frames++; off += frameLen;
+  }
+  return frames > 0 ? seconds : null;
+}
+const durasiCache = new Map();
+
 /**
  * Duração do áudio em segundos: WAV dibaca dari header (tanpa
  * ffprobe), selain itu via ffprobe; null se não conseguiu ler o
@@ -70,14 +97,20 @@ export function wavDurationSeconds(buf) {
  * @param {(cmd: string, args: string[]) => any} [criarProcesso] só para testes
  */
 export async function audioDurationSeconds(file, criarProcesso = spawn) {
-  if (/\.wav$/i.test(file)) {
+  const st = await fs.stat(file).catch(() => null);
+  const kunci = st ? `${file}|${st.size}|${st.mtimeMs}` : null;
+  if (kunci && durasiCache.has(kunci)) return durasiCache.get(kunci);
+  let dur = null;
+  if (/\.(wav|mp3)$/i.test(file)) {
     const buf = await fs.readFile(file).catch(() => null);
-    const dur = buf ? wavDurationSeconds(buf) : null;
-    if (dur !== null) return dur;
-    // WAV rusak/tidak terbaca: jatuh ke ffprobe di bawah, yang
-    // membedakan "file korup" dari "ffprobe tidak terpasang".
+    dur = buf ? (/\.wav$/i.test(file) ? wavDurationSeconds(buf) : mp3DurationSeconds(buf)) : null;
   }
-  return audioDurationViaFfprobe(file, criarProcesso);
+  if (dur === null) dur = await audioDurationViaFfprobe(file, criarProcesso);
+  if (kunci && dur !== null && dur !== undefined) {
+    if (durasiCache.size >= 256) durasiCache.delete(durasiCache.keys().next().value);
+    durasiCache.set(kunci, dur);
+  }
+  return dur;
 }
 
 function audioDurationViaFfprobe(file, criarProcesso = spawn) {

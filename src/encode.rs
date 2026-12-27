@@ -78,19 +78,18 @@ impl Encoders {
             ));
         }
         let fps = fps.clamp(1, 60);
-        // Heavy presets (above 720p60 pixel rate) use the fastest encoder
-        // complexity so 1080p30/60 can stay real-time on low-spec laptops;
-        // the 720p30 default keeps the previous medium complexity/quality.
-        let complexity = if width as u64 * height as u64 * fps as u64 > 1280 * 720 * 60 {
-            Complexity::Low
-        } else {
-            Complexity::Medium
-        };
+        // Ryzen 3 iGPU laptops (Adi's Acer Aspire 3) encode in software:
+        // Medium complexity at the 720x1280@30 portrait default cannot
+        // stay real-time, and with skip_frames off the backlog becomes
+        // growing LIVE delay. From that pixel rate up use Low complexity
+        // and let the encoder skip frames to stay real-time instead.
+        let heavy = width as u64 * height as u64 * fps as u64 >= 720 * 1280 * 30;
+        let complexity = if heavy { Complexity::Low } else { Complexity::Medium };
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(video_kbps.max(200) * 1000))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .skip_frames(false)
+            .skip_frames(heavy)
             .complexity(complexity)
             .level(h264_level(width, height, fps))
             .intra_frame_period(IntraFramePeriod::from_num_frames(0));

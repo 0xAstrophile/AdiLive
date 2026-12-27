@@ -346,7 +346,7 @@ export async function prepararReserva() {
  * Limpa do cache os áudios não usados há mais de N dias (o cache cresceria sem
  * limite com as frases únicas geradas pela IA). Chamada uma vez na inicialização.
  */
-export async function cleanupOldCache(maxAgeDays = 14) {
+export async function cleanupOldCache(maxAgeDays = 14, maxBytes = 256 * 1024 * 1024) {
   try {
     const limite = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
     // Temporário (.tmp, .tmp.mp3) que sobrou de uma geração interrompida: 1 dia basta
@@ -365,6 +365,19 @@ export async function cleanupOldCache(maxAgeDays = 14) {
         // Só conta o que saiu de fato (antes contava até exclusão que falhou)
         if (await fs.unlink(p).then(() => true, () => false)) removidos++;
       }
+    }
+    // Cap ukuran: frase unik AI bisa menumpuk ratusan MB dalam 14 hari LIVE ramai.
+    const sisa = [];
+    let total = 0;
+    for (const f of await fs.readdir(AUDIO_CACHE_DIR).catch(() => [])) {
+      if (!f.endsWith('.mp3')) continue;
+      const st = await fs.stat(path.join(AUDIO_CACHE_DIR, f)).catch(() => null);
+      if (st) { sisa.push({ f, size: st.size, mtimeMs: st.mtimeMs }); total += st.size; }
+    }
+    sisa.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of sisa) {
+      if (total <= maxBytes) break;
+      if (await fs.unlink(path.join(AUDIO_CACHE_DIR, item.f)).then(() => true, () => false)) { total -= item.size; removidos++; }
     }
     if (removidos > 0) log('tts', `cache: ${removidos} áudio(s) antigos removidos`);
   } catch {

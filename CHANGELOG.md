@@ -4,6 +4,30 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.17]
+
+Real remaining gaps: lip-sync duration without ffprobe, encoder
+real-time on Ryzen 3, cancelled prefetches stop burning quota.
+
+- MP3 duration is now parsed from the MPEG frames in JS. ffprobe is
+  not bundled, so on Adi's PC every Ardi line measured 0 seconds and
+  lip-sync / narration timing guessed; now speechDurationMs is the
+  real measured duration. Durations are cached (path+size+mtime).
+- Software H.264 at the 720x1280@30 portrait default now uses Low
+  complexity and may skip frames to stay real-time on the Acer
+  Aspire 3 Ryzen 3; Medium + no-skip turned encoder backlog into
+  growing LIVE delay.
+- A replaced/expired comment cancels its prefetch before the Gemini
+  and TTS stages, instead of burning quota/synthesis for a line
+  that will never be spoken.
+- TTS voice cache is capped at 256 MB (oldest pruned at startup),
+  not only by 14-day age.
+- Dependency audit 2026-12-27: tiktok-live-connector 2.6.0,
+  msedge-tts 2.1.1, ws 8.23.4, three.js 0.188.0, obs-websocket-js
+  5.0.9 all latest; express 5 / dotenv 18 are major bumps held back
+  deliberately (overlay/panel stability over churn). Voice stays
+  id-ID-ArdiNeural +10%, no fallback voice.
+
 ## [1.4.16]
 
 Adi AI overlay timing survives bursts; spoken text always matches
