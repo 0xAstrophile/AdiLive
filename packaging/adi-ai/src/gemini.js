@@ -75,7 +75,13 @@ export async function geminiChat({
   const input = messages.filter(m => m.role !== 'system')
     .map(m => `${m.role === 'assistant' ? 'Adi AI' : 'Pengguna'}: ${m.content}`).join('\n');
   let candidates = geminiCandidates(model);
-  const available = await listModels(key, fetchImpl, timeoutMs);
+  // Jangan blokir komentar pertama menunggu daftar model: beri
+  // 250ms, lewat itu jalan dengan kandidat default dan cache
+  // terisi di belakang untuk panggilan berikutnya.
+  const available = await Promise.race([
+    listModels(key, fetchImpl, timeoutMs),
+    new Promise((r) => setTimeout(() => r(null), 250)),
+  ]);
   if (available) {
     const filtered = candidates.filter(c => available.has(c));
     if (filtered.length) candidates = filtered;

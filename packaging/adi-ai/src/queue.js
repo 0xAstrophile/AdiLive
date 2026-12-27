@@ -50,7 +50,7 @@ export class ThankQueue {
    *   onAnnounce é chamado no INÍCIO de cada agradecimento (para OBS/overlay).
    *   onDone é chamado quando o áudio TERMINA (inclusive se falhar no meio).
    */
-  constructor({ onAnnounce, onDone, onInterrompido, _preparar, _tocar } = {}) {
+  constructor({ onAnnounce, onDone, onInterrompido, _preparar, _tocar, tocarDigital } = {}) {
     this.items = [];
     this.running = false;
     this.stopped = false;
@@ -63,6 +63,7 @@ export class ThankQueue {
     // Só para testes: troca a preparação e a reprodução por versões em memória.
     this._preparar = _preparar || null;
     this._tocar = _tocar || null;
+    this.tocarDigital = tocarDigital || null;
     // Pausa do operador (painel): a fala atual termina, nada novo começa. NÃO é o stop() —
     // aquele é definitivo (encerramento); esta volta com retomar().
     this.pausada = false;
@@ -303,6 +304,7 @@ export class ThankQueue {
         this.preparando = true;
         const tPrep = Date.now();
         vez.pronto = await (adiantado || this.#preparar(event)).finally(() => (this.preparando = false));
+        if (vez.pronto) vez.pronto.announcement._masukAt = item.at;
         log('fila', `${event.type} ${quem(event)}: antre ${tPrep - item.at}ms, siap ${Date.now() - item.at}ms sejak masuk${adiantado ? ' (prefetch)' : ''}`);
         if (vez.pronto && this.pausada && !vez.cancelado) {
           // Pausou enquanto preparava: o anúncio pronto espera a retomada (não se perde)...
@@ -473,6 +475,7 @@ export class ThankQueue {
     this.apresentacao = { id: ++this.idApresentacao, announcement, controle };
     const jedaMs = this.terakhirSelesaiAt ? Date.now() - this.terakhirSelesaiAt : 0;
     log('fila', announcement.privado ? `▶ ${announcement.type} (fala pessoal)` : `▶ "${announcement.phrase}"`);
+    if (announcement._masukAt) log('fila', `latency ${announcement.type} masuk->bunyi ${Date.now() - announcement._masukAt}ms`);
     if (jedaMs > 0) log('fila', `jeda antar kalimat ${jedaMs}ms`);
     // Um erro no overlay ou no OBS não pode calar o Teddy, nem deixar a apresentação aberta
     // para sempre (o painel mostrava "reproduzindo" sem nada tocar).
@@ -485,6 +488,9 @@ export class ThankQueue {
     try {
       if (this._tocar) {
         await this._tocar(announcement, audioFiles, duracoes, controle.signal);
+      } else if (this.tocarDigital && await this.tocarDigital(announcement, audioFiles, duracoes, controle.signal)) {
+        // Suara digital lewat overlay -> mixer/stream AdiLive.
+        // Player desktop tidak dipakai, jadi tidak ada gema loopback.
       } else {
         // Prazo por arquivo: a duração medida + folga (sem medida, o padrão do player).
         // Interrompida: nenhum arquivo seguinte daquele anúncio (ex.: a frase depois da vinheta).

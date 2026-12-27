@@ -202,7 +202,7 @@ test('ssmlInner plain text tanpa <break> (penyebab Ardi bisu)', () => {
   const out = ssmlInner('Halo bro, ini tes. Makasih banyak, keren banget!');
   assert.ok(!out.includes('<break'), out);
   assert.equal(out, 'Halo bro, ini tes. Makasih banyak, keren banget!');
-  assert.equal(ssmlInner('a & b <c>'), 'a &amp; b &lt;c&gt;');
+  assert.equal(ssmlInner('a & b <c>'), 'a &amp; b &lt;c&gt;.');
 });
 
 test('edgeProxyAgent honours HTTPS_PROXY, kosong = direct', () => {

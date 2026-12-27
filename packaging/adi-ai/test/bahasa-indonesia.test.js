@@ -51,5 +51,12 @@ test('validasi persona menolak jawaban nyeleneh', () => {
   assert.ok(validasiPersona('Kamu pasti akan kaya tahun ini', 'peramal'));
   assert.equal(validasiPersona('Aura kamu sepertinya cerah, mungkin ada kabar baik', 'peramal'), null);
   assert.ok(validasiPersona('Aura kamu bagus sekali', 'sarjana'));
-  assert.equal(validasiPersona('Sayang, makasih sudah mampir ya', 'penyayang'), null);
+  assert.equal(validasiPersona('Makasih sudah mampir, favyourhero, semoga harimu lembut ya', 'penyayang'), null);
+  // Adi: jangan panggil sayang-sayang, username saja — semua persona.
+  for (const id of ['penyayang','sarjana','peramal','komedian','motivator','disco','teddy']) {
+    assert.ok(validasiPersona('Sayangku, makasih sudah mampir ya', id), id);
+    assert.ok(validasiPersona('Sayang, makasih hadiahnya', id), id);
+  }
+  assert.doesNotMatch(PERSONAS.penyayang.gaya, /sayang/i);
+  assert.doesNotMatch(PERSONAS.penyayang.contoh, /sayang/i);
 });

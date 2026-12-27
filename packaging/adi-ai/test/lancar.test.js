@@ -9,8 +9,12 @@ import { lancarUntukSuara, ssmlInner } from '../src/tts.js';
 
 test('teks suara: elipsis/titik koma/garis pisah jadi jeda napas pendek', () => {
   assert.equal(lancarUntukSuara('Halo... apa kabar; sehat — kan?'), 'Halo, apa kabar, sehat, kan?');
-  assert.equal(lancarUntukSuara('Wah!! Seru banget… lanjut'), 'Wah! Seru banget, lanjut');
-  assert.equal(lancarUntukSuara('Satu,dua.Tiga'), 'Satu, dua. Tiga');
+  assert.equal(lancarUntukSuara('Wah!! Seru banget… lanjut'), 'Wah! Seru banget, lanjut.');
+  assert.equal(lancarUntukSuara('Satu,dua.Tiga'), 'Satu, dua. Tiga.');
+  // Intonasi: tanya naik, seru berenergi, titik turun — tidak diratakan.
+  assert.equal(lancarUntukSuara('Kamu sudah makan belum'), 'Kamu sudah makan belum?');
+  assert.equal(lancarUntukSuara('Makasih hadiahnya, favyourhero!'), 'Makasih hadiahnya, favyourhero!');
+  assert.equal(lancarUntukSuara('Selamat datang di LIVE ini'), 'Selamat datang di LIVE ini.');
   assert.ok(!ssmlInner('Halo... dunia').includes('...'));
 });
 

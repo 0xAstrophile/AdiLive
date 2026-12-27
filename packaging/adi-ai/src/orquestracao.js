@@ -49,6 +49,23 @@ export function criarOrquestracao({ sessao, overlay, obs, cfg = config, opcoesFi
 
   const queue = new ThankQueue({
     ...opcoesFila,
+    // Suara masuk LIVE secara digital: overlay memutar MP3 Ardi,
+    // AdiLive menangkap audio halaman overlay ke mixer/stream.
+    // Jalur lama (speaker desktop -> WASAPI loopback) bisu kalau
+    // Desktop Audio mute/slider rendah/device beda. Overlay tidak
+    // terhubung -> false, queue jatuh ke player desktop lama.
+    tocarDigital: opcoesFila.tocarDigital || (async (_a, audioFiles, duracoes, signal) => {
+      if (!audioFiles.length || !overlay.clientes || typeof overlay.urlAudio !== 'function') return false;
+      const urls = audioFiles.map((f) => overlay.urlAudio(f));
+      overlay.broadcast({ type: 'adi_audio', urls });
+      const totalMs = duracoes.reduce((acc, d) => acc + (d > 0 ? d * 1000 : 3000), 0);
+      const mulai = Date.now();
+      while (Date.now() - mulai < totalMs + 250) {
+        if (signal?.aborted) { overlay.broadcast({ type: 'adi_audio_stop' }); break; }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return true;
+    }),
     // Fala interrompida pelo operador: o card sai da tela e a cena volta para a dança
     onInterrompido: (a) => {
       // O card do desafio sai de vez: sem fechar a janela junto, alguém venceria um desafio

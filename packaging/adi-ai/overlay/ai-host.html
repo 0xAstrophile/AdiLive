@@ -17,7 +17,6 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 #orbit{position:absolute;left:50%;top:24%;width:96%;aspect-ratio:2.6;transform:translateX(-50%);border:3px solid rgba(56,189,248,.0);border-top-color:rgba(56,189,248,.75);border-radius:50%;z-index:1;filter:drop-shadow(0 0 12px rgba(56,189,248,.8))}
 #orbit2{position:absolute;left:50%;top:21.5%;width:104%;aspect-ratio:2.9;transform:translateX(-50%);border:2px solid transparent;border-top-color:rgba(56,189,248,.45);border-radius:50%;z-index:1}
 .tick{position:absolute;width:3px;height:16px;background:#f97316;z-index:1;box-shadow:0 0 8px #f97316}
-#mouth{position:absolute;left:50%;top:54.2%;transform:translate(-50%,-50%);width:92px;height:7px;border-radius:50%;background:rgba(5,2,0,.94);border:2px solid rgba(255,170,90,.85);z-index:3;box-shadow:0 0 14px rgba(255,106,0,.35);transition:none}
 #collar{position:absolute;left:50%;top:65.6%;transform:translateX(-50%);width:82%;height:8.2%;z-index:3;background:linear-gradient(105deg,transparent 49.8%,rgba(249,115,22,.55) 50%,transparent 50.4%),linear-gradient(75deg,transparent 49.8%,rgba(56,189,248,.4) 50%,transparent 50.4%),linear-gradient(180deg,#14365a,#081a2e);clip-path:polygon(4% 0,96% 0,100% 72%,90% 100%,10% 100%,0 72%);border-top:3px solid #f97316;display:flex;align-items:center;justify-content:center;gap:14px;box-shadow:0 -2px 0 rgba(249,115,22,.8)}
 #collar .panel{display:flex;gap:12px;align-items:center;padding:12px 26px;border:2px solid rgba(249,115,22,.75);background:rgba(8,25,45,.85);clip-path:polygon(8% 0,92% 0,100% 100%,0 100%)}
 #collar i{width:20px;height:20px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffd9a0,#f97316 70%);box-shadow:0 0 18px #f97316}
@@ -62,7 +61,7 @@ body{background:#000;color:#fff;overflow:hidden;width:100vw;height:100vh;display
 </style></head><body><div id="stage">
 <div id="goal"><div class="lbl" id="goallbl">Gift goal 0/1000</div><div class="bar"><div class="fill" id="goalfill"></div><div class="pct" id="goalpct">0%</div></div></div>
 <div id="orbit"></div><div id="orbit2"></div><div id="crown"><svg viewBox="0 0 48 48"><path d="M6 36 4 16l13 9L24 8l7 17 13-9-2 20z" fill="#facc15" stroke="#f59e0b" stroke-width="2"/><rect x="6" y="36" width="36" height="5" rx="2" fill="#f59e0b"/><circle cx="24" cy="28" r="3.4" fill="#ec4899"/><circle cx="13" cy="31" r="2.4" fill="#38bdf8"/><circle cx="35" cy="31" r="2.4" fill="#a855f7"/></svg></div>
-<div id="headwrap"></div><div id="mouth"></div><div id="collar"><span class="panel"><i></i><i></i><i></i></span></div>
+<div id="headwrap"></div><div id="collar"><span class="panel"><i></i><i></i><i></i></span></div>
 <div id="menu">
  <div class="item" data-fx="pink"><span class="ic"><svg viewBox="0 0 48 48"><path d="M24 42c-2-8-2-14 0-20" stroke="#22c55e" stroke-width="3" fill="none"/><path d="M24 30c-6 0-10-3-11-8 6 0 10 3 11 8zM24 34c6 0 10-3 11-8-6 0-10 3-11 8z" fill="#22c55e"/><circle cx="24" cy="15" r="9" fill="#ec4899"/><path d="M18 15a6 6 0 0 1 12 0 6 6 0 0 1-12 0M21 15a3 3 0 0 1 6 0" fill="none" stroke="#fbcfe8" stroke-width="2.4"/></svg></span><span>NEON PINK &amp; PULSE</span></div>
  <div class="item" data-fx="blue"><span class="ic"><svg viewBox="0 0 48 48"><path d="M14 40V22a10 10 0 0 1 20 0v18" fill="none" stroke="#38bdf8" stroke-width="4"/><rect x="8" y="24" width="10" height="16" rx="5" fill="#0284c7"/><rect x="30" y="24" width="10" height="16" rx="5" fill="#0284c7"/><path d="M24 38c-7-5-10-8-10-12a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 4-3 7-10 12z" fill="#f472b6"/></svg></span><span>CYBER BLUE + KACAMATA &amp; HEADSET</span></div>
@@ -146,7 +145,22 @@ function goal(a){const cur=Number(a.current||0),tgt=Number(a.target||1000);
  $('goallbl').textContent=(a.label||'Gift goal')+' '+cur+'/'+tgt;
  const pct=tgt>0?Math.min(100,Math.round(cur/tgt*100)):0;
  $('goalfill').style.width=pct+'%';$('goalpct').textContent=pct+'%'}
+let adiAudioEl=null;
+function playAdiAudio(urls){
+ // Suara digital ke stream: elemen audio ini ditangkap AdiLive
+ // (captureStream -> PCM -> mixer), jadi penonton dengar Ardi
+ // walau Desktop Audio mute. Berurutan sesuai antrean kalimat.
+ const list=Array.isArray(urls)?urls:[];
+ let i=0;
+ const next=()=>{if(i>=list.length)return;
+   adiAudioEl=new Audio(list[i++]);adiAudioEl.volume=1;
+   adiAudioEl.onended=next;adiAudioEl.onerror=next;
+   adiAudioEl.play().catch(()=>next())};
+ next();
+}
 function show(a){
+ if(a.type==='adi_audio'){playAdiAudio(a.urls);return}
+ if(a.type==='adi_audio_stop'){try{adiAudioEl&&adiAudioEl.pause()}catch(_){}return}
  if(a.type==='meta_progress'){goal(a);return}
  gen++;clearInterval(capTimer);
  if(['overlay_config','ocultar_card'].includes(a.type))return;
@@ -166,15 +180,8 @@ function show(a){
      const g=gen;setTimeout(()=>{if(g===gen)showBox('ADI AI','MENJAWAB',phrase)},900)}
  }else if(phrase){showBox('ADI AI','NGOBROL','');narrate(phrase,a.speechDurationMs,a.speechDelayMs)}
 }
-// Rongga mulut mengikuti jawOpen viseme tiap frame: mulut kelihatan
-// membuka/menutup seperti ngomong, sinkron timeline audio Ardi.
-(function mulut(){requestAnimationFrame(mulut);const m=window.__morph||{};
- const jaw=Math.max(0,Math.min(1,m.jawOpen||0));
- const funnel=Math.max(m.mouthFunnel||0,m.mouthPucker||0);
- const stretch=Math.max(m.mouthStretch_L||0,m.mouthStretch_R||0);
- const el=$('mouth');el.style.height=(5+Math.sqrt(jaw)*24)+'px';
- el.style.width=(62-funnel*24+stretch*18)+'px';
- el.style.opacity=jaw>0.03?'1':'0.8'})();
+// Mulut asli hologram saja yang bergerak (morph viseme di head bundle).
+// Garis/oval mulut tambahan dibuang: terlihat seperti garis hidung buka-tutup.
 const token=new URLSearchParams(location.search).get('token');
 let wsCoba=0;
 function connect(){const ws=new WebSocket('ws://'+location.host+'/'+(token?'?token='+encodeURIComponent(token):''));

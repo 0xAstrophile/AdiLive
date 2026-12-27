@@ -162,7 +162,11 @@ export function ssmlInner(text) {
  * mengalir. Teks tampilan overlay tidak diubah, hanya suara.
  */
 export function lancarUntukSuara(text) {
-  return String(text)
+  // Intonasi natural Ardi datang dari tanda baca: koma = jeda napas
+  // pendek, titik = nada turun, tanya = nada naik, seru = energi.
+  // Jangan ratakan semuanya jadi koma (suara datar), dan kalimat
+  // tanpa tanda akhir diberi tanda yang sesuai maksudnya.
+  let t = String(text)
     .replace(/\s+/g, ' ')
     .replace(/…|\.{2,}/g, ',')
     .replace(/[;:]/g, ',')
@@ -172,12 +176,18 @@ export function lancarUntukSuara(text) {
     .replace(/\s+([,.!?])/g, '$1')
     .replace(/([,.!?])(?=[^\s,.!?])/g, '$1 ')
     .trim();
+  if (t && !/[.!?]$/.test(t)) {
+    const tanya = /\b(apa|apakah|siapa|kapan|kenapa|mengapa|bagaimana|gimana|berapa|mana|bolehkah|bisakah|maukah)\b/i.test(t)
+      || /\b(kan|ya|dong|nggak|tidak|belum|sudah)\s*$/i.test(t);
+    t += tanya ? '?' : '.';
+  }
+  return t;
 }
 
 export function cacheFileFor(text) {
   // Prefix versi + voice/rate di hash: cache lama (voice lain,
   // prosodi persona, WAV SAPI) tidak pernah kepakai lagi.
-  const hash = createHash('sha1').update(`ardi10-v5-lancar|${TTS_VOICE}|${TTS_RATE}|${lancarUntukSuara(text)}`).digest('hex');
+  const hash = createHash('sha1').update(`ardi10-v6-intonasi|${TTS_VOICE}|${TTS_RATE}|${lancarUntukSuara(text)}`).digest('hex');
   return path.join(AUDIO_CACHE_DIR, `${hash}.mp3`);
 }
 

@@ -2283,6 +2283,16 @@ impl AdiLive {
         self.mixer_channel(ui, "Desktop Audio", false);
         ui.add_space(4.0);
         self.mixer_channel(ui, "Mic/Aux", true);
+        ui.add_space(4.0);
+        // Suara Adi AI digital (overlay -> mixer -> stream): meter
+        // ini bergerak = penonton dengar Ardi, tanpa loopback.
+        let (peak, age) = {
+            let st = self.audio_state.lock().unwrap();
+            let ch = if st.browser.peak >= st.tts.peak { &st.browser } else { &st.tts };
+            (ch.peak, ch.peak_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::MAX))
+        };
+        ui.label(egui::RichText::new("Adi AI Voice (digital ke stream)").size(12.0).color(TEXT).strong());
+        self.vu_meter(ui, crate::audio::display_peak(peak, age, 1.0), false);
     }
 
     fn dock_transitions(&mut self, ui: &mut egui::Ui) {
@@ -5556,8 +5566,8 @@ impl AdiLive {
                     )).clicked() { self.teddy_voice_test(); }
                 });
                 ui.label(egui::RichText::new(self.tr2(
-                    "Adi AI voice path: Edge TTS id-ID-ArdiNeural +10% only (failure shows status and retries, never a fallback voice) -> Windows desktop output -> WASAPI loopback -> Desktop Audio mixer -> stream. Keep Desktop Audio unmuted and capture set to all desktop audio, or the voice is heard on this PC but not in the stream.",
-                    "Jalur suara Adi AI: hanya Edge TTS id-ID-ArdiNeural +10% (gagal tampil status dan retry, tidak ada suara cadangan) -> output desktop Windows -> WASAPI loopback -> mixer Desktop Audio -> stream. Pastikan Desktop Audio tidak mute dan capture = semua audio desktop, kalau tidak suara terdengar di PC ini tapi tidak masuk stream.",
+                    "Adi AI voice path: Edge TTS id-ID-ArdiNeural +10% only (failure shows status and retries, never a fallback voice) -> overlay plays it digitally -> Adi AI Voice mixer channel -> stream. Desktop Audio mute/slider no longer silences the host; watch the Adi AI Voice meter.",
+                    "Jalur suara Adi AI: hanya Edge TTS id-ID-ArdiNeural +10% (gagal tampil status dan retry, tidak ada suara cadangan) -> overlay memutarnya digital -> channel Adi AI Voice di mixer -> stream. Desktop Audio mute/slider tidak lagi membisukan host; lihat meter Adi AI Voice.",
                 )).size(11.0).color(DIM));
                 if !self.teddy_status.is_empty() { ui.label(egui::RichText::new(&self.teddy_status).size(11.5).color(TEXT)); }
             });

@@ -1,6 +1,6 @@
 [package]
 name = "adilive"
-version = "1.4.18"
+version = "1.4.19"
 edition = "2021"
 license = "MIT"
 description = "AdiLive - lightweight native Rust live studio for Windows"

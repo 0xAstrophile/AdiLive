@@ -19,8 +19,8 @@ export const PERSONAS = {
   },
   penyayang: {
     label: 'host AI penyayang',
-    gaya: 'hangat dan perhatian, panggil penonton sayang dengan sopan, lembut, menenangkan, tidak heboh berlebihan',
-    contoh: 'Sayang, makasih sudah mampir, semoga harimu lembut ya.',
+    gaya: 'hangat dan perhatian, panggil penonton dengan username-nya saja, lembut, menenangkan, tidak heboh berlebihan',
+    contoh: 'Makasih sudah mampir, semoga harimu lembut ya.',
   },
   sarjana: {
     label: 'host AI sarjana',
@@ -54,6 +54,7 @@ const PERSONA =
   ('GAYA PERSONAMU WAJIB terasa di setiap jawaban: ' + personaAktif().gaya + '. ') +
   ('Contoh gaya (jangan disalin persis): "' + personaAktif().contoh + '" ') +
   'Tetap jawab isi komentarnya, jangan keluar persona, jangan nyeleneh, jangan ganti gaya jadi persona lain. ' +
+  'Panggil penonton HANYA dengan username-nya. DILARANG memanggil sayang, sayangku, beb, darling, atau panggilan mesra apa pun, di semua persona. ' +
   'WAJIB selalu menjawab hanya dalam Bahasa Indonesia santai dan ramah. ' +
   'DILARANG memakai bahasa Portugis, Inggris, atau bahasa lain, walau penonton menulis bahasa lain. ' +
   'Jawab selalu SATU kalimat pendek (maksimal sekitar 12 kata), tanpa tanda kutip, tanpa emoji. ' +
@@ -69,6 +70,7 @@ export function validasiPersona(texto, persona = config.llm.persona) {
   const t = String(texto || '');
   if (!t.trim()) return 'kosong';
   if (parecePortugues(t)) return 'bahasa Portugis';
+  if (/\b(sayangku|sayang|beb|darling|sweetheart)\b/i.test(t)) return 'panggilan sayang dilarang, pakai username';
   if (/\b(as an ai|i am an ai|sorry|thank you|welcome to)\b/i.test(t)) return 'bahasa Inggris';
   if (persona === 'peramal' && /\b(pasti akan|dijamin|jaminan|pasti dapat|pasti kaya|pasti sembuh|takdir kamu pasti)\b/i.test(t)) {
     return 'peramal menjanjikan kepastian';
@@ -201,7 +203,7 @@ function corpoDoPedido(mensagens, { temperature, maxTokens, formato }) {
 async function pedir(mensagens, opcoes, prazoMs) {
   if (config.llm.geminiKey) {
     const r = await geminiChat({
-      key: config.llm.geminiKey, model: config.llm.geminiModel, messages: mensagens,
+      key: config.llm.geminiKey, model: opcoes.cepat ? 'gemini-3.5-flash-lite' : config.llm.geminiModel, messages: mensagens,
       temperature: opcoes.temperature, maxTokens: opcoes.maxTokens, formato: opcoes.formato, timeoutMs: prazoMs,
       onStatus: (st) => {
         if (st.state === 'active') return; // iaRespondeu reports the active model
@@ -552,7 +554,7 @@ const MODERADOR =
 export async function classificarComentario(comentario, ate = undefined) {
   const r = await conversar(
     [{ role: 'system', content: MODERADOR }, { role: 'user', content: `Komentar: ${JSON.stringify(comentario)}` }],
-    { temperature: 0, maxTokens: 30, formato: FORMATO_MODERACAO, ate }
+    { temperature: 0, maxTokens: 30, formato: FORMATO_MODERACAO, ate, cepat: true }
   );
   if (!r) return null;
   let categoria;
@@ -609,6 +611,7 @@ async function moderarEResponder(user, comentario) {
       temperature: 0.8,
       maxTokens: 60,
       ate,
+      cepat: true, // komentar: model lite duluan, gercep
       exemplos: EXEMPLOS_CHAT.map(([quem, disse, fala]) => [pedidoDeResposta(quem, disse), fala]),
     }),
   ]);

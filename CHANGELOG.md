@@ -4,6 +4,36 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.19]
+
+Adi AI voice reaches the LIVE digitally, natural intonation, and
+viewers are addressed by username only.
+
+- Root cause of the silent LIVE: Ardi was played to the Windows
+  desktop output and captured back through WASAPI loopback, so a
+  muted/low Desktop Audio channel or a different output device
+  meant viewers heard nothing. Now the overlay plays the Ardi MP3
+  digitally and AdiLive captures that page audio straight into
+  the mixer/stream (new Adi AI Voice meter in the Audio Mixer).
+  Desktop Audio mute/slider no longer silences the host. The
+  desktop player remains only as fallback when no overlay is
+  connected.
+- Natural intonation: spoken text keeps its punctuation contour
+  (comma breath, period fall, question rise, exclamation energy)
+  instead of flattening, and lines without terminal punctuation
+  get the mark their meaning needs. Voice stays locked to
+  id-ID-ArdiNeural at +10%.
+- Faster comment response: comment moderation and reply go to
+  the lite Gemini model first, the model-list check no longer
+  blocks the first comment (250 ms budget, cache fills behind),
+  and every announcement logs its masuk->bunyi latency in ms.
+- Removed the extra mouth oval overlay that looked like a nose
+  line opening and closing; only the hologram's real mouth moves.
+- No more "sayang": every persona prompt, the Penyayang persona
+  definition/example, output validation, and the local answer
+  store now address viewers by username only; stored answers
+  using affectionate address are purged permanently.
+
 ## [1.4.18]
 
 Anti-lag tuned to the AdiStudio v1.0.41 Self-Test on Adi's Acer

@@ -1,6 +1,6 @@
 // Servidor do overlay: express serve overlay/index.html e um WebSocket
 // envia os eventos de agradecimento para o navegador (Browser Source do OBS).
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -49,6 +49,17 @@ export function tokenValido(urlRequisicao, esperado) {
 export class OverlayServer {
   constructor() {
     this.app = express();
+    // Suara Adi AI digital: file MP3 Ardi disajikan ke overlay,
+    // overlay memutarnya, AdiLive menangkap PCM halaman itu ke
+    // mixer/stream. Tidak lagi bergantung WASAPI loopback desktop
+    // (mute/slider/device salah = LIVE bisu, keluhan Adi).
+    this.audioFiles = new Map(); // token -> path
+    this.app.get('/adi-audio/:token', (req, res) => {
+      const file = this.audioFiles.get(req.params.token);
+      if (!file || !fs.existsSync(file)) return res.status(404).end();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.sendFile(path.resolve(file));
+    });
     this.app.use(express.static(path.join(ROOT_DIR, 'overlay')));
     this.server = http.createServer(this.app);
     this.estadoAtual = () => []; // mensagens que um overlay recém-conectado precisa receber
@@ -77,6 +88,17 @@ export class OverlayServer {
         log('overlay', `não consegui montar o estado para o novo cliente: ${e.message}`);
       }
     });
+  }
+
+  /** Daftarkan file suara, kembalikan URL overlay untuk memutarnya. */
+  urlAudio(file) {
+    const token = randomBytes(16).toString('hex');
+    this.audioFiles.set(token, file);
+    if (this.audioFiles.size > 64) {
+      const oldest = this.audioFiles.keys().next().value;
+      this.audioFiles.delete(oldest);
+    }
+    return `/adi-audio/${token}`;
   }
 
   /** Quantos overlays estão conectados agora. */
