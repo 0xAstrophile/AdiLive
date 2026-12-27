@@ -92,6 +92,14 @@ pub struct OutputPreset {
     pub fps: u32,
 }
 impl OutputPreset {
+    /// 720x1280@24 portrait: the rate Adi's Ryzen 3 / AMD AMF
+    /// hardware encoder actually sustained in the AdiStudio
+    /// Self-Test (30 frames at 24.0 fps), so it is the safe rung
+    /// below 720p30 on that laptop instead of a laggy 30.
+    pub const P720_24: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P720,
+        fps: 24,
+    };
     pub const P720_30: OutputPreset = OutputPreset {
         resolution: OutputResolution::P720,
         fps: 30,
@@ -112,17 +120,22 @@ impl OutputPreset {
     pub const DEFAULT: OutputPreset = OutputPreset::P720_30;
 
     /// All presets offered in Settings, lightest first.
-    /// One step down the adaptive ladder 1080p60->1080p30->720p60->720p30.
+    /// One step down the adaptive ladder
+    /// 1080p60->1080p30->720p60->720p30->720p24. The last rung
+    /// matters: at the old 720p30 floor auto-adapt did nothing on
+    /// exactly the low-spec laptop that needed it.
     pub fn step_down(self) -> Option<Self> {
         match (self.resolution, self.fps) {
             (OutputResolution::P1080, 60) => Some(Self::P1080_30),
             (OutputResolution::P1080, _) => Some(Self::P720_60),
             (OutputResolution::P720, 60) => Some(Self::P720_30),
+            (OutputResolution::P720, 30) => Some(Self::P720_24),
             _ => None,
         }
     }
-    pub fn all() -> [OutputPreset; 4] {
+    pub fn all() -> [OutputPreset; 5] {
         [
+            OutputPreset::P720_24,
             OutputPreset::P720_30,
             OutputPreset::P720_60,
             OutputPreset::P1080_30,
@@ -211,6 +224,7 @@ impl OutputPreset {
     /// preset does not overwrite the user's bitrate setting.
     pub fn recommended_video_bitrate_kbps(self) -> u32 {
         match (self.resolution, self.fps) {
+            (OutputResolution::P720, 0..=24) => 3500,
             (OutputResolution::P720, 0..=30) => 4500,
             (OutputResolution::P720, _) => 6000,
             (OutputResolution::P1080, 0..=30) => 6000,
@@ -867,7 +881,15 @@ impl Profile {
     /// Call once after loading a profile; output itself honors any fps
     /// in 1..=60 even without this.
     pub fn normalize_output_preset(&mut self) {
-        self.fps = if self.fps > 45 { 60 } else { 30 };
+        // Keep 24: it is a real preset now (the AMF-safe rate),
+        // not a legacy value to snap up to a laggy 30.
+        self.fps = if self.fps > 45 {
+            60
+        } else if self.fps >= 27 {
+            30
+        } else {
+            24
+        };
     }
     /// Canvas size for the profile's orientation at the selected class.
     pub fn canvas_size(&self) -> (u32, u32) {
@@ -924,7 +946,7 @@ mod tests {
             (1080, 1920)
         );
         assert_eq!(OutputPreset::DEFAULT, OutputPreset::P720_30);
-        assert_eq!(OutputPreset::all().len(), 4);
+        assert_eq!(OutputPreset::all().len(), 5);
     }
 
     #[test]
@@ -986,7 +1008,26 @@ mod tests {
         let mut loaded: Profile = serde_json::from_value(value).unwrap();
         assert_eq!(loaded.effective_fps(), 24);
         loaded.normalize_output_preset();
-        assert_eq!(loaded.output_preset(), OutputPreset::P720_30);
+        // 24 is a real preset now (AMF-safe rate), not snapped up
+        assert_eq!(loaded.output_preset(), OutputPreset::P720_24);
+    }
+
+    #[test]
+    fn adaptive_ladder_reaches_720p24() {
+        assert_eq!(
+            OutputPreset::P720_30.step_down(),
+            Some(OutputPreset::P720_24)
+        );
+        assert_eq!(OutputPreset::P720_24.step_down(), None);
+        assert_eq!(
+            OutputPreset::P720_24.canvas_size(Orientation::Portrait),
+            (720, 1280)
+        );
+        assert_eq!(
+            OutputPreset::P720_24.recommended_video_bitrate_kbps(),
+            3500
+        );
+        assert_eq!(OutputPreset::parse("720p24"), Some(OutputPreset::P720_24));
     }
 
     #[test]

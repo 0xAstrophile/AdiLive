@@ -324,8 +324,6 @@ struct AdiLive {
     iphone_usb_status: String,
     last_diag_sample: Instant,
     eco_mode: bool,
-    last_dropped: u64,
-    last_adapt_check: Instant,
 }
 
 impl AdiLive {
@@ -481,8 +479,6 @@ impl AdiLive {
             iphone_usb_status: String::new(),
             last_diag_sample: Instant::now(),
             eco_mode: false,
-            last_dropped: 0,
-            last_adapt_check: Instant::now(),
         };
         app.language_id = app.profile.language_id;
         app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
@@ -556,12 +552,22 @@ impl AdiLive {
                 collect(child, wanted);
             }
         }
+        // Only the preview (active) and program scenes get live
+        // capture providers. Starting every scene's capture meant
+        // the Main scene's Display Capture kept retrying in the
+        // background during Adi AI LIVE — on Adi's laptop its
+        // real-frame probe FAILs (0 frames), so it burned CPU for
+        // a scene nobody was watching.
         let mut wanted = Vec::new();
-        for scene in &self.profile.scenes {
-            for src in &scene.sources {
-                collect(src, &mut wanted);
+        for idx in [self.profile.active_scene, self.program_scene] {
+            if let Some(scene) = self.profile.scenes.get(idx) {
+                for src in &scene.sources {
+                    collect(src, &mut wanted);
+                }
             }
         }
+        wanted.sort_by_key(|(id, _)| *id);
+        wanted.dedup_by_key(|(id, _)| *id);
         self.providers.sync_cfg(&wanted);
     }
 
@@ -605,10 +611,12 @@ impl AdiLive {
             self.program_scene = idx;
         }
         self.selected_source = None;
+        self.sync_providers();
     }
 
     fn transition(&mut self) {
         std::mem::swap(&mut self.profile.active_scene, &mut self.program_scene);
+        self.sync_providers();
         self.selected_source = None;
     }
 
@@ -1268,25 +1276,11 @@ impl eframe::App for AdiLive {
             self.mem_snapshot = memguard::snapshot();
             self.last_mem_check = Instant::now();
         }
-        if self.profile.auto_adapt_enabled
-            && self.last_adapt_check.elapsed() > Duration::from_secs(5)
-        {
-            self.last_adapt_check = Instant::now();
-            let (dropped, active) = {
-                let st = self.engine.stats.lock().unwrap();
-                (st.dropped_frames, st.streaming || st.recording)
-            };
-            if active && dropped > self.last_dropped + 30 {
-                if let Some(next) = self.profile.output_preset().step_down() {
-                    self.profile.set_output_preset(next);
-                    self.notice = Some(format!(
-                        "Auto-adapt: stepped down to {}",
-                        next.short_label()
-                    ));
-                }
-            }
-            self.last_dropped = dropped;
-        }
+        // Auto-adapt lives in the engine now: it steps the
+        // effective fps/bitrate down (30 -> 24 -> 20 -> 15)
+        // without restarting the output. The old UI version
+        // changed the preset mid-LIVE, which tore the output
+        // down and stopped the stream it was trying to save.
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num0)) {
             self.ui_scale = 1.0;
             self.profile.ui_scale_percent = 100;
@@ -5745,7 +5739,18 @@ impl AdiLive {
         self.profile.orientation = Orientation::Portrait;
         // Adi AI LIVE: native 720x1280@30 (TikTok portrait). 60 FPS
         // doubled compose+encode and dropped frames on Adi's PC.
+        // AdiStudio Self-Test on his Ryzen 3: AMD AMF hardware
+        // encoder sustained 24 fps at 720x1280, software 1080p60
+        // only 4.3 fps. So: hardware encoder (AMF) is forced as
+        // first choice with OpenH264 software as fallback, video
+        // bitrate is capped, and auto-adapt settles the effective
+        // rate at 24 fps (bitrate scaled) if 30 cannot hold,
+        // without restarting the LIVE.
         self.profile.set_output_preset(model::OutputPreset::P720_30);
+        self.profile.encoder_pref = "hardware".into();
+        if self.profile.video_bitrate_kbps > 4000 {
+            self.profile.video_bitrate_kbps = 4000;
+        }
         // Voice reaches the stream via Desktop Audio loopback: never
         // leave it muted/quiet when Adi AI is prepared (no-sound LIVE).
         self.profile.desktop_muted = false;
@@ -7463,7 +7468,7 @@ ui.horizontal(|ui| { ui.add(egui::TextEdit::singleline(&mut self.stream_key).pas
                         ui.label(egui::RichText::new(self.tr2("Adaptive output", "Output adaptif")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                self.tr2("When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.", "Saat encoder tidak sanggup mengikuti, frame yang terbuang dihitung di status bar. Tangga yang disarankan: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pilih preset di tab Video; 720p30 adalah bawaan aman untuk laptop spek rendah."),
+                                self.tr2("When the encoder cannot keep up, dropped frames are counted in the status bar. While LIVE, auto-adapt steps the effective rate down 30 -> 24 -> 20 -> 15 FPS and scales the hardware bitrate with it, without restarting the stream; it steps back up when the encoder keeps up again. 720p30 with the hardware encoder (AMF/NVENC/QSV) first and software fallback is the safe default for low-spec laptops.", "Saat LIVE, auto-adapt menurunkan FPS efektif 30 -> 24 -> 20 -> 15 dan bitrate hardware ikut diskalakan, tanpa restart stream; naik lagi kalau encoder sanggup. 720p30 dengan encoder hardware (AMF/NVENC/QSV) duluan dan software sebagai cadangan adalah bawaan aman laptop spek rendah."),
                             )
                             .size(11.5)
                             .color(DIM),
@@ -7477,7 +7482,7 @@ ui.horizontal(|ui| { ui.add(egui::TextEdit::singleline(&mut self.stream_key).pas
                             self.tr2("encoder load", "beban encoder"),
                             stats.encoder_load_pct
                         ));
-                        let lbl = self.tr2("Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)", "Auto-adapt: turunkan preset saat frame terbuang (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
+                        let lbl = self.tr2("Auto-adapt: step FPS/bitrate down when the encoder cannot keep up (30 -> 24 -> 20 -> 15 FPS, no stream restart)", "Auto-adapt: turunkan FPS/bitrate saat encoder tidak sanggup (30 -> 24 -> 20 -> 15 FPS, stream tidak restart)");
                         ui.checkbox(&mut self.profile.auto_adapt_enabled, lbl);
                         if ui.button(self.tr2("Use 720p30 (recommended)", "Pakai 720p30 (disarankan)")).clicked() {
                             self.profile.set_output_preset(OutputPreset::P720_30);

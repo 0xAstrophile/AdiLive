@@ -244,6 +244,36 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
             ));
         }
     }
+    // Real hardware encode test at the Adi AI portrait size, like
+    // AdiStudio's: listing an AMF MFT is not proof it can hold
+    // 30 fps. On Adi's Ryzen 3 it sustained 24 fps, which is why
+    // auto-adapt can settle at 24 without dropping the LIVE.
+    if !hw.is_empty() {
+        let (frames_out, bytes, fps) = benchmark_hardware_720x1280();
+        out.push(check(
+            g,
+            "Hardware encoder real encode test (Media Foundation)",
+            if frames_out == 0 {
+                Status::Fail
+            } else if fps >= 30.0 {
+                Status::Pass
+            } else {
+                Status::Warn
+            },
+            format!(
+                "{} encoded 720x1280: {}/30 frames out, {} bytes, {:.1} fps encode{}",
+                hw[0].name,
+                frames_out,
+                bytes,
+                fps,
+                if fps < 30.0 && frames_out > 0 {
+                    "; auto-adapt will settle at 24 fps instead of lagging at 30"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
     #[cfg(windows)]
     out.push(check(
         g,
@@ -384,6 +414,35 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         ));
     }
     out
+}
+
+/// Encode 30 synthetic NV12 frames at 720x1280 through the
+/// hardware MFT; returns (frames out, bytes, encode fps).
+fn benchmark_hardware_720x1280() -> (usize, usize, f64) {
+    let Ok(mut enc) = crate::mfenc::MfH264Encoder::new(720, 1280, 30, 4000, None) else {
+        return (0, 0, 0.0);
+    };
+    let mut nv12 = vec![16u8; 720 * 1280 * 3 / 2];
+    let start = Instant::now();
+    let (mut frames_out, mut bytes) = (0usize, 0usize);
+    for i in 0..30u64 {
+        // Moving luma block so the encoder does real work.
+        for y in (0..1280).step_by(16) {
+            for x in (0..720).step_by(16) {
+                nv12[y * 720 + x] = ((x + y + (i as usize) * 37) % 235 + 16) as u8;
+            }
+        }
+        if let Ok(list) = enc.encode_nv12(&nv12, i * 1000 / 30, i == 0) {
+            frames_out += list.len();
+            bytes += list.iter().map(|e| e.avcc.len()).sum::<usize>();
+        }
+    }
+    if let Ok(list) = enc.drain() {
+        frames_out += list.len();
+        bytes += list.iter().map(|e| e.avcc.len()).sum::<usize>();
+    }
+    let secs = start.elapsed().as_secs_f64().max(0.001);
+    (frames_out.min(30), bytes, 30.0 / secs)
 }
 
 fn benchmark_1080p60() -> (usize, f64) {

@@ -296,6 +296,15 @@ fn run_engine(
     let mut last_program_scene: Option<usize> = None;
     // (orientation, dual, preset) the running outputs were built for
     let mut last_output_cfg: Option<(Orientation, bool, OutputPreset)> = None;
+    // Adaptive frame rate: effective fps can step below the preset
+    // (30 -> 24 -> 20 -> 15) while output keeps running, instead
+    // of the old preset change that tore the output down and
+    // stopped the LIVE. Adi's AMF encoder measured 24 fps at
+    // 720x1280 (AdiStudio Self-Test), so a 30 fps target must be
+    // able to settle at 24 without disconnecting.
+    let mut adapt_fps: Option<u32> = None;
+    let mut adapt_overruns: u32 = 0;
+    let mut adapt_stable_since = Instant::now();
     let mut pro_chain = crate::extras::ProChain::new(crate::extras::ProAudio::default());
 
     while running.load(Ordering::SeqCst) {
@@ -556,7 +565,14 @@ fn run_engine(
         }
         last_output_cfg = Some(output_cfg);
 
-        let fps = profile.effective_fps();
+        let target_fps = profile.effective_fps();
+        if !profile.auto_adapt_enabled {
+            adapt_fps = None;
+        }
+        let fps = adapt_fps
+            .map(|f| f.min(target_fps))
+            .unwrap_or(target_fps)
+            .max(1);
         // Microsecond precision matters at 60 FPS: 1000/60 in whole
         // milliseconds is 16 ms, which would run the output at 62.5 FPS.
         let frame_dur = Duration::from_micros(1_000_000 / fps as u64);
@@ -859,7 +875,7 @@ fn run_engine(
             let mut st = stats.lock().unwrap();
             st.output_width = outputs[0].width;
             st.output_height = outputs[0].height;
-            st.output_fps = outputs[0].fps;
+            st.output_fps = fps;
             st.encoder_name = outputs[0].encoder_name.clone();
             st.replay_buffered_secs = outputs[0].replay.buffered_secs();
             if st.recording {
@@ -880,6 +896,64 @@ fn run_engine(
                 (encode_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0).min(999.0);
         }
         let elapsed = tick_start.elapsed();
+        if profile.auto_adapt_enabled {
+            if elapsed > frame_dur * 115 / 100 {
+                adapt_overruns += 1;
+                adapt_stable_since = Instant::now();
+                // ~0.5 s of sustained overrun: settle one rung
+                // lower and scale the hardware bitrate with it,
+                // all without restarting the output/LIVE.
+                if adapt_overruns >= 15 {
+                    if let Some(next) = adapt_step_down(fps) {
+                        adapt_fps = Some(next);
+                        let kbps = adapt_bitrate_kbps(
+                            profile.video_bitrate_kbps,
+                            target_fps,
+                            next,
+                        );
+                        for out in outputs.iter_mut() {
+                            if let Some(hw) = out.hw_encoder.as_mut() {
+                                hw.set_bitrate_kbps(kbps);
+                            }
+                        }
+                        log_event(
+                            &stats,
+                            format!(
+                                "Auto-adapt: {fps} -> {next} FPS, video {kbps} kbps (encoder cannot hold {fps} FPS on this laptop)"
+                            ),
+                        );
+                    }
+                    adapt_overruns = 0;
+                }
+            } else {
+                adapt_overruns = 0;
+                // 10 s comfortably inside the frame budget: try
+                // one rung back up toward the preset target.
+                if fps < target_fps
+                    && elapsed < frame_dur * 70 / 100
+                    && adapt_stable_since.elapsed() > Duration::from_secs(10)
+                {
+                    let next = adapt_step_up(fps).min(target_fps);
+                    adapt_fps = if next >= target_fps {
+                        None
+                    } else {
+                        Some(next)
+                    };
+                    let kbps =
+                        adapt_bitrate_kbps(profile.video_bitrate_kbps, target_fps, next);
+                    for out in outputs.iter_mut() {
+                        if let Some(hw) = out.hw_encoder.as_mut() {
+                            hw.set_bitrate_kbps(kbps);
+                        }
+                    }
+                    log_event(
+                        &stats,
+                        format!("Auto-adapt: {fps} -> {next} FPS, video {kbps} kbps"),
+                    );
+                    adapt_stable_since = Instant::now();
+                }
+            }
+        }
         if elapsed < frame_dur {
             std::thread::sleep(frame_dur - elapsed);
         } else {
@@ -895,6 +969,34 @@ fn run_engine(
         });
     }
     finish_outputs(&mut outputs, &stats);
+}
+
+/// Adaptive fps ladder. 24 is in it because that is what Adi's
+/// AMD AMF encoder sustained at 720x1280 in the AdiStudio
+/// Self-Test; 20/15 are emergency rungs for software fallback.
+fn adapt_step_down(fps: u32) -> Option<u32> {
+    [60, 30, 24, 20, 15]
+        .into_iter()
+        .find(|&rung| rung < fps)
+}
+
+fn adapt_step_up(fps: u32) -> u32 {
+    [15, 20, 24, 30, 60]
+        .into_iter()
+        .find(|&rung| rung > fps)
+        .unwrap_or(fps)
+}
+
+/// Video bitrate scaled with the adaptive fps so a stepped-down
+/// stream does not push full-rate bits through a struggling
+/// encoder/network; never below 1200 kbps.
+fn adapt_bitrate_kbps(base_kbps: u32, target_fps: u32, fps: u32) -> u32 {
+    if target_fps == 0 || fps >= target_fps {
+        return base_kbps;
+    }
+    (base_kbps as u64 * fps as u64 / target_fps as u64)
+        .max(1200)
+        .min(base_kbps as u64) as u32
 }
 
 fn finish_outputs(outputs: &mut Vec<Output>, stats: &SharedStats) {
@@ -961,6 +1063,17 @@ fn finish_output(output: &mut Option<Output>, stats: &SharedStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_fps_ladder_and_bitrate() {
+        assert_eq!(adapt_step_down(30), Some(24));
+        assert_eq!(adapt_step_down(24), Some(20));
+        assert_eq!(adapt_step_down(15), None);
+        assert_eq!(adapt_step_up(24), 30);
+        assert_eq!(adapt_bitrate_kbps(4500, 30, 24), 3600);
+        assert_eq!(adapt_bitrate_kbps(4500, 30, 30), 4500);
+        assert_eq!(adapt_bitrate_kbps(1500, 30, 15), 1200);
+    }
 
     #[test]
     fn dual_outputs_follow_selected_preset_class() {

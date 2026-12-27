@@ -4,6 +4,33 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.18]
+
+Anti-lag tuned to the AdiStudio v1.0.41 Self-Test on Adi's Acer
+Aspire 3 (Ryzen 3, 4 threads): AMD AMF hardware encoder sustained
+24 fps at 720x1280, software 1080p60 only 4.3 fps, display capture
+real-frame probe failed.
+
+- Prepare Adi AI now forces the hardware encoder first (AMD AMF /
+  NVENC / Quick Sync via Media Foundation, low-latency CBR) with
+  OpenH264 software as fallback, and caps video bitrate at
+  4000 kbps for the 720x1280 portrait LIVE.
+- Auto-adapt moved into the engine: when the encoder cannot hold
+  the target rate it steps the effective FPS down 30 -> 24 -> 20
+  -> 15 and scales the hardware bitrate with it, without
+  restarting the output or dropping the LIVE, and steps back up
+  after 10 s of headroom. The old UI auto-adapt changed the preset
+  mid-LIVE, which tore the output down and stopped the stream.
+- New 720p24 preset (3500 kbps recommended): the rate the AMF
+  encoder actually sustained, now the bottom rung of the adaptive
+  ladder instead of auto-adapt doing nothing at the 720p30 floor.
+- Capture providers only run for the preview/program scenes. The
+  Main scene's Display Capture (real-frame probe FAIL on Adi's
+  laptop) no longer retries in the background during Adi AI LIVE.
+- Self-Test gained a real hardware encode test at 720x1280
+  (30 frames timed), like AdiStudio's, so the AMF rate is measured
+  in AdiLive itself instead of only listing the MFT.
+
 ## [1.4.17]
 
 Real remaining gaps: lip-sync duration without ffprobe, encoder

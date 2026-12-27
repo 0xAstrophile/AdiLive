@@ -103,6 +103,14 @@ impl MfH264Encoder {
     pub fn name(&self) -> &str {
         self.imp.name()
     }
+
+    /// Change the mean bitrate mid-stream (adaptive output stepping
+    /// down on a low-spec laptop). Best effort: MFTs that ignore
+    /// `CODECAPI_AVEncCommonMeanBitRate` after streaming starts
+    /// simply keep the old rate.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        self.imp.set_bitrate_kbps(bitrate_kbps);
+    }
 }
 
 /// Vendor label guessed from an MFT friendly name.
@@ -257,6 +265,8 @@ mod imp {
         pub fn name(&self) -> &str {
             &self.name
         }
+
+        pub fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
     }
 }
 
@@ -734,6 +744,16 @@ mod imp {
 
         pub fn name(&self) -> &str {
             &self.name
+        }
+
+        pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+            if let Some(api) = &self.codecapi {
+                codecapi_set(
+                    api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    &variant_ui4(bitrate_kbps.max(200) * 1000),
+                );
+            }
         }
 
         fn transform(&self) -> &IMFTransform {
