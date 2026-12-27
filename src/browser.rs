@@ -47,6 +47,11 @@ pub struct BrowserConfig {
     pub custom_css: String,
     /// JPEG quality 1..=100 for opaque screencast frames.
     pub jpeg_quality: u32,
+    /// Page animates continuously (Adi AI hologram): black or
+    /// stalled screencast frames mean the rendering path is
+    /// broken and the watchdog escalates. Static widgets leave
+    /// this off; their frames legitimately stop.
+    pub expect_motion: bool,
 }
 
 impl Default for BrowserConfig {
@@ -59,6 +64,7 @@ impl Default for BrowserConfig {
             transparent: false,
             custom_css: String::new(),
             jpeg_quality: 80,
+            expect_motion: false,
         }
     }
 }
@@ -328,6 +334,12 @@ pub fn run_browser_cfg(
     let mut backoff = Duration::from_secs(1);
     let mut current_url = url;
     let mut size = (cfg.width.max(16), cfg.height.max(16));
+    // Rendering escalation for black/no-frame screencasts (Adi,
+    // 27/12/2026: Adi AI canvas hitam total di Windows walau
+    // engine + Live Feed jalan): 0 = GPU JPEG, 1 = software
+    // rendering (--disable-gpu), 2 = software + PNG. Sticky for
+    // the life of the source once a level proves necessary.
+    let mut level: u8 = 0;
     while !stop.load(Ordering::SeqCst) {
         match run_session(
             &state,
@@ -337,11 +349,16 @@ pub fn run_browser_cfg(
             &mut current_url,
             &mut size,
             control.as_ref(),
+            level,
         ) {
             Ok(()) => break, // stop requested, clean exit
             Err(e) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
+                }
+                if e.starts_with("watchdog:") && level < 2 {
+                    level += 1;
+                    backoff = Duration::from_millis(300);
                 }
                 {
                     let mut st = state.lock().unwrap();
@@ -364,6 +381,87 @@ pub fn run_browser_cfg(
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// host:port if `url` is http(s) on loopback, else None.
+fn loopback_addr(url: &str) -> Option<(String, u16)> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, if url.starts_with("https://") { 443 } else { 80 }),
+    };
+    if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+        Some((host.trim_matches(|c| c == '[' || c == ']').to_owned(), port))
+    } else {
+        None
+    }
+}
+
+/// Wait (max ~20 s) until a loopback page's server accepts TCP,
+/// publishing an honest status meanwhile. Non-loopback URLs and
+/// already-listening servers return immediately.
+fn wait_loopback_listening(state: &SharedProvider, stop: &Arc<AtomicBool>, url: &str) {
+    let Some((host, port)) = loopback_addr(url) else {
+        return;
+    };
+    let addr: std::net::SocketAddr = match format!("{host}:{port}").parse() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+        return;
+    }
+    {
+        let mut st = state.lock().unwrap();
+        st.status = Some(format!(
+            "Menunggu engine overlay di {host}:{port}… halaman dimuat otomatis begitu siap."
+        ));
+        st.error = None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Watchdog verdict for the screencast loop. Black frames from a
+/// loaded page, or no frames at all, mean the rendering path on
+/// this machine is broken; restarting the session at the next
+/// escalation level (software rendering, then PNG) is the fix,
+/// not sitting on a black canvas forever.
+#[derive(Debug, PartialEq)]
+enum Watchdog {
+    Ok,
+    Restart(&'static str),
+}
+
+fn watchdog(
+    page_ok: bool,
+    frames_total: u64,
+    secs_since_start: f32,
+    secs_since_good_frame: Option<f32>,
+    secs_black: Option<f32>,
+) -> Watchdog {
+    // Page loaded but screencast never delivered a frame.
+    if page_ok && frames_total == 0 && secs_since_start > 8.0 {
+        return Watchdog::Restart("watchdog: no screencast frames after page load");
+    }
+    // Frames arrive but every one is pure black for a while,
+    // although the real page loaded (DOM text alone would show).
+    if page_ok && secs_black.is_some_and(|s| s > 4.0) {
+        return Watchdog::Restart("watchdog: screencast frames all black");
+    }
+    // Had good frames, then nothing for a long stretch.
+    if secs_since_good_frame.is_some_and(|s| s > 12.0) && frames_total > 0 {
+        return Watchdog::Restart("watchdog: screencast stalled");
+    }
+    Watchdog::Ok
+}
+
 /// One browser process + CDP session. Ok(()) = stopped on request.
 fn run_session(
     state: &SharedProvider,
@@ -373,7 +471,12 @@ fn run_session(
     current_url: &mut String,
     size: &mut (u32, u32),
     control: Option<&SharedBrowserControl>,
+    level: u8,
 ) -> Result<(), String> {
+    // Loopback page (Adi AI overlay): wait until the engine is
+    // actually listening before spawning/navigating, instead of
+    // racing it and sitting on a refused-connection error page.
+    wait_loopback_listening(state, stop, current_url);
     let seq = SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
     let profile =
         std::env::temp_dir().join(format!("adilive-browser-{}-{}", std::process::id(), seq));
@@ -395,9 +498,18 @@ fn run_session(
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
+        // Windows occlusion detection can mark the headless
+        // window occluded and stop painting entirely (black
+        // screencast); CEF/OBS disable this too.
+        "--disable-features=CalculateNativeWinOcclusion",
     ])
     .arg(format!("--user-data-dir={}", profile.display()))
     .arg(format!("--window-size={},{}", size.0, size.1));
+    if level >= 1 {
+        // Watchdog escalation: GPU screencast delivered black or
+        // no frames on this machine; software rendering next.
+        cmd.arg("--disable-gpu");
+    }
     #[cfg(not(windows))]
     {
         // Software rendering on Linux/headless; on Windows let Edge
@@ -426,6 +538,7 @@ fn run_session(
         control,
         &profile,
         &mut child,
+        level,
     );
 
     // Clean kill: ask nicely via CDP already done inside on stop;
@@ -453,6 +566,7 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session_inner(
     state: &SharedProvider,
     stop: &Arc<AtomicBool>,
@@ -462,6 +576,7 @@ fn session_inner(
     control: Option<&SharedBrowserControl>,
     profile: &std::path::Path,
     child: &mut std::process::Child,
+    level: u8,
 ) -> Result<(), String> {
     // DevToolsActivePort: "<port>\n/devtools/browser/<id>\n"
     let port_file = profile.join("DevToolsActivePort");
@@ -620,7 +735,7 @@ fn session_inner(
     // Retry: activation can lag the load event slightly.
     let mut attempt = 0;
     loop {
-        match start_screencast(&mut cdp, cfg, *size) {
+        match start_screencast(&mut cdp, cfg, *size, level) {
             Ok(()) => break,
             Err(e) => {
                 attempt += 1;
@@ -642,11 +757,54 @@ fn session_inner(
     let mut frames: u32 = 0;
     let mut fps_since = Instant::now();
     let mut got_frame = false;
+    // Watchdog state (black/no-frame screencast escalation).
+    let session_start = Instant::now();
+    let mut frames_total: u64 = 0;
+    let mut last_good_frame: Option<Instant> = None;
+    let mut black_since: Option<Instant> = None;
+    let mut decode_failures: u32 = 0;
+    {
+        let mut st = state.lock().unwrap();
+        st.method = format!(
+            "Browser screencast {} (level {level})",
+            if cfg.transparent || level >= 2 {
+                "PNG"
+            } else {
+                "JPEG"
+            }
+        );
+        if st.frames_received == 0 {
+            st.status = Some("Memuat overlay…".into());
+        }
+    }
 
     loop {
         if stop.load(Ordering::SeqCst) {
             let _ = cdp.call("Page.close", serde_json::json!({}));
             return Ok(());
+        }
+        if let Watchdog::Restart(why) = watchdog(
+            // Black/stall escalation only for continuously
+            // animated opaque pages, and black only below the
+            // last escalation level (else restart loop forever).
+            page_ok && cfg.expect_motion && !cfg.transparent,
+            frames_total,
+            session_start.elapsed().as_secs_f32(),
+            last_good_frame.map(|t| t.elapsed().as_secs_f32()),
+            if level < 2 {
+                black_since.map(|t| t.elapsed().as_secs_f32())
+            } else {
+                None
+            },
+        ) {
+            return Err(why.into());
+        }
+        if decode_failures >= 10 {
+            return Err(if level < 2 {
+                "watchdog: screencast frames undecodable".into()
+            } else {
+                "screencast frames undecodable".into()
+            });
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("browser process exited ({status})"));
@@ -665,7 +823,7 @@ fn session_inner(
                 *size = (w.max(16), h.max(16));
                 apply_viewport(&mut cdp, cfg, *size)?;
                 let _ = cdp.call("Page.stopScreencast", serde_json::json!({}));
-                start_screencast(&mut cdp, cfg, *size)?;
+                start_screencast(&mut cdp, cfg, *size, level)?;
             }
             if let Some(u) = navigate {
                 if url_ok(u.trim()) {
@@ -728,26 +886,51 @@ fn session_inner(
                     )?;
                 }
                 if let Some(data) = params.get("data").and_then(|v| v.as_str()) {
-                    if let Some(bytes) = base64_decode(data) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
+                    let decoded = base64_decode(data)
+                        .and_then(|bytes| image::load_from_memory(&bytes).ok());
+                    match decoded {
+                        Some(img) => {
+                            decode_failures = 0;
                             let rgba = img.to_rgba8();
                             let (w, h) = (rgba.width(), rgba.height());
                             frames += 1;
+                            frames_total += 1;
                             got_frame = true;
-                            let mut st = state.lock().unwrap();
-                            st.width = w;
-                            st.height = h;
-                            st.frame = Some(Arc::new(Frame {
+                            let frame = Frame {
                                 width: w,
                                 height: h,
                                 rgba: rgba.into_raw(),
-                            }));
+                            };
+                            if crate::capture::frame_is_black(&frame) {
+                                if black_since.is_none() {
+                                    black_since = Some(Instant::now());
+                                }
+                            } else {
+                                black_since = None;
+                                last_good_frame = Some(Instant::now());
+                            }
+                            let mut st = state.lock().unwrap();
+                            st.width = w;
+                            st.height = h;
+                            st.frame = Some(Arc::new(frame));
                             st.error = None;
+                            st.status = None;
+                            st.frames_received += 1;
+                            st.last_frame = Some(Instant::now());
                             if fps_since.elapsed() >= Duration::from_secs(1) {
                                 st.fps = frames as f32 / fps_since.elapsed().as_secs_f32();
                                 frames = 0;
                                 fps_since = Instant::now();
                             }
+                        }
+                        None => {
+                            // Never drop frames silently: repeated
+                            // decode failure escalates to PNG.
+                            decode_failures += 1;
+                            let mut st = state.lock().unwrap();
+                            st.status = Some(format!(
+                                "Frame overlay gagal dibaca ({decode_failures}x) — mencoba rendering cadangan…"
+                            ));
                         }
                     }
                 }
@@ -857,14 +1040,22 @@ fn apply_viewport(cdp: &mut Cdp, cfg: &BrowserConfig, size: (u32, u32)) -> Resul
     Ok(())
 }
 
-fn start_screencast(cdp: &mut Cdp, cfg: &BrowserConfig, size: (u32, u32)) -> Result<(), String> {
+fn start_screencast(
+    cdp: &mut Cdp,
+    cfg: &BrowserConfig,
+    size: (u32, u32),
+    level: u8,
+) -> Result<(), String> {
+    // Level 2 escalation: PNG screencast (JPEG path proved black
+    // or undecodable on this machine).
+    let png = cfg.transparent || level >= 2;
     let mut params = serde_json::json!({
-        "format": if cfg.transparent { "png" } else { "jpeg" },
+        "format": if png { "png" } else { "jpeg" },
         "maxWidth": size.0,
         "maxHeight": size.1,
         "everyNthFrame": 1
     });
-    if !cfg.transparent {
+    if !png {
         params["quality"] = serde_json::json!(cfg.jpeg_quality.clamp(1, 100));
     }
     cdp.call("Page.startScreencast", params).map(|_| ())
@@ -1336,6 +1527,39 @@ mod tests {
     }
 
     #[test]
+    fn loopback_addr_and_watchdog() {
+        assert_eq!(
+            loopback_addr("http://127.0.0.1:3000/ai-host.html"),
+            Some(("127.0.0.1".into(), 3000))
+        );
+        assert_eq!(
+            loopback_addr("http://localhost:3000/"),
+            Some(("localhost".into(), 3000))
+        );
+        assert_eq!(loopback_addr("https://example.com/"), None);
+        assert_eq!(loopback_addr("file:///tmp/x.html"), None);
+        // Healthy animated page.
+        assert_eq!(watchdog(true, 100, 30.0, Some(0.1), None), Watchdog::Ok);
+        // Loaded but no frames.
+        assert!(matches!(
+            watchdog(true, 0, 9.0, None, None),
+            Watchdog::Restart(_)
+        ));
+        // All-black frames from a loaded page.
+        assert!(matches!(
+            watchdog(true, 50, 30.0, None, Some(5.0)),
+            Watchdog::Restart(_)
+        ));
+        // Brief black (page still painting) is fine.
+        assert_eq!(
+            watchdog(true, 50, 30.0, Some(1.0), Some(1.0)),
+            Watchdog::Ok
+        );
+        // Not loaded yet: retry-navigate owns recovery.
+        assert_eq!(watchdog(false, 0, 30.0, None, Some(9.0)), Watchdog::Ok);
+    }
+
+    #[test]
     fn ws_frame_parse_lengths_and_mask() {
         // Build server-style frames (unmasked) of boundary sizes and
         // feed them through the parser via a loopback pair substitute:
@@ -1551,6 +1775,74 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(10));
         assert!(!state.lock().unwrap().running);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Adi AI overlay proof (Adi, 27/12/2026: canvas hitam total di
+    /// v1.4.12–v1.4.14 walau Prepare + Live Feed jalan): run the
+    /// exact capture.rs Adi AI config (720x1280, 30 fps, JPEG,
+    /// opaque) against the real overlay server and require a
+    /// visibly non-black frame. Run the engine first
+    /// (SIMULATOR=true node src/index.js), then:
+    /// ADILIVE_BROWSER=/path/to/chrome cargo test -- --ignored browser_ai_host
+    #[test]
+    #[ignore]
+    fn browser_ai_host_overlay_not_black() {
+        assert!(
+            std::env::var("ADILIVE_BROWSER").is_ok(),
+            "set ADILIVE_BROWSER"
+        );
+        let url = std::env::var("ADILIVE_OVERLAY_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:3000/ai-host.html".into());
+        let state: SharedProvider = Arc::new(Mutex::new(Default::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = BrowserConfig {
+            url,
+            width: 720,
+            height: 1280,
+            fps_cap: 30,
+            jpeg_quality: 80,
+            transparent: false,
+            expect_motion: true,
+            ..Default::default()
+        };
+        let (st2, stop2) = (state.clone(), stop.clone());
+        let handle = std::thread::spawn(move || run_browser_cfg(st2, stop2, &cfg, None));
+        let deadline = Instant::now() + Duration::from_secs(18);
+        let mut best_bright = 0usize;
+        let mut best_frame: Option<Arc<Frame>> = None;
+        while Instant::now() < deadline {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                // Screencast may scale below the 720x1280 viewport
+                // (observed 641x1140); compose stretches to the
+                // source rect, so only non-black matters here.
+                let bright = f
+                    .rgba
+                    .chunks_exact(4)
+                    .filter(|p| p[0] > 60 || p[1] > 60 || p[2] > 60)
+                    .count();
+                if bright > best_bright {
+                    best_bright = bright;
+                    best_frame = Some(f);
+                }
+                // Keep collecting: DOM paints first, the WebGL
+                // hologram head loads after; the saved proof frame
+                // must show both. Deadline bounds the wait.
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let err = state.lock().unwrap().error.clone();
+        if let (Some(f), Ok(path)) = (&best_frame, std::env::var("ADILIVE_OVERLAY_PNG")) {
+            let img = image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()).unwrap();
+            img.save(&path).unwrap();
+            eprintln!("ai-host overlay frame saved to {path}");
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        eprintln!("ai-host overlay: bright_pixels={best_bright} error={err:?}");
+        assert!(
+            best_bright > 5000,
+            "Adi AI overlay frame is black (bright={best_bright}, error={err:?})"
+        );
     }
 
     /// Transparency proof: PNG screencast + default background override.

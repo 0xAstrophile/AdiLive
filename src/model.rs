@@ -493,7 +493,10 @@ pub fn ai_host_scene(next_id: &mut u64) -> Scene {
     overlay.y = 0.0;
     overlay.w = 1.0;
     overlay.h = 1.0;
-    overlay.media_path = "http://localhost:3000/ai-host.html".into();
+    // 127.0.0.1, not localhost: the engine binds IPv4 only, and
+    // localhost can resolve to ::1 first on Windows, leaving the
+    // Browser Source on a refused connection (black canvas).
+    overlay.media_path = "http://127.0.0.1:3000/ai-host.html".into();
     Scene {
         name: "Adi AI".into(),
         sources: vec![overlay],

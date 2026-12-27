@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiLive"
-!define APP_VERSION "1.4.14"
+!define APP_VERSION "1.4.15"
 !define APP_EXE "AdiLive.exe"
 !define APP_ICON "adilive.ico"
 !ifndef APP_SOURCE_EXE
@@ -48,7 +48,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.4.14.0"
+VIProductVersion "1.4.15.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiLive"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"

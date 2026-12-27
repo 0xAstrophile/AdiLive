@@ -252,6 +252,11 @@ pub fn start_provider_cfg(
             } else {
                 raw
             };
+            // Saved profiles from <= v1.4.14 point the Adi AI overlay
+            // at localhost; the engine binds 127.0.0.1 only and
+            // localhost may resolve to ::1 first on Windows, which
+            // left the canvas black. Normalize loopback to IPv4.
+            let url = normalize_loopback_url(&url);
             let bctl = browser_control.clone();
             Some(std::thread::spawn(move || {
                 // AI Host overlay is authored portrait 720x1280; rendering
@@ -268,6 +273,7 @@ pub fn start_provider_cfg(
                     // Adi AI overlay is opaque (black stage): JPEG
                     // screencast, not PNG-per-frame (that lagged LIVE).
                     transparent: !ai_host,
+                    expect_motion: ai_host,
                     ..Default::default()
                 };
                 crate::browser::set_browser_audio_sink(audio_state.clone());
@@ -611,6 +617,22 @@ mod capture_card_tests {
 /// True when a frame is (near-)uniform black: sampled, cheap.
 /// A live-but-black game capture (exclusive fullscreen, DRM,
 /// minimized window) must say so instead of looking broken.
+/// Rewrite http://localhost[:port] to http://127.0.0.1[:port].
+/// The Adi AI engine binds IPv4 loopback only; on Windows
+/// "localhost" can resolve to ::1 first and the Browser Source
+/// navigation is refused, leaving a black canvas (Adi,
+/// 27/12/2026, v1.4.12–v1.4.14). Other hosts pass through.
+pub fn normalize_loopback_url(url: &str) -> String {
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            if rest == "localhost" || rest.starts_with("localhost:") || rest.starts_with("localhost/") {
+                return format!("{scheme}127.0.0.1{}", &rest["localhost".len()..]);
+            }
+        }
+    }
+    url.to_owned()
+}
+
 pub fn frame_is_black(frame: &Frame) -> bool {
     if frame.rgba.len() < 4 {
         return false;
@@ -664,7 +686,12 @@ pub fn capture_status(
     }
     if frames_received == 0 {
         return Some(status.map(|s| s.to_string()).unwrap_or_else(|| {
-            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize.".into()
+            if matches!(kind, SourceKind::Browser | SourceKind::PluginOverlay) {
+                "Menunggu overlay… engine Adi AI sedang dinyalakan, halaman dimuat otomatis.".into()
+            } else {
+                "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize."
+                    .into()
+            }
         }));
     }
     if let Some(age) = last_frame_age_secs {
@@ -675,15 +702,27 @@ pub fn capture_status(
             // A static window also legitimately produces no new
             // WGC frames. Either way the capture thread switches
             // to the BitBlt fallback; say that, not "minimized".
-            return Some(format!(
-                "Frame terakhir {age:.0} detik lalu — capture macet atau isi window tidak berubah. Beralih ke metode cadangan…"
-            ));
+            return Some(if matches!(
+                kind,
+                SourceKind::Browser | SourceKind::PluginOverlay
+            ) {
+                format!(
+                    "Frame overlay terakhir {age:.0} detik lalu — AdiLive memuat ulang overlay otomatis…"
+                )
+            } else {
+                format!(
+                    "Frame terakhir {age:.0} detik lalu — capture macet atau isi window tidak berubah. Beralih ke metode cadangan…"
+                )
+            });
         }
     }
     if black {
         return Some(
-            "Frame diterima tapi hitam. Game exclusive fullscreen/DRM sering begitu — coba mode borderless/windowed, atau Display Capture."
-                .into(),
+            if matches!(kind, SourceKind::Browser | SourceKind::PluginOverlay) {
+                "Overlay diterima tapi hitam — AdiLive otomatis mencoba ulang dengan rendering cadangan…".into()
+            } else {
+                "Frame diterima tapi hitam. Game exclusive fullscreen/DRM sering begitu — coba mode borderless/windowed, atau Display Capture.".into()
+            },
         );
     }
     None
@@ -692,6 +731,26 @@ pub fn capture_status(
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn loopback_url_normalized_and_browser_status() {
+        assert_eq!(
+            normalize_loopback_url("http://localhost:3000/ai-host.html"),
+            "http://127.0.0.1:3000/ai-host.html"
+        );
+        assert_eq!(
+            normalize_loopback_url("http://localhost/ai-host.html"),
+            "http://127.0.0.1/ai-host.html"
+        );
+        assert_eq!(
+            normalize_loopback_url("https://example.com/localhost:3000"),
+            "https://example.com/localhost:3000"
+        );
+        let s = capture_status(SourceKind::Browser, "", None, None, 0, None, false).unwrap();
+        assert!(s.contains("Menunggu overlay"), "{s}");
+        let s = capture_status(SourceKind::Browser, "", None, None, 10, Some(0.1), true).unwrap();
+        assert!(s.contains("hitam"), "{s}");
+    }
 
     #[test]
     fn capture_status_explains_black_and_waiting() {

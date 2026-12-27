@@ -4,6 +4,26 @@ All notable changes to AdiLive are documented here, newest first.
 The release workflow and `packaging/gh_release_adilive.py` read the
 section matching the release version from this file.
 
+## [1.4.15]
+
+Adi AI overlay no longer sits on a black canvas.
+
+- The Adi AI overlay URL now uses 127.0.0.1 instead of localhost.
+  The engine binds IPv4 loopback only, and localhost can resolve
+  to IPv6 first on Windows, leaving the Browser Source on a
+  refused connection. Saved scenes are normalized automatically.
+- The Browser Source waits until the overlay engine is actually
+  listening before navigating, instead of racing engine startup.
+- Black-frame watchdog: if the loaded overlay screencast delivers
+  only black frames, no frames, or undecodable frames, the
+  browser session restarts automatically with software rendering
+  (--disable-gpu), then PNG screencast, instead of staying black.
+- Windows occlusion detection is disabled for the headless
+  browser window, which could stop painting entirely.
+- Browser/overlay sources now show the same honest status box on
+  the canvas as capture sources while loading or black, with
+  frame count, last-frame time, and rendering method tracked.
+
 ## [1.4.14]
 
 No more laggy, delayed, silent LIVE.

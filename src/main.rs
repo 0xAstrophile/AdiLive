@@ -888,6 +888,11 @@ impl AdiLive {
                         | SourceKind::WindowCapture
                         | SourceKind::GameCapture
                         | SourceKind::Camera
+                        // Browser/overlay too: a black Adi AI canvas
+                        // sat unexplained in v1.4.12–v1.4.14 because
+                        // this status box skipped Browser sources.
+                        | SourceKind::Browser
+                        | SourceKind::PluginOverlay
                 ) {
                     continue;
                 }
